@@ -45,20 +45,26 @@ impl AuthCredentials {
         // 不引入 toml 解析依赖, 恶意构造最多得到解析错误 (fail-closed)
         let mut user = None::<String>;
         let mut password = None::<String>;
-        for line in content.lines() {
+        for (index, line) in content.lines().enumerate() {
             let line = line.trim();
             if line.starts_with('#') || line.is_empty() {
                 continue;
             }
             let Some((key, raw_value)) = line.split_once('=') else {
-                return Err(invalid_credentials(path, &format!("无法解析的行: {line}")));
+                return Err(invalid_credentials(
+                    path,
+                    &format!("第 {} 行格式无效", index + 1),
+                ));
             };
             let value = raw_value.trim().trim_matches('"');
             match key.trim() {
                 "user" => user = Some(value.to_owned()),
                 "password" => password = Some(value.to_owned()),
-                other => {
-                    return Err(invalid_credentials(path, &format!("未知字段: {other}")));
+                _ => {
+                    return Err(invalid_credentials(
+                        path,
+                        &format!("第 {} 行包含未知字段", index + 1),
+                    ));
                 }
             }
         }
@@ -101,25 +107,39 @@ impl AuthCredentials {
         &self,
         user_config_dir: &Path,
     ) -> io::Result<tempfile::TempPath> {
-        if self.user.contains(':')
-            || !valid_zenoh_dictionary_field(&self.user)
-            || !valid_zenoh_dictionary_field(&self.password)
+        let user = self.user.trim();
+        let password = self.password.trim();
+        if user.contains([':', '\n'])
+            || password.contains('\n')
+            || user.is_empty()
+            || password.is_empty()
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "无法生成 Zenoh 认证字典: 凭证不能编码为一条完整的用户密码记录",
+                "无法生成 Zenoh 认证字典: 请检查 auth.toml 中的 user 和 password，必须能编码为一条完整记录",
             ));
         }
+        let prepare_error = |err: io::Error| {
+            io::Error::new(
+                err.kind(),
+                format!(
+                    "无法在 {} 准备 Zenoh 认证字典: {err}；请检查目录是否可写且受保护",
+                    user_config_dir.display()
+                ),
+            )
+        };
         let mut file = tempfile::Builder::new()
             .prefix(".zenoh-usrpwd-")
-            .tempfile_in(user_config_dir)?;
+            .tempfile_in(user_config_dir)
+            .map_err(prepare_error)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             file.as_file()
-                .set_permissions(fs::Permissions::from_mode(0o600))?;
+                .set_permissions(fs::Permissions::from_mode(0o600))
+                .map_err(prepare_error)?;
         }
-        writeln!(file, "{}:{}", self.user, self.password)?;
+        writeln!(file, "{user}:{password}").map_err(prepare_error)?;
         Ok(file.into_temp_path())
     }
 
@@ -155,10 +175,6 @@ impl AuthCredentials {
     }
 }
 
-fn valid_zenoh_dictionary_field(field: &str) -> bool {
-    !field.is_empty() && field == field.trim() && !field.contains(['\r', '\n', '\0'])
-}
-
 pub fn validate_zenoh_dictionary(path: &Path) -> io::Result<()> {
     let contents = fs::read_to_string(path).map_err(|err| {
         io::Error::new(
@@ -166,12 +182,15 @@ pub fn validate_zenoh_dictionary(path: &Path) -> io::Result<()> {
             format!("读取 Zenoh 认证字典 {} 失败: {err}", path.display()),
         )
     })?;
-    if contents
-        .strip_suffix('\n')
+    let mut records = contents
+        .split_inclusive('\n')
+        .filter(|line| !line.trim().is_empty());
+    if records
+        .next()
+        .and_then(|line| line.strip_suffix('\n'))
         .and_then(|line| line.split_once(':'))
-        .is_some_and(|(user, password)| {
-            valid_zenoh_dictionary_field(user) && valid_zenoh_dictionary_field(password)
-        })
+        .is_some_and(|(user, password)| !user.trim().is_empty() && !password.trim().is_empty())
+        && records.next().is_none()
     {
         return Ok(());
     }
@@ -266,6 +285,18 @@ mod tests {
         fs::write(&path, "not toml {{{").unwrap();
         assert!(AuthCredentials::load_from_file(&path).is_err());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn malformed_auth_config_errors_should_not_include_field_contents() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(AUTH_CREDENTIALS_FILE);
+        for malformed in ["private-fixture", "private-fixture=invalid"] {
+            fs::write(&path, malformed).unwrap();
+            let error = AuthCredentials::load_from_file(&path).unwrap_err();
+            assert!(error.to_string().contains("第 1 行"));
+            assert!(!error.to_string().contains("private-fixture"));
+        }
     }
 
     #[test]

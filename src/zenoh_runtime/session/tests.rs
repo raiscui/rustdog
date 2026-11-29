@@ -6,8 +6,10 @@ fn invalid_auth_dictionary_should_fail_before_router_open() {
     let path = dir.path().join("users");
     for bytes in [
         b"".as_slice(),
+        b" \t\n  \n",
         b"malformed",
         b"user:\n",
+        b"user: \t\n",
         b"user:partial",
         b"user:pass\nextra",
     ] {
@@ -25,12 +27,35 @@ fn invalid_auth_dictionary_should_fail_before_router_open() {
 #[test]
 fn router_should_authenticate_after_its_dictionary_is_removed() {
     use crate::auth_credentials::AuthCredentials;
-    let dir = tempfile::tempdir().unwrap();
     let credentials = AuthCredentials {
         user: "fixture-user".into(),
         password: "synthetic:fixture".into(),
     };
-    let dictionary = credentials.create_zenoh_dictionary(dir.path()).unwrap();
+    assert_authentication_after_dictionary_cleanup(&credentials, &credentials);
+}
+
+#[test]
+fn router_should_authenticate_with_legacy_outer_whitespace() {
+    use crate::auth_credentials::AuthCredentials;
+    let daemon_credentials = AuthCredentials {
+        user: " fixture-user  ".into(),
+        password: " synthetic:fixture \r\n ".into(),
+    };
+    let client_credentials = AuthCredentials {
+        user: "fixture-user".into(),
+        password: "synthetic:fixture".into(),
+    };
+    assert_authentication_after_dictionary_cleanup(&daemon_credentials, &client_credentials);
+}
+
+fn assert_authentication_after_dictionary_cleanup(
+    daemon_credentials: &crate::auth_credentials::AuthCredentials,
+    client_credentials: &crate::auth_credentials::AuthCredentials,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let dictionary = daemon_credentials
+        .create_zenoh_dictionary(dir.path())
+        .unwrap();
     let port = crate::test_support::test_ports::allocate_tcp_port();
     let endpoints = [format!("tcp/127.0.0.1:{port}")];
     let router = open_router_session_tls(&endpoints, Some(&dictionary), None, Some("127.0.0.1"))
@@ -40,7 +65,7 @@ fn router_should_authenticate_after_its_dictionary_is_removed() {
         "client",
         &endpoints,
         &[],
-        Some(&credentials),
+        Some(client_credentials),
         None,
         None,
         None,
