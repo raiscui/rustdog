@@ -5,9 +5,13 @@
 //!   本机 local-default 场景 client 与 daemon 同用户读同一文件, 零配置安全
 //! - `RDOG_AUTH_USER` / `RDOG_AUTH_PASSWORD` env 覆盖 (CI/脚本注入不落盘)
 //! - 凭证绝不进 CLI 参数 (进程列表安全)
-//! - daemon 侧另需 zenoh usrpwd 的 users_file (JSON 格式), 由本模块派生
+//! - daemon 侧由本模块派生 Zenoh usrpwd 认证字典
 
-use std::{fs, io, path::PathBuf};
+use std::{
+    fs,
+    io::{self, Write},
+    path::{Path, PathBuf},
+};
 
 /// rdog 认证凭证 (client 与 daemon 共享的 shared-secret)。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,20 +45,26 @@ impl AuthCredentials {
         // 不引入 toml 解析依赖, 恶意构造最多得到解析错误 (fail-closed)
         let mut user = None::<String>;
         let mut password = None::<String>;
-        for line in content.lines() {
+        for (index, line) in content.lines().enumerate() {
             let line = line.trim();
             if line.starts_with('#') || line.is_empty() {
                 continue;
             }
             let Some((key, raw_value)) = line.split_once('=') else {
-                return Err(invalid_credentials(path, &format!("无法解析的行: {line}")));
+                return Err(invalid_credentials(
+                    path,
+                    &format!("第 {} 行格式无效", index + 1),
+                ));
             };
             let value = raw_value.trim().trim_matches('"');
             match key.trim() {
                 "user" => user = Some(value.to_owned()),
                 "password" => password = Some(value.to_owned()),
-                other => {
-                    return Err(invalid_credentials(path, &format!("未知字段: {other}")));
+                _ => {
+                    return Err(invalid_credentials(
+                        path,
+                        &format!("第 {} 行包含未知字段", index + 1),
+                    ));
                 }
             }
         }
@@ -93,15 +103,44 @@ impl AuthCredentials {
         Ok(())
     }
 
-    /// 保存 zenoh users_file (daemon 侧, ~/.rdog/auth.users.json, 0600)。
-    pub fn save_zenoh_users_file(
+    pub fn create_zenoh_dictionary(
         &self,
-        user_config_dir: &std::path::Path,
-    ) -> io::Result<std::path::PathBuf> {
-        let path = user_config_dir.join("auth.users.json");
-        fs::write(&path, format!("{}:{}\n", self.user, self.password))?;
-        restrict_permissions(&path)?;
-        Ok(path)
+        user_config_dir: &Path,
+    ) -> io::Result<tempfile::TempPath> {
+        let user = self.user.trim();
+        let password = self.password.trim();
+        if user.contains([':', '\n'])
+            || password.contains('\n')
+            || user.is_empty()
+            || password.is_empty()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "无法生成 Zenoh 认证字典: 请检查 auth.toml 中的 user 和 password，必须能编码为一条完整记录",
+            ));
+        }
+        let prepare_error = |err: io::Error| {
+            io::Error::new(
+                err.kind(),
+                format!(
+                    "无法在 {} 准备 Zenoh 认证字典: {err}；请检查目录是否可写且受保护",
+                    user_config_dir.display()
+                ),
+            )
+        };
+        let mut file = tempfile::Builder::new()
+            .prefix(".zenoh-usrpwd-")
+            .tempfile_in(user_config_dir)
+            .map_err(prepare_error)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.as_file()
+                .set_permissions(fs::Permissions::from_mode(0o600))
+                .map_err(prepare_error)?;
+        }
+        writeln!(file, "{user}:{password}").map_err(prepare_error)?;
+        Ok(file.into_temp_path())
     }
 
     /// client 侧惰性凭证加载: auth.toml 存在则读; env 成对则覆盖/替代。
@@ -134,6 +173,34 @@ impl AuthCredentials {
             )),
         }
     }
+}
+
+pub fn validate_zenoh_dictionary(path: &Path) -> io::Result<()> {
+    let contents = fs::read_to_string(path).map_err(|err| {
+        io::Error::new(
+            err.kind(),
+            format!("读取 Zenoh 认证字典 {} 失败: {err}", path.display()),
+        )
+    })?;
+    let mut records = contents
+        .split_inclusive('\n')
+        .filter(|line| !line.trim().is_empty());
+    if records
+        .next()
+        .and_then(|line| line.strip_suffix('\n'))
+        .and_then(|line| line.split_once(':'))
+        .is_some_and(|(user, password)| !user.trim().is_empty() && !password.trim().is_empty())
+        && records.next().is_none()
+    {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!(
+            "读取 Zenoh 认证字典 {} 失败: 字典为空或不含一条完整的用户密码记录",
+            path.display()
+        ),
+    ))
 }
 
 fn invalid_credentials(path: &std::path::Path, reason: &str) -> io::Error {
@@ -221,6 +288,18 @@ mod tests {
     }
 
     #[test]
+    fn malformed_auth_config_errors_should_not_include_field_contents() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(AUTH_CREDENTIALS_FILE);
+        for malformed in ["private-fixture", "private-fixture=invalid"] {
+            fs::write(&path, malformed).unwrap();
+            let error = AuthCredentials::load_from_file(&path).unwrap_err();
+            assert!(error.to_string().contains("第 1 行"));
+            assert!(!error.to_string().contains("private-fixture"));
+        }
+    }
+
+    #[test]
     fn load_client_credentials_should_parse_generated_file() {
         // env 覆盖语义的纯函数侧验证 (成对/半对在 e2e 层, 避免并行测试串台):
         // 生成的文件能被 client 加载路径读回
@@ -239,9 +318,34 @@ mod tests {
             user: "rdog-ab".to_owned(),
             password: "secret".to_owned(),
         };
-        let path = credentials.save_zenoh_users_file(&dir).unwrap();
+        let path = credentials.create_zenoh_dictionary(&dir).unwrap();
         let content = fs::read_to_string(&path).unwrap();
         assert_eq!(content, "rdog-ab:secret\n");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zenoh_dictionaries_are_private_to_each_startup() {
+        let dir = tempfile::tempdir().unwrap();
+        let credentials = AuthCredentials {
+            user: "test-user".to_owned(),
+            password: "synthetic:fixture".to_owned(),
+        };
+        let a = credentials.create_zenoh_dictionary(dir.path()).unwrap();
+        let b = credentials.create_zenoh_dictionary(dir.path()).unwrap();
+        assert_ne!(a.to_path_buf(), b.to_path_buf());
+        let removed = a.to_path_buf();
+        drop(a);
+        assert!(!removed.exists());
+        validate_zenoh_dictionary(&b).unwrap();
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&b).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
     }
 }

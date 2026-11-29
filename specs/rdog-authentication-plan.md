@@ -31,8 +31,10 @@
 ## Implementation Decisions
 
 - **usrpwd 而非 pubkey 作为 Phase A**: pubkey 需要双向各持密钥对且 known_keys 管理 (上游 issue #1339 反映其配置陷阱); userpwd 的 shared-secret 模型与'网络内信任'心智一致, 分发简单。
-- **zenoh 配置挂点**: daemon 侧 `transport/auth/usrpwd/users_file`; client 侧 config 注入 user/password。rdog 现有 figment 配置层加 `[auth]` 段 (figment 优先级: env > cwd toml > ~/.rdog/toml)。
+- **Zenoh 配置挂点**: daemon 侧注入 `transport/auth/usrpwd/dictionary_file`; client 侧 config 注入 user/password。rdog 的 figment 配置层使用 `[auth]` 段 (figment 优先级: env > cwd toml > ~/.rdog/toml)。字典是每次 router 启动独享的临时文件，不是持久凭证来源；`src/auth_credentials.rs` 生成，`src/zenoh_runtime/session.rs` 在开监听前校验，router open 返回后删除。空或不完整的字典拒绝启动。
 - **凭证文件**: `~/.rdog/auth.toml` (0600), daemon 首次启动生成随机凭证; `RDOG_AUTH_USER`/`RDOG_AUTH_PASSWORD` env 覆盖。
+- **字段规范化**: `src/auth_credentials.rs` 与 Zenoh 1.8 的字典解析一致，按 `str::trim` 去掉字段首尾空白（含空格、制表符和换行），再检查字段非空、记录完整。客户端凭证传值规则不变，出错不打印凭证值。
+- **权限与异常退出边界**: `auth.toml` 仍是持久凭证源。派生字典需要一个可写且受保护的配置目录，在 Unix 上以 0600 写入。Windows 新文件继承目录 ACL，不保证 owner-only，也不继承旧字典单独设置的 ACL；部署方应保持整个目录私有，本次未在 Windows 真机验证 ACL。字典写完后，router open 返回路径的清理失败会告警；写入失败由临时文件析构清理。进程在清理前被强制终止时，配置目录可能留下 `.zenoh-usrpwd-*`。启动不扫描或删除遗留文件，避免删到同一用户另一个正启动的 daemon。确认没有 daemon 正在启动后，可清理遗留文件。
 - **过渡开关**: `[auth] enabled = false` 显式关闭, 启动时 WARNING 日志; 默认 true。e2e 测试基建默认带测试凭证。
 - **unixpipe**: 同用户文件系统天然边界 + 凭证文件同读, 不需要特判。
 - **Phase B 边界**: transport_tls feature + 证书生成/分发命令 (`rdog auth init-tls` 之类, 细节 Phase B 启动时再 spec), 不在本 spec 展开。
