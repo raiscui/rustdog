@@ -23,6 +23,37 @@ fn invalid_auth_dictionary_should_fail_before_router_open() {
 }
 
 #[test]
+fn router_should_authenticate_after_its_dictionary_is_removed() {
+    use crate::auth_credentials::AuthCredentials;
+    let dir = tempfile::tempdir().unwrap();
+    let credentials = AuthCredentials {
+        user: "fixture-user".into(),
+        password: "synthetic:fixture".into(),
+    };
+    let dictionary = credentials.create_zenoh_dictionary(dir.path()).unwrap();
+    let port = crate::test_support::test_ports::allocate_tcp_port();
+    let endpoints = [format!("tcp/127.0.0.1:{port}")];
+    let router = open_router_session_tls(&endpoints, Some(&dictionary), None, Some("127.0.0.1"))
+        .expect("router should accept the complete startup dictionary");
+    dictionary.close().unwrap();
+    let client = open_session_auth(
+        "client",
+        &endpoints,
+        &[],
+        Some(&credentials),
+        None,
+        None,
+        None,
+    )
+    .expect("client should authenticate after the startup dictionary is removed");
+    assert!(client
+        .info()
+        .routers_zid()
+        .wait()
+        .any(|zid| zid == router.zid()));
+}
+
+#[test]
 fn scout_interfaces_should_leave_auto_when_no_candidates_exist() {
     assert_eq!(select_scout_interfaces(None, Vec::new), None);
     let mut config = Config::default();

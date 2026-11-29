@@ -113,6 +113,12 @@ impl AuthCredentials {
         let mut file = tempfile::Builder::new()
             .prefix(".zenoh-usrpwd-")
             .tempfile_in(user_config_dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.as_file()
+                .set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
         writeln!(file, "{}:{}", self.user, self.password)?;
         Ok(file.into_temp_path())
     }
