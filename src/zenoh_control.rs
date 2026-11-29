@@ -117,19 +117,13 @@ pub fn run_router_daemon(config: ZenohDaemonRuntimeConfig, shell: &str) -> io::R
     // daemon 启动即加载/生成凭证 (~/.rdog/auth.toml, 0600), enabled 时派生
     // users_file 并注入 router session (session 层认证, 覆盖全部 unicast transport)。
     // enabled=false 是过渡开关, 响亮警告。
-    let auth_users_file: Option<std::path::PathBuf> = {
+    let auth_dictionary = {
         let user_config_dir = crate::config::resolve_user_config_dir()
             .ok_or_else(|| io::Error::other("无法定位用户配置目录 (~/.rdog), 认证凭证无处安放"))?;
         match crate::auth_credentials::AuthCredentials::load_or_generate(&user_config_dir) {
             Ok(credentials) => {
                 if config.auth.enabled {
-                    let users_file = credentials.save_zenoh_users_file(&user_config_dir)?;
-                    log::info!(
-                        "auth enabled (usrpwd): user={}, users_file={}",
-                        credentials.user,
-                        users_file.display()
-                    );
-                    Some(users_file)
+                    Some(credentials.create_zenoh_dictionary(&user_config_dir)?)
                 } else {
                     log::warn!(
                         "auth DISABLED by config — 任何能连到本 daemon 的主体都可下发任意控制, 仅限迁移期使用"
@@ -265,10 +259,14 @@ pub fn run_router_daemon(config: ZenohDaemonRuntimeConfig, shell: &str) -> io::R
 
     let session = zenoh_runtime::open_router_session_tls(
         &listen_endpoints,
-        auth_users_file.as_deref(),
+        auth_dictionary.as_deref(),
         tls_listen.as_ref(),
         config.scout_interfaces.as_deref(),
     )?;
+    if auth_dictionary.is_some() {
+        log::info!("auth enabled (usrpwd)");
+    }
+    drop(auth_dictionary);
 
     // FIFO 由 Zenoh 的 unixpipe link 创建,mode 受 umask 影响(常见 0644)。
     // 运行目录已经是 0700,这里把 FIFO 本身再收到 0600,作为第二道门。

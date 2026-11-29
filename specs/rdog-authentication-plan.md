@@ -31,7 +31,7 @@
 ## Implementation Decisions
 
 - **usrpwd 而非 pubkey 作为 Phase A**: pubkey 需要双向各持密钥对且 known_keys 管理 (上游 issue #1339 反映其配置陷阱); userpwd 的 shared-secret 模型与'网络内信任'心智一致, 分发简单。
-- **zenoh 配置挂点**: daemon 侧 `transport/auth/usrpwd/users_file`; client 侧 config 注入 user/password。rdog 现有 figment 配置层加 `[auth]` 段 (figment 优先级: env > cwd toml > ~/.rdog/toml)。
+- **Zenoh 配置挂点**: daemon 侧注入 `transport/auth/usrpwd/dictionary_file`; client 侧 config 注入 user/password。rdog 的 figment 配置层使用 `[auth]` 段 (figment 优先级: env > cwd toml > ~/.rdog/toml)。字典是每次 router 启动独享的临时文件，不是持久凭证来源；`src/auth_credentials.rs` 生成，`src/zenoh_runtime/session.rs` 在开监听前校验，router open 返回后删除。空或不完整的字典拒绝启动。
 - **凭证文件**: `~/.rdog/auth.toml` (0600), daemon 首次启动生成随机凭证; `RDOG_AUTH_USER`/`RDOG_AUTH_PASSWORD` env 覆盖。
 - **过渡开关**: `[auth] enabled = false` 显式关闭, 启动时 WARNING 日志; 默认 true。e2e 测试基建默认带测试凭证。
 - **unixpipe**: 同用户文件系统天然边界 + 凭证文件同读, 不需要特判。

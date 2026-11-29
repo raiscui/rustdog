@@ -47,6 +47,9 @@ pub fn open_router_session_tls(
     tls_listen: Option<&TlsListenConfig>,
     scout_interfaces: Option<&str>,
 ) -> io::Result<Session> {
+    if let Some(path) = users_file {
+        crate::auth_credentials::validate_zenoh_dictionary(path)?;
+    }
     open_session_auth(
         "router",
         &[],

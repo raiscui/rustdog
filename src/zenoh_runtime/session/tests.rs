@@ -1,6 +1,28 @@
 use super::*;
 
 #[test]
+fn invalid_auth_dictionary_should_fail_before_router_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("users");
+    for bytes in [
+        b"".as_slice(),
+        b"malformed",
+        b"user:\n",
+        b"user:partial",
+        b"user:pass\nextra",
+    ] {
+        std::fs::write(&path, bytes).unwrap();
+        let started = Instant::now();
+        let err = open_router_session_tls(&["tcp/127.0.0.1:0".into()], Some(&path), None, None)
+            .expect_err("invalid dictionary must prevent router startup");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{err}");
+        assert!(err.to_string().contains("Zenoh 认证字典"), "{err}");
+        assert!(!err.to_string().contains("user:partial"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+}
+
+#[test]
 fn scout_interfaces_should_leave_auto_when_no_candidates_exist() {
     assert_eq!(select_scout_interfaces(None, Vec::new), None);
     let mut config = Config::default();
