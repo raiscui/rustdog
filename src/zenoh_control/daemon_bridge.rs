@@ -148,6 +148,7 @@ pub(super) fn open_daemon_session_bridge(
                             if let Ok(mut bridges) = active_session_bridges.lock() {
                                 bridges.remove(&session_id);
                             }
+                            log::info!("zenoh session bridge closed: session_id={session_id}");
                             let _ = publish_zenoh_text(&publisher, "@response 0");
                             return;
                         }

@@ -208,3 +208,18 @@ If future upstream connectivity is needed, define it separately rather than reus
 - keep the peer/peer spec only as archived reference
 - maintain a separate runbook for serial endpoint smoke once implementation lands
 - if upstream connectivity is needed later, draft a separate router-upstream extension spec
+
+## 诊断旋钮：`RDOG_DIAGNOSTIC_SKIP_SESSION_OPEN_ACKS`（RAI-564）
+
+**这是诊断面，不是配置面。** daemon **首次处理 `@session-open` 时**读一次环境变量 `RDOG_DIAGNOSTIC_SKIP_SESSION_OPEN_ACKS`
+（默认 `0` = 不生效，进程内只读一次）：前 N 次 `@session-open` 只把 bridge 建起来、**不回 ack**，
+并在读到非 0 的那一次用 `warn` 打「仅诊断、生产请勿设置」（不是 daemon 启动横幅 —— 读的是旋钮
+真正生效的那一刻）。
+
+- 唯一用途：把「`@session-open` 的 ack 丢失」做成**确定性输入**，好让回归用例证明
+  「一次性 `@ping` 的绿来自同 session_id 的重试」，而不是「这一轮恰好没丢」。
+- **只认环境变量，不读配置文件** —— 不给它留「用配置把它打开」的路径，免得以后有人拿它
+  「修」问题。
+- 承重用例：`tests/zenoh_router_client.rs` 的
+  `multi_one_shot_should_retry_when_session_open_ack_is_lost`（N=1，重试后必须拿到 pong）与
+  `abandoned_session_should_close_daemon_bridge`（N 极大，客户端必须放弃并且 daemon 侧 bridge 成对开关）。

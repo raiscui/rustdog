@@ -550,6 +550,32 @@ fn control_query_handler(
     (callback, receive)
 }
 
+/// 诊断旋钮 (RAI-564): daemon 前 N 次 `@session-open` 只建 bridge、不回 ack。
+///
+/// 这把「ack 丢失」做成**确定性输入**, 让回归测试能证明「绿」来自重试而不是「这轮恰好没丢」。
+/// 进程启动读一次 `RDOG_DIAGNOSTIC_SKIP_SESSION_OPEN_ACKS` (默认 0 = 不生效), 每命中一次递减。
+fn skip_session_open_ack() -> bool {
+    static REMAINING: std::sync::OnceLock<std::sync::atomic::AtomicUsize> =
+        std::sync::OnceLock::new();
+    let remaining = REMAINING.get_or_init(|| {
+        let skip = std::env::var("RDOG_DIAGNOSTIC_SKIP_SESSION_OPEN_ACKS")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        if skip > 0 {
+            log::warn!(
+                "仅诊断、生产请勿设置: RDOG_DIAGNOSTIC_SKIP_SESSION_OPEN_ACKS={skip}, \
+                 前 {skip} 次 @session-open 只建 bridge 不回 ack (RAI-564)"
+            );
+        }
+        std::sync::atomic::AtomicUsize::new(skip)
+    });
+    if remaining.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+        return false;
+    }
+    remaining.fetch_sub(1, std::sync::atomic::Ordering::Relaxed) > 0
+}
+
 fn handle_daemon_control_query(
     session: &zenoh::Session,
     keyexpr_root: &str,
@@ -573,6 +599,7 @@ fn handle_daemon_control_query(
             .lock()
             .expect("active_session_bridges lock should work");
         if bridges.insert(session_id.clone()) {
+            log::info!("zenoh session bridge open: session_id={session_id}");
             if let Err(err) = open_daemon_session_bridge(
                 session,
                 keyexpr_root,
@@ -587,6 +614,11 @@ fn handle_daemon_control_query(
             }
         }
         drop(bridges);
+        if skip_session_open_ack() {
+            // 诊断旋钮 (RAI-564): bridge 已建好但不回 ack, 把「ack 丢失」做成确定性输入。
+            log::warn!("诊断旋钮生效: session-open 不回 ack: session_id={session_id}");
+            return Ok(());
+        }
         query
             .reply(control_key.to_owned(), "@response 0")
             .wait()

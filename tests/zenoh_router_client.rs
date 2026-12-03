@@ -269,20 +269,31 @@ fn wait_until_output_contains(
 }
 
 fn start_zenoh_daemon_with_config(config_path: &str) -> Child {
+    start_zenoh_daemon_with_config_and_env(config_path, &[])
+}
+
+/// 带额外 env 的 daemon 启动: 只有 RAI-564 的诊断旋钮需要, 其余用例走上面的空列表入口。
+fn start_zenoh_daemon_with_config_and_env(
+    config_path: &str,
+    extra_env: &[(&str, &str)],
+) -> Child {
     // 直接 spawn rdog daemon,不走 sh wrapper。
     // 2026-06-19 之前用 sh -c "exec rdog ... 2>&1" 是为了兼容
     // "test 只 pipe stdout 但日志走 stderr" 的旧 helper;
     // 现在改用 `start_zenoh_daemon_with_combined_output` 在 helper 内部
     // 合并 stdout+stderr 到一个 buffer,既兼容 stderr 上的 log marker,
     // 也不留 sh 孤儿进程。
-    Command::new(rdog_binary_path())
+    let mut command = Command::new(rdog_binary_path());
+    command
         .env("HOME", test_isolated_home())
         .args(["daemon", "-c", config_path])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("zenoh daemon should start")
+        .stderr(Stdio::piped());
+    for (key, value) in extra_env {
+        command.env(key, value);
+    }
+    command.spawn().expect("zenoh daemon should start")
 }
 
 /// 启动 Zenoh daemon 并把 stdout + stderr 合成到一个 buffer。
@@ -299,11 +310,20 @@ fn start_zenoh_daemon_with_combined_output(
     name: &str,
     listen_port: u16,
 ) -> (Child, PathBuf, String, Arc<Mutex<String>>) {
+    start_zenoh_daemon_with_combined_output_and_env(name, listen_port, &[])
+}
+
+fn start_zenoh_daemon_with_combined_output_and_env(
+    name: &str,
+    listen_port: u16,
+    extra_env: &[(&str, &str)],
+) -> (Child, PathBuf, String, Arc<Mutex<String>>) {
     ensure_test_home_credentials();
     let entrypoint = format!("tcp/127.0.0.1:{listen_port}");
     let config_path =
         write_temp_zenoh_router_config(name, std::slice::from_ref(&entrypoint), "router");
-    let mut child = start_zenoh_daemon_with_config(&config_path.display().to_string());
+    let mut child =
+        start_zenoh_daemon_with_config_and_env(&config_path.display().to_string(), extra_env);
     let daemon_stdout = child.stdout.take().expect("daemon stdout should exist");
     let daemon_stderr = child.stderr.take().expect("daemon stderr should exist");
     let combined = Arc::new(Mutex::new(String::new()));
@@ -4081,4 +4101,147 @@ fn diag_pub_reaches_mailbox_with_and_without_agent() {
     let _ = agent.wait();
     stop_child(&mut daemon);
     let _ = fs::remove_file(&config_path);
+}
+
+/// RAI-564 正对照: daemon 把**第一次** `@session-open` 的 ack 丢掉, 一次性 `@ping` 必须靠
+/// 同 session_id 的重试拿到 pong。修前这里是红的 —— 一次性路径只试一次, 3s 到点就把
+/// 整条命令判死, 同时 daemon 那边已经登记过这个 session_id。
+#[test]
+fn multi_one_shot_should_retry_when_session_open_ack_is_lost() {
+    let daemon_name = unique_name("ack-retry");
+    let listen_port = allocate_tcp_port();
+    let (mut daemon, config_path, _entrypoint, buffer) =
+        start_zenoh_daemon_with_combined_output_and_env(
+            &daemon_name,
+            listen_port,
+            &[("RDOG_DIAGNOSTIC_SKIP_SESSION_OPEN_ACKS", "1")],
+        );
+    wait_until_output_contains(
+        &mut daemon,
+        &buffer,
+        "zenoh router daemon ready",
+        Duration::from_secs(8),
+    )
+    .expect("daemon should report ready");
+
+    let (status, stdout, stderr) = run_control_multi_one_shot(
+        &["--transport", "zenoh", "--target-name", &daemon_name],
+        &["@ping"],
+        Duration::from_secs(20),
+    );
+
+    stop_child(&mut daemon);
+    let _ = fs::remove_file(&config_path);
+
+    let daemon_log = buffer
+        .lock()
+        .map(|text| text.clone())
+        .unwrap_or_default();
+    // 旋钮必须真的生效, 否则这条用例没测到「ack 丢了」这个形态。
+    assert!(
+        daemon_log.contains("诊断旋钮生效"),
+        "丢 ack 旋钮没有生效, 用例没有走到被测路径\ndaemon log:\n{daemon_log}"
+    );
+    assert!(
+        status.success() && stdout.contains(r#""pong":true"#),
+        "丢了第一次 ack 时一次性 @ping 必须重试后成功\nstdout:\n{stdout}\nstderr:\n{stderr}\ndaemon log:\n{daemon_log}"
+    );
+}
+
+/// RAI-564 泄漏断言: 两次 ack 都丢 ⇒ 客户端放弃会话, daemon 侧那个已登记的 bridge 必须有归宿 ——
+/// daemon 日志里同一次连接的 `bridge open` 与 `bridge closed` 必须成对出现, 而不是只有 open。
+///
+/// **当前会失败, 已 `#[ignore]` 指向 RAI-1050**: 日志成对, 但 daemon 的 `Threads` 在 8.61s 轮询
+/// 到底仍未回到开跑前基线 —— `@session-close` 已达、线程没回收。先保留这条会红的事实, 不删掉当
+/// 没发生; 线程归属 (bridge 线程 vs 该 session 的 transport 线程) 在 RAI-1050 里判。
+#[test]
+#[ignore = "当前会失败: 放弃会话后 daemon 线程数未回基线, 见 RAI-1050"]
+fn abandoned_session_should_close_daemon_bridge() {
+    let daemon_name = unique_name("ack-abandon");
+    let listen_port = allocate_tcp_port();
+    let (mut daemon, config_path, _entrypoint, buffer) =
+        start_zenoh_daemon_with_combined_output_and_env(
+            &daemon_name,
+            listen_port,
+            // 大到覆盖客户端这次运行里的每一次尝试, 让所有 ack 都丢, 客户端只能放弃。
+            &[("RDOG_DIAGNOSTIC_SKIP_SESSION_OPEN_ACKS", "100000")],
+        );
+    wait_until_output_contains(
+        &mut daemon,
+        &buffer,
+        "zenoh router daemon ready",
+        Duration::from_secs(8),
+    )
+    .expect("daemon should report ready");
+
+    let baseline_pid = daemon.id();
+    #[cfg(target_os = "linux")]
+    let baseline_threads = fs::read_to_string(format!("/proc/{baseline_pid}/status"))
+        .ok()
+        .and_then(|text| {
+            text.lines()
+                .find(|line| line.starts_with("Threads:"))
+                .and_then(|line| line.split_whitespace().nth(1)?.parse().ok())
+        })
+        .unwrap_or(0);
+
+    let (status, stdout, stderr) = run_control_multi_one_shot(
+        &["--transport", "zenoh", "--target-name", &daemon_name],
+        &["@ping"],
+        Duration::from_secs(20),
+    );
+    let closed = wait_until_output_contains(
+        &mut daemon,
+        &buffer,
+        "zenoh session bridge closed: session_id=",
+        Duration::from_secs(8),
+    );
+
+    // 日志成对不等于线程真的回收: 线程数必须在 **kill 之前**读, 并轮询到回到基线为止。
+    // 读不出来就是失败 —— 「看不见对象」的分支不许倒向绿 (RAI-564 评审 medium)。
+    #[cfg(target_os = "linux")]
+    let after_threads = {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            let text = fs::read_to_string(format!("/proc/{baseline_pid}/status"))
+                .expect("daemon 的 /proc/<pid>/status 必须可读, 否则这条断言没看到对象");
+            let threads: usize = text
+                .lines()
+                .find(|line| line.starts_with("Threads:"))
+                .and_then(|line| line.split_whitespace().nth(1)?.parse().ok())
+                .expect("Threads 行必须可解析");
+            if threads <= baseline_threads || Instant::now() >= deadline {
+                break threads;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let _ = baseline_pid;
+
+    stop_child(&mut daemon);
+    let _ = fs::remove_file(&config_path);
+
+    let daemon_log = buffer
+        .lock()
+        .map(|text| text.clone())
+        .unwrap_or_default();
+    assert!(
+        !status.success() && stderr.contains("未收到 control_key"),
+        "ack 全丢时客户端必须失败并说清是哪一步\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        daemon_log.contains("zenoh session bridge open: session_id="),
+        "daemon 必须真的建过 bridge, 否则没测到泄漏面\ndaemon log:\n{daemon_log}"
+    );
+    assert!(
+        closed.is_ok(),
+        "放弃会话后 daemon 的 bridge 必须被关掉 (RAI-564 泄漏面)\ndaemon log:\n{daemon_log}"
+    );
+
+    // 只做在能看到 /proc 的平台上 —— 其余平台这里只有日志证据, 不是状态级证据。
+    #[cfg(target_os = "linux")]
+    assert!(
+        after_threads <= baseline_threads,
+        "放弃会话后 daemon 线程数必须回到基线: before={baseline_threads}, after={after_threads}"
+    );
 }

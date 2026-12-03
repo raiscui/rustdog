@@ -63,15 +63,27 @@ pub(super) fn build_client_session_bridge(
         .wait()
         .map_err(to_io_error)?;
 
-    ensure_daemon_session_bridge_open(session, control_key, &session_id, timeout)?;
-
-    Ok(ZenohClientSessionBridge {
+    let mut bridge = ZenohClientSessionBridge {
         session_id,
         publisher,
         subscriber,
         session: session.clone(),
         to_daemon_key,
-    })
+    };
+
+    if let Err(err) = ensure_daemon_session_bridge_open(session, control_key, &bridge.session_id, timeout)
+    {
+        // 放弃会话时必须告诉 daemon 收尾 (RAI-564): ack 丢了不代表 daemon 没建 bridge,
+        // 它那边已经登记了 session_id 并起了转发线程, 不通知就没人关。
+        log::info!(
+            "zenoh client session bridge 建不起来, best-effort 发 @session-close: session_id={}",
+            bridge.session_id
+        );
+        let _ = close_client_session_bridge(&mut bridge);
+        return Err(err);
+    }
+
+    Ok(bridge)
 }
 
 pub(super) fn close_client_session_bridge(
@@ -500,7 +512,31 @@ pub(super) fn run_client_pty_attach_over_session_bridge_owned(
     }
 }
 
+/// 让 daemon 确认 session channel 已就绪, 失败按**同 session_id 重试一次**处理 (RAI-564)。
+///
+/// 单行路径 (`execute_remote_request_with_retry_on_timeout`) 对超时本来就重试一次,
+/// 一次性多行路径原先只试一次就把整条命令判死。重试用**同一个 session_id**: daemon 那边
+/// 若已经登记过这个 id, 第二次 query 会立刻应答, 也就同时盖住「ack 丢失」与「ack 迟到」两种形态;
+/// 换新 id 重开则只会在 daemon 上再留一个 bridge。
 fn ensure_daemon_session_bridge_open(
+    session: &zenoh::Session,
+    control_key: &str,
+    session_id: &str,
+    timeout: Duration,
+) -> io::Result<()> {
+    match try_ensure_daemon_session_bridge_open(session, control_key, session_id, timeout) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::TimedOut => {
+            log::warn!(
+                "zenoh session open 未拿到 ack, 同 session_id 重试一次: session_id={session_id}, cause={err}"
+            );
+            try_ensure_daemon_session_bridge_open(session, control_key, session_id, timeout)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn try_ensure_daemon_session_bridge_open(
     session: &zenoh::Session,
     control_key: &str,
     session_id: &str,
