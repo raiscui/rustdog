@@ -1503,6 +1503,12 @@ mod tests {
 
     #[test]
     fn full_upload_flow_commits_and_verifies() {
+        // 会话表是进程级单例: 别的并行用例 (尤其是按未来时钟调 `reap_idle_transfers`
+        // 的那几条) 会在本用例两次调用之间把它的会话扫掉, 于是同一条断言时而报
+        // 「offset 不连续」、时而报「未知 transfer_id」(2026-12-03 CI 上实测到)。
+        let _guard = TRANSFER_TABLE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let dir = std::env::temp_dir().join(format!("rdog-ft-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let target = dir.join("upload-ok.bin");
@@ -1597,6 +1603,12 @@ mod tests {
 
     #[test]
     fn digest_mismatch_cleans_up_partial() {
+        // 会话表是进程级单例: 别的并行用例 (尤其是按未来时钟调 `reap_idle_transfers`
+        // 的那几条) 会在本用例两次调用之间把它的会话扫掉, 于是同一条断言时而报
+        // 「offset 不连续」、时而报「未知 transfer_id」(2026-12-03 CI 上实测到)。
+        let _guard = TRANSFER_TABLE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let dir = std::env::temp_dir().join(format!("rdog-ft-mismatch-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let target = dir.join("upload-bad.bin");
@@ -1626,6 +1638,12 @@ mod tests {
 
     #[test]
     fn out_of_order_chunk_is_rejected() {
+        // 会话表是进程级单例: 别的并行用例 (尤其是按未来时钟调 `reap_idle_transfers`
+        // 的那几条) 会在本用例两次调用之间把它的会话扫掉, 于是同一条断言时而报
+        // 「offset 不连续」、时而报「未知 transfer_id」(2026-12-03 CI 上实测到)。
+        let _guard = TRANSFER_TABLE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let dir = std::env::temp_dir().join(format!("rdog-ft-ooo-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let target = dir.join("ooo.bin");
@@ -1646,6 +1664,12 @@ mod tests {
 
     #[test]
     fn download_roundtrip_matches_upload() {
+        // 会话表是进程级单例: 别的并行用例 (尤其是按未来时钟调 `reap_idle_transfers`
+        // 的那几条) 会在本用例两次调用之间把它的会话扫掉, 于是同一条断言时而报
+        // 「offset 不连续」、时而报「未知 transfer_id」(2026-12-03 CI 上实测到)。
+        let _guard = TRANSFER_TABLE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let dir = std::env::temp_dir().join(format!("rdog-ft-dl-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let source = dir.join("source.bin");
@@ -1687,6 +1711,12 @@ mod tests {
 
     #[test]
     fn oversize_chunk_is_rejected() {
+        // 会话表是进程级单例: 别的并行用例 (尤其是按未来时钟调 `reap_idle_transfers`
+        // 的那几条) 会在本用例两次调用之间把它的会话扫掉, 于是同一条断言时而报
+        // 「offset 不连续」、时而报「未知 transfer_id」(2026-12-03 CI 上实测到)。
+        let _guard = TRANSFER_TABLE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let dir = std::env::temp_dir().join(format!("rdog-ft-big-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let tid = unique_id("big");
@@ -1909,6 +1939,14 @@ mod tests {
     /// 未来的假时钟会把并行用例按真实时刻登记的会话一并判成过期 (RAI-594)。
     static SWEEP_TEST_LOCK: Mutex<()> = Mutex::new(());
 
+    /// 两把锁的**获取顺序**: 先 `SWEEP_TEST_LOCK`, 再 `TRANSFER_TABLE_TEST_LOCK`, 所有用例一致。
+    ///
+    /// 顺序不一致就是死锁: 一个线程持 TRANSFER 等 SWEEP, 另一个持 SWEEP 等 TRANSFER, 两个都不动,
+    /// 测试二进制挂到外层超时为止 (不会报哪个用例失败, 只会让整个 `test` job 僵住)。Rust 测试默认
+    /// 并行跑, 所以这只取决于调度运气 —— 越少见的挂起越难查。
+    ///
+    /// 需要两把锁的用例: 把 `_sweep_guard` 写在前、`_guard` 写在后。
+
     /// 只在"我这条用例的 id"上做断言, 不断言整表条数 —— 同进程并行跑的其他用例
     /// 随时可能在表里放着它们的会话, 整表计数必然 flaky。
     fn active_ids() -> Vec<String> {
@@ -2021,10 +2059,11 @@ mod tests {
     fn idle_reap_retires_the_session_but_keeps_the_partial_for_resume() {
         // 规格 §2.5 B4: 空闲只说明"没人来了", 不说明数据无效 —— 会话移出注册表, 半成品留到
         // 续传窗口末。删掉的代价是"客户端休眠 15 分钟就丢 178 MB, 回来只看到 written:0"。
-        let _guard = TRANSFER_TABLE_TEST_LOCK
+        // 两把都要: 顺序按模块约定的 SWEEP -> TRANSFER (反着会与另外五条互锁)。
+        let _sweep_guard = SWEEP_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let _sweep_guard = SWEEP_TEST_LOCK
+        let _guard = TRANSFER_TABLE_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let dir = std::env::temp_dir().join(format!("rdog-ft-idle-{}", std::process::id()));
@@ -2234,6 +2273,12 @@ mod tests {
 
     #[test]
     fn chunk_side_gate_rejects_writes_past_the_declared_size() {
+        // 会话表是进程级单例: 别的并行用例 (尤其是按未来时钟调 `reap_idle_transfers`
+        // 的那几条) 会在本用例两次调用之间把它的会话扫掉, 于是同一条断言时而报
+        // 「offset 不连续」、时而报「未知 transfer_id」(2026-12-03 CI 上实测到)。
+        let _guard = TRANSFER_TABLE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         // 声明可以撒谎: open 时按 size 拒过一次, 但"声明 size:1 然后一直发 chunk"必须在这里被拦住,
         // 否则暂存文件会无界增长 —— 这是本 lane 唯一能把被控端磁盘写满的路径。
         let dir = std::env::temp_dir().join(format!("rdog-ft-chunkgate-{}", std::process::id()));
@@ -2267,6 +2312,12 @@ mod tests {
 
     #[test]
     fn chunk_is_refused_when_the_partial_was_changed_behind_the_session() {
+        // 会话表是进程级单例: 别的并行用例 (尤其是按未来时钟调 `reap_idle_transfers`
+        // 的那几条) 会在本用例两次调用之间把它的会话扫掉, 于是同一条断言时而报
+        // 「offset 不连续」、时而报「未知 transfer_id」(2026-12-03 CI 上实测到)。
+        let _guard = TRANSFER_TABLE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         // 半成品被外部删掉/截断后再追加, 会把字节写到错误位置, 最后报一个跟原因无关的"摘要不符"。
         // 这里要求当场回稳定码。
         let dir = std::env::temp_dir().join(format!("rdog-ft-changed-{}", std::process::id()));
@@ -2381,6 +2432,12 @@ mod tests {
 
     #[test]
     fn session_limit_is_enforced_end_to_end() {
+        // 会话表是进程级单例: 别的并行用例 (尤其是按未来时钟调 `reap_idle_transfers`
+        // 的那几条) 会在本用例两次调用之间把它的会话扫掉, 于是同一条断言时而报
+        // 「offset 不连续」、时而报「未知 transfer_id」(2026-12-03 CI 上实测到)。
+        let _guard = TRANSFER_TABLE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         // 用 limit=0 让判定与"此刻表里有几个会话"无关 (并行用例也在同一张表里),
         // 这样断言的仍然是产品判据: 新 id 一律拒, 已有会话的续传一律放行。
         set_limits_for_tests(TransferLimits {
@@ -2525,7 +2582,18 @@ mod tests {
 
     #[test]
     fn partial_outside_the_resume_window_is_discarded_and_reported() {
+        // 会话表是进程级单例: 别的并行用例会在本用例两次调用之间把它的会话扫掉, 于是同一条断言
+        // 时而报「offset 不连续」、时而报「未知 transfer_id」(2026-12-03 CI 上实测到)。
+        //
+        // 这条用例确实要两把锁, 理由是它自己的两种脆弱性叠在一起:
+        //   - 复用同一个 transfer_id (靠 TRANSFER 挡住并行用例把会话摘走);
+        //   - 用**真实时钟**做 open, 而本用例的 sweep 用未来时钟 (on_disk_mtime + 10s) 回收过期
+        //     半成品 —— 那个未来时刻会把并行用例按真实时刻登记的会话一并判过期 (靠 SWEEP 挡住)。
+        // 顺序按模块约定的 SWEEP -> TRANSFER (反着会与另外五条互锁)。
         let _sweep_guard = SWEEP_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _guard = TRANSFER_TABLE_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 
