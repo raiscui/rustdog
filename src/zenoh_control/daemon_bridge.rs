@@ -62,7 +62,7 @@ pub(super) fn open_daemon_session_bridge(
     // 名字化 (RAI-1050): 让「哪一类线程没回收」能用 /proc/<pid>/task/*/comm 分开数,
     // 而不是靠日志猜。名字里带 session_id, 与其他 transport 线程区分得开。
     let bridge_thread_name = format!("rdog-bridge-{session_id}");
-    thread::Builder::new()
+    let bridge_thread = thread::Builder::new()
         .name(bridge_thread_name)
         .spawn(move || {
         let session_idle_timeout = Duration::from_secs(60);
@@ -391,6 +391,9 @@ pub(super) fn open_daemon_session_bridge(
             bridges.remove(&session_id);
         }
     });
+    // 线程起不来 (EAGAIN 等) 必须回给调用方, 由它把 session_id 从登记表撤掉;
+    // 静默丢弃会留下「已登记、无 bridge」的会话 (RAI-1050 评审 medium)。
+    bridge_thread.map_err(to_io_error)?;
 
     Ok(())
 }

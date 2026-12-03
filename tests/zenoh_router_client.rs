@@ -4193,11 +4193,40 @@ fn abandoned_session_should_close_daemon_bridge() {
         })
         .unwrap_or(0);
 
+    // 正对照 (RAI-1050 评审 medium): 客户端跑的时候必须真的看到过 `rdog-bridge-*`,
+    // 否则下面的「归零」没有对象 —— 前缀不匹配时计数恒 0, 用例会绿着漏掉被测面。
+    let seen_bridge = Arc::new(Mutex::new(0usize));
+    let sampler = {
+        let seen = Arc::clone(&seen_bridge);
+        let pid = baseline_pid;
+        std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while Instant::now() < deadline {
+                let mut count = 0usize;
+                if let Ok(tasks) = fs::read_dir(format!("/proc/{pid}/task")) {
+                    for entry in tasks.flatten() {
+                        if let Ok(comm) = fs::read_to_string(entry.path().join("comm")) {
+                            if comm.trim().starts_with("rdog-bridge-") {
+                                count += 1;
+                            }
+                        }
+                    }
+                }
+                if count > 0 {
+                    let mut seen = seen.lock().unwrap_or_else(|err| err.into_inner());
+                    *seen = (*seen).max(count);
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        })
+    };
     let (status, stdout, stderr) = run_control_multi_one_shot(
         &["--transport", "zenoh", "--target-name", &daemon_name],
         &["@ping"],
         Duration::from_secs(20),
     );
+    let _ = sampler.join();
+    let bridge_threads_seen = *seen_bridge.lock().unwrap_or_else(|err| err.into_inner());
     let closed = wait_until_output_contains(
         &mut daemon,
         &buffer,
@@ -4217,8 +4246,10 @@ fn abandoned_session_should_close_daemon_bridge() {
                 .expect("daemon 的 /proc/<pid>/task 必须可读, 否则这条断言没看到对象")
             {
                 let entry = entry.expect("task entry 必须可读");
-                let comm = fs::read_to_string(entry.path().join("comm"))
-                    .expect("task comm 必须可读");
+                // 线程可能在 read_dir 与读取之间退出: 读不到就跳过, 不算失败也不算对象。
+                let Ok(comm) = fs::read_to_string(entry.path().join("comm")) else {
+                    continue;
+                };
                 let comm = comm.trim();
                 if comm.starts_with("rdog-bridge-") {
                     bridge += 1;
@@ -4257,6 +4288,10 @@ fn abandoned_session_should_close_daemon_bridge() {
     // 只做在能看到 /proc 的平台上 —— 其余平台这里只有日志证据, 不是状态级证据。
     #[cfg(target_os = "linux")]
     {
+        assert!(
+            bridge_threads_seen >= 1,
+            "客户端跑的时候一次也没观察到 rdog-bridge-* 线程, 下面的归零断言没有对象"
+        );
         assert_eq!(
             bridge_threads_after, 0,
             "放弃会话后 rdog-bridge-* 线程必须回到 0 (60s 内): 残留 {bridge_threads_after} 条"
