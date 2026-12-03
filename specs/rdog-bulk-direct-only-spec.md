@@ -199,7 +199,7 @@ open 与每个 chunk 边界采样、读到非 `direct` 即拒; `path_class` 是*
 | A4 | `resume:true`, 半成品存在且 **mtime 在窗口内** | 允许: offset = 文件长度 | — |
 | A5 | `resume:true`, 半成品存在但 **mtime 超过窗口** | 允许, 但**删**该过期半成品, offset = 0, 并在响应里回报 | `stale_partial_discarded: true` |
 | A6 | `resume:false`, 存在半成品 | 允许: 显式声明从头来, **删**该半成品, offset = 0 | — |
-| A7 | 无既有半成品 | 允许: 只登记, 首个 `@file-chunk` 才落盘 | — |
+| A7 | 无既有半成品 | 允许: 登记; 非空上传等首个 `@file-chunk` 落盘, **零字节上传在 open 就建出空暂存文件** | — |
 
 三条容易读错的:
 

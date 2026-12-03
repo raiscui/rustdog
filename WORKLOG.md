@@ -10,6 +10,7 @@
 | 票 | 账本文件 |
 | --- | --- |
 | RAI-411 | `ledger/RAI-411.md` |
+| RAI-559 | `ledger/RAI-559.md` |
 | RAI-581 | `ledger/RAI-581.md` |
 | RAI-397 / RAI-429 | 见下文归档 (WORKLOG.md 内) |
 

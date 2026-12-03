@@ -371,6 +371,18 @@ pub fn execute_put_file(payload: &str) -> std::io::Result<Value> {
     };
     orphans.remove(&temp_path);
     drop(orphans);
+    // 零字节上传没有任何块, 而 `@file-end` 要对暂存文件算摘要 —— 只让第一块落盘建文件的话,
+    // 这条路径就只能 `sha256_file` 报 ENOENT, 让一个本该成功的空文件上传在打完
+    // "0/0 (100%)" 之后失败。所以空文件在 open 就建出来。
+    //
+    // 非空文件仍然等第一块: 那里本来就一定会建, 提前建只会让"登记了但一个字节都没收"的会话在盘
+    // 上先留一个空壳, 重启恢复时被当成可续的半成品。
+    //
+    // 这一处副作用位于所有准入判定之后 (大小上限、同 id 占用、同暂存路径占用都已拒过), 所以
+    // "拒绝必须零副作用"仍然成立。
+    if size == 0 {
+        ensure_staging_file(&temp_path)?;
+    }
     sessions.insert(
         transfer_id.clone(),
         TransferSession {
@@ -470,7 +482,7 @@ pub fn execute_file_chunk(payload: &str) -> std::io::Result<Value> {
     // 追加写 (open_append 保证 O_APPEND 语义, 与 session.written 一致)
     {
         use std::io::Write;
-        // 暂存目录在第一次真正落盘时才创建 —— open 阶段不产生任何磁盘副作用。
+        // 非空上传的暂存目录与文件在这里建 (open 只为零字节上传预先建一个空文件).
         if let Some(staging_dir) = temp_path.parent() {
             std::fs::create_dir_all(staging_dir)?;
         }
@@ -669,6 +681,21 @@ pub fn execute_file_read(payload: &str) -> std::io::Result<Value> {
         "eof": eof,
         "sha256": expected_sha256,
     }))
+}
+
+/// 在 open 阶段把暂存目录与暂存文件建出来 (已存在则不动)。
+///
+/// 只保证"文件存在且长度为 0"这一条: 续传时文件已经有内容, 这里不该截断它。`create` 不带
+/// `truncate` 正合此意 —— 需要从 0 重来时上面的 `remove_file` 已经先删过一次。
+fn ensure_staging_file(temp_path: &Path) -> std::io::Result<()> {
+    if let Some(staging_dir) = temp_path.parent() {
+        std::fs::create_dir_all(staging_dir)?;
+    }
+    std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .open(temp_path)
+        .map(|_| ())
 }
 
 /// 暂存路径是否指同一个文件。
@@ -1509,6 +1536,62 @@ mod tests {
             payload,
             "提交后目标文件内容一致"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zero_byte_upload_commits_an_empty_file() {
+        // RAI-559: 零字节上传没有块, 而 `@file-end` 要对着暂存文件算摘要 —— open 阶段没把暂存
+        // 文件建出来的话, 这条路径在打完 "0/0 (100%)" 之后报 `No such file or directory`。
+        let dir = std::env::temp_dir().join(format!("rdog-ft-zero-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("empty.bin");
+        let tid = unique_id("zero");
+        let empty_sha = format!("{:x}", Sha256::digest(b""));
+
+        let open = execute_put_file(&format!(
+            r#"{{"transfer_id":"{tid}","path":"{}","size":0,"sha256":"{empty_sha}","resume":false}}"#,
+            escape_json(&target.display().to_string())
+        ))
+        .unwrap();
+        assert_eq!(open["state"], "open");
+        assert_eq!(open["written"], 0);
+        // open 之后暂存文件必须已经存在 (A7 的落盘点), 否则 `@file-end` 无文件可读。
+        let temp_path = staging_path(&target).unwrap();
+        assert!(temp_path.exists(), "open 阶段就要建出暂存文件");
+
+        let end =
+            execute_file_end(&format!(r#"{{"transfer_id":"{tid}","sha256":"{empty_sha}"}}"#))
+                .unwrap();
+        assert_eq!(end["state"], "committed");
+        assert_eq!(end["size"], 0);
+        let landed = std::fs::read(&target).unwrap();
+        assert!(landed.is_empty(), "提交后目标文件是 0 字节");
+        assert!(!temp_path.exists(), "提交后暂存文件已被 rename 走");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_cancel_after_open_with_no_chunks_still_cleans_the_staging_file() {
+        // open 现在会建出空暂存文件, 取消路径必须把这条空文件也收掉 —— 否则每次"开了但没发块"
+        // 的上传都会在目标目录里留一个 0 字节残片, 而它就是别人续传时会认领的那份进度。
+        let dir = std::env::temp_dir().join(format!("rdog-ft-zero-cancel-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("cancelled-empty.bin");
+        let tid = unique_id("zero-cancel");
+
+        execute_put_file(&format!(
+            r#"{{"transfer_id":"{tid}","path":"{}","size":0,"resume":false}}"#,
+            escape_json(&target.display().to_string())
+        ))
+        .unwrap();
+        let temp_path = staging_path(&target).unwrap();
+        assert!(temp_path.exists());
+
+        let cancelled = execute_file_cancel(&format!(r#"{{"transfer_id":"{tid}"}}"#)).unwrap();
+        assert_eq!(cancelled["state"], "cancelled");
+        assert!(!temp_path.exists(), "取消后不得留下空暂存文件");
+        assert!(!target.exists(), "取消不得凭空造出目标文件");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

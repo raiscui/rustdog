@@ -825,16 +825,50 @@ fn progress_step(size: u64) -> u64 {
     (size / 20).max(1024 * 1024)
 }
 
-fn report_progress(direction: &str, offset: u64, size: u64) {
-    let percent = if size == 0 {
-        100
-    } else {
-        offset.saturating_mul(100) / size
-    };
-    eprintln!(
-        "{direction} {offset}/{size} ({percent}%) {}",
-        crate::build_info::build_tag()
-    );
+/// 一个方向的进度行输出, 内容相同的行只打一次。
+///
+/// 零字节下载会在首帧 (`get 0/0`) 和循环收尾 (`offset >= size`) 各打一条一模一样的行, 读起来
+/// 像"传了两遍"。两条触发条件都不能删 —— 首帧是"开始了"的信号 (卡住时靠它和死锁区分), 收尾是
+/// "真的到顶"的信号 —— 所以去重放在输出这一层。
+struct ProgressLines {
+    direction: &'static str,
+    last: Option<(u64, u64)>,
+}
+
+impl ProgressLines {
+    fn new(direction: &'static str) -> Self {
+        Self {
+            direction,
+            last: None,
+        }
+    }
+
+    fn report(&mut self, offset: u64, size: u64) {
+        if let Some(line) = self.line(offset, size) {
+            eprintln!("{line}");
+        }
+    }
+
+    /// 这一行该打什么; 与上一行相同则 `None`。
+    ///
+    /// 与 `report` 分开是为了让单测能直接断言"打了几行、打的是什么", 不必去抓 stderr ——
+    /// 抓 stderr 的用例在并行测试里会串台。
+    fn line(&mut self, offset: u64, size: u64) -> Option<String> {
+        if self.last == Some((offset, size)) {
+            return None;
+        }
+        self.last = Some((offset, size));
+        let percent = if size == 0 {
+            100
+        } else {
+            (offset.saturating_mul(100) / size).min(100)
+        };
+        Some(format!(
+            "{} {offset}/{size} ({percent}%) {}",
+            self.direction,
+            crate::build_info::build_tag()
+        ))
+    }
 }
 
 fn refuse_message(code: &str) -> String {
@@ -1445,7 +1479,8 @@ fn run_put_inner(
     let mut offset = written;
     let step = progress_step(size);
     let mut next_report = offset + step;
-    report_progress("put", offset, size);
+    let mut progress = ProgressLines::new("put");
+    progress.report(offset, size);
     while offset < size {
         let want = (size - offset).min(chunk_bytes as u64) as usize;
         let read = file
@@ -1490,7 +1525,7 @@ fn run_put_inner(
             .and_then(Value::as_u64)
             .unwrap_or(offset + read as u64);
         if offset >= next_report || offset >= size {
-            report_progress("put", offset, size);
+            progress.report(offset, size);
             next_report = offset + step;
         }
     }
@@ -1601,7 +1636,8 @@ fn run_get_inner(
         let mut offset = 0u64;
         let step = progress_step(size);
         let mut next_report = step;
-        report_progress("get", 0, size);
+        let mut progress = ProgressLines::new("get");
+        progress.report(0, size);
         loop {
             let want = (size - offset).min(chunk_bytes).max(1);
             let read_line = serde_json::json!({
@@ -1623,7 +1659,7 @@ fn run_get_inner(
             recorder.note_confirmed_chunk(bytes.len() as u64, data.len() as u64);
             offset += bytes.len() as u64;
             if offset >= next_report || offset >= size {
-                report_progress("get", offset, size);
+                progress.report(offset, size);
                 next_report = offset + step;
             }
             let eof = read.get("eof").and_then(Value::as_bool).unwrap_or(false);
@@ -1913,6 +1949,78 @@ mod tests {
             "回执里的摘要必须是本地文件的真值"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_zero_byte_put_succeeds_and_lands_the_empty_file_hash() {
+        // RAI-559: 零字节上传没有任何 chunk, 而 `@file-end` 要对暂存文件算摘要 —— 暂存文件若只在
+        // 第一块落盘时才创建, 这条路径就只能 ENOENT 失败 (现场: 打完 "put 0/0 (100%)" 再报错)。
+        let dir = scratch_dir("put-zero");
+        let local = dir.join("empty.bin");
+        std::fs::write(&local, b"").unwrap();
+        let remote = dir.join("landed-empty.bin");
+
+        let peer = LoopbackPeer::new(7);
+        let mut recorder = test_recorder(None);
+        let receipt = run_put_default_ids(
+            &peer,
+            &mut recorder,
+            &local,
+            &remote.to_string_lossy(),
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(receipt.bytes, 0);
+        assert_eq!(peer.chunk_count(), 0, "零字节不该发任何 @file-chunk");
+        let landed = std::fs::read(&remote).unwrap();
+        assert!(landed.is_empty(), "落地的必须是一个真正的空文件");
+        let empty_sha = format!("{:x}", Sha256::digest(b""));
+        assert_eq!(receipt.sha256, empty_sha, "回执摘要必须是空文件的哈希");
+        // 两端一致: 客户端算出来的和 daemon 在 @file-end 上算出来的都是空文件哈希。
+        let end_line = peer
+            .seen()
+            .into_iter()
+            .find(|line| line.starts_with("@file-end:"))
+            .expect("@file-end 必须发出");
+        assert!(
+            end_line.contains(&empty_sha),
+            "@file-end 声明的摘要必须是空文件哈希: {end_line}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_zero_byte_get_succeeds_and_reports_the_first_progress_line_once() {
+        // RAI-559 附带项: 零字节下载的首帧 ("get 0/0") 与循环收尾都会触发报进度, 两条内容完全
+        // 相同 —— 读起来像传了两遍。这里直接对去重器断言, 不抓 stderr (并行用例会串台)。
+        let dir = scratch_dir("get-zero");
+        let remote = dir.join("remote-empty.bin");
+        std::fs::write(&remote, b"").unwrap();
+        let local = dir.join("landed-empty.bin");
+
+        let peer = LoopbackPeer::new(9);
+        let mut recorder = test_recorder(None);
+        let receipt = run_get(&peer, &mut recorder, &remote.to_string_lossy(), &local).unwrap();
+
+        assert_eq!(receipt.bytes, 0);
+        assert!(std::fs::read(&local).unwrap().is_empty());
+        assert_eq!(receipt.sha256, format!("{:x}", Sha256::digest(b"")));
+
+        let mut progress = ProgressLines::new("get");
+        let first = progress.line(0, 0).expect("首帧必须报一行");
+        assert!(first.contains("get 0/0 (100%)"), "{first}");
+        assert_eq!(progress.line(0, 0), None, "同文行不得重复");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_progress_percentage_never_exceeds_one_hundred() {
+        // 当前不可达 (open 阶段已拒 written > size, chunk 记账有界), 但饱和乘除本身没有上界:
+        // 一旦哪天多记一个字节, 进度行就会打出 (101%) 这种东西。
+        let mut progress = ProgressLines::new("put");
+        let line = progress.line(200, 100).expect("首行必须打");
+        assert!(line.contains("(100%)"), "百分比必须 clamp 到 100: {line}");
     }
 
     #[test]
