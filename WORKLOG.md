@@ -1356,3 +1356,14 @@ relay 计数)」。真机证据: A 云机 → B razer 的 524,288 B 直连上传
 join 证明的是"该次尝试两端 delta 都为 0", 正对照要证明的是"同一套仪表能测到非零"—— 我 11-27
 把前者读成了后者。RUST-38 报告原文即写"正对照未建立", 并明确不能借成功直连的 join 给 abort 判零。
 三处载体 (判读/报告 §7/规格实现状态注) 同步更正; A 类结论不受影响。
+
+
+## [2026-12-03] RAI-564 P1: session-open ack 丢失重试 + 放弃会话补发 @session-close
+
+- 一次性 `@ping` 的 `@session-open` ack 丢失时用同一 `session_id` 重试一次; 放弃会话时 best-effort 发 `@session-close`; daemon 侧加 `bridge open/closed` 两条 info 回读 (RAI-564)。
+- 诊断旋钮 `RDOG_DIAGNOSTIC_SKIP_SESSION_OPEN_ACKS` 写进 `specs/zenoh-control-plane-plan.md`: 诊断面、默认 0、只认环境变量。
+- 评审 medium 属实并已修: `abandoned_session_should_close_daemon_bridge` 原先 kill 后才读 `/proc` ⇒ 恒真; 改成 kill 前读 + 轮询到基线 + 读不出即失败后**当场红**, 证明线程未回收 ⇒ 该用例 `#[ignore]` 指向 **RAI-1050**, PR 描述收回「泄漏被堵」。
+- 提交: fa291d7
+- 提交: 92e278d
+- 提交: 4d1f0a6
+- 提交: 见本提交 (账本)

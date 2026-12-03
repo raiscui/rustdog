@@ -816,3 +816,14 @@ query.rs (verb) 与 selector 富化留在 control_ax 侧。缓存不动。
 - 载体里的公式类断言要能指回代码里的唯一定义; 指不回去的, 多半是抄来的,
   抄的时候丢条件
 - "未核实"要有到期动作, 否则它会带着一个主动误导的公式静默过期
+
+
+## [2026-12-03] RAI-564 P1: session-open ack 丢失重试 + 放弃会话补发 @session-close
+
+- 一次性 `@ping` 的 `@session-open` ack 丢失时用同一 `session_id` 重试一次; 放弃会话时 best-effort 发 `@session-close`; daemon 侧加 `bridge open/closed` 两条 info 回读 (RAI-564)。
+- 诊断旋钮 `RDOG_DIAGNOSTIC_SKIP_SESSION_OPEN_ACKS` 写进 `specs/zenoh-control-plane-plan.md`: 诊断面、默认 0、只认环境变量。
+- 评审 medium 属实并已修: `abandoned_session_should_close_daemon_bridge` 原先 kill 后才读 `/proc` ⇒ 恒真; 改成 kill 前读 + 轮询到基线 + 读不出即失败后**当场红**, 证明线程未回收 ⇒ 该用例 `#[ignore]` 指向 **RAI-1050**, PR 描述收回「泄漏被堵」。
+- 提交: fa291d7
+- 提交: 92e278d
+- 提交: 4d1f0a6
+- 提交: 见本提交 (账本)

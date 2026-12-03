@@ -998,3 +998,14 @@ Actions 复开后的**第一轮** Windows job 报了 6 个失败, 其中 4 个�
   Windows runner 的 Defender 扫描、PowerShell 首次启动的 NGEN 预热。
 - 真机 (rais-razer.local) 无 Rust 工具链, 本机又因 rustup 组件下载被环境权限门
   挡住 (见 WORKLOG 同日条目) → **Windows 侧验证目前只能靠 CI runner**。
+
+
+## [2026-12-03] RAI-564 P1: session-open ack 丢失重试 + 放弃会话补发 @session-close
+
+- 一次性 `@ping` 的 `@session-open` ack 丢失时用同一 `session_id` 重试一次; 放弃会话时 best-effort 发 `@session-close`; daemon 侧加 `bridge open/closed` 两条 info 回读 (RAI-564)。
+- 诊断旋钮 `RDOG_DIAGNOSTIC_SKIP_SESSION_OPEN_ACKS` 写进 `specs/zenoh-control-plane-plan.md`: 诊断面、默认 0、只认环境变量。
+- 评审 medium 属实并已修: `abandoned_session_should_close_daemon_bridge` 原先 kill 后才读 `/proc` ⇒ 恒真; 改成 kill 前读 + 轮询到基线 + 读不出即失败后**当场红**, 证明线程未回收 ⇒ 该用例 `#[ignore]` 指向 **RAI-1050**, PR 描述收回「泄漏被堵」。
+- 提交: fa291d7
+- 提交: 92e278d
+- 提交: 4d1f0a6
+- 提交: 见本提交 (账本)

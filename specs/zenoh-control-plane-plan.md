@@ -211,9 +211,10 @@ If future upstream connectivity is needed, define it separately rather than reus
 
 ## 诊断旋钮：`RDOG_DIAGNOSTIC_SKIP_SESSION_OPEN_ACKS`（RAI-564）
 
-**这是诊断面，不是配置面。** daemon 启动时读一次环境变量 `RDOG_DIAGNOSTIC_SKIP_SESSION_OPEN_ACKS`（默认 `0` =
-不生效）：前 N 次 `@session-open` 只把 bridge 建起来、**不回 ack**，并在启动时用 `warn` 打
-「仅诊断、生产请勿设置」。
+**这是诊断面，不是配置面。** daemon **首次处理 `@session-open` 时**读一次环境变量 `RDOG_DIAGNOSTIC_SKIP_SESSION_OPEN_ACKS`
+（默认 `0` = 不生效，进程内只读一次）：前 N 次 `@session-open` 只把 bridge 建起来、**不回 ack**，
+并在读到非 0 的那一次用 `warn` 打「仅诊断、生产请勿设置」（不是 daemon 启动横幅 —— 读的是旋钮
+真正生效的那一刻）。
 
 - 唯一用途：把「`@session-open` 的 ack 丢失」做成**确定性输入**，好让回归用例证明
   「一次性 `@ping` 的绿来自同 session_id 的重试」，而不是「这一轮恰好没丢」。
