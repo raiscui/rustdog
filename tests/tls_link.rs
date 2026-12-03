@@ -260,6 +260,130 @@ async fn idle_pty_link_should_not_burn_daemon_cpu() {
     .expect("TLS idle CPU test exceeded its time limit");
 }
 
+/// RAI-581: 对端**完全不读**时, `close()` 不能无限等那个占着 `write_gate` 的 `write_all`。
+///
+/// 形状: 8 MiB 写入先把 socket 与 rustls 的发送缓冲塞满, `write_all` 于是卡在 `write_bytes` 的
+/// 等可写上并一直持着 `write_gate`; 此刻 `close()` 进来争同一把 gate。
+///
+/// 负对照: 把 `close()` 里的 `tokio::time::timeout(CLOSE_TIMEOUT, self.write_gate.lock())` 换回
+/// 裸的 `zasynclock!(self.write_gate)`, 这条用例就重新变成"超时未返回"(实测 20 s 的
+/// `timeout` 都拿不回它)。**判据是"有界 + 明确报未排空", 不是"返回了就算过"** —— 只把等待
+/// 缩到一个更小的实现里而不报错, 就成了丢字节还报成功 (RAI-524 评审 severe 的同一个错)。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn close_must_not_wait_forever_for_a_backpressured_write() {
+    // 关掉 5 s 期限之后这条会挂到外层的超时; 给足余量让"有界"这件事本身有分辨力。
+    const BOUND: Duration = Duration::from_secs(20);
+    timeout(BOUND, async {
+        let (link, peer) = tls_pair().await;
+        let payload = (0..8 * 1024 * 1024).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+
+        let writer = {
+            let link = link.clone();
+            tokio::spawn(async move { link.write_all(&payload).await })
+        };
+        // 对端一个字节都不读: 发送缓冲必然填满, 写入停在上面的 await 里并持有 write_gate。
+        sleep(Duration::from_millis(1500)).await;
+        assert!(
+            !writer.is_finished(),
+            "写入本该卡在背压里, 否则测不到争 gate 这条路径"
+        );
+
+        let started = std::time::Instant::now();
+        let closed = timeout(BOUND, link.close()).await;
+        let elapsed = started.elapsed();
+        eprintln!("close={:?} after {elapsed:?}", closed.as_ref().map(|r| r.is_ok()));
+        let closed = closed.expect("close() never returned: waiting for write_gate has no bound");
+        let err = closed.expect_err("close() must not report success when it could not drain");
+        let text = err.to_string();
+        assert!(
+            text.contains("tls_close_gate_timeout"),
+            "未排空必须有独立的错误码, 否则调用方分不出排干净了与丢了: {text}"
+        );
+        assert!(text.contains("not drained"), "错误文本要说清未排空: {text}");
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "close() 的 gate 期限必须真的生效, 实测 {elapsed:?}"
+        );
+
+        // 超时必须把 `closed` 取消掉, 否则卡住的写入会继续占着 gate 等一个永远不会可写的
+        // socket, 那个 future 就再也退不出来了。
+        let writer = timeout(Duration::from_secs(10), writer)
+            .await
+            .expect("the stuck write must be woken up by close(): closed was not cancelled")
+            .expect("writer task panicked");
+        assert!(
+            writer.is_err(),
+            "取消之后在途写入必须报错退出, 而不是假装写完"
+        );
+        std::mem::forget(peer);
+    })
+    .await
+    .expect("TLS close-under-backpressure test exceeded its time limit");
+}
+
+/// RAI-581 评审 (low) 的反例: **慢但在推进**的写入不能被关闭一起杀掉。
+///
+/// 前一条用例钉"卡死"那一侧 (`close()` 必须有界返回); 这一条钉另一侧: 判据是**有没有进展**,
+/// 而不是"等了多久"。8 MiB 以约 10 ms / 64 KiB 的速度被对端消费, 全程远超 5 s, 但一直在往前
+/// 走 —— 期间进场的 `close()` 必须等它写完、照常排空、返回 `Ok`。
+///
+/// **`close()` 必须真的与写入并发**, 从另一个任务发起: 顺序调用 (写完再关) 永远测不到争 gate
+/// 那条路径 —— 第一版就是这么写的, 负对照 (把判据换回墙钟) 照样通过, 等于测了个空。
+///
+/// 负对照: 把 `acquire_write_gate_for_close` 换回"等满 5 s 就收手"的墙钟判法, 这条以
+/// `close` 返回 `Err(tls_close_gate_timeout)` 且 `received < payload.len()` 变红。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn close_must_not_kill_a_slow_but_progressing_write() {
+    const BOUND: Duration = Duration::from_secs(120);
+    timeout(BOUND, async {
+        let (link, mut peer) = tls_pair().await;
+        let payload = (0..8 * 1024 * 1024).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+
+        let writer = {
+            let link = link.clone();
+            let payload = payload.clone();
+            tokio::spawn(async move { link.write_all(&payload).await })
+        };
+        // 对端慢读: 全程远超 5 s, 但每一小步都在推进。
+        let reader = tokio::spawn(async move { drip_read(&mut peer, Duration::from_millis(10)).await });
+
+        // 让写入先跑起来并把 gate 拿住, 再从另一个任务发起关闭。
+        sleep(Duration::from_millis(300)).await;
+        assert!(!writer.is_finished(), "写入本该还在进行, 否则测不到「慢但在推进」这一侧");
+        let closer = {
+            let link = link.clone();
+            tokio::spawn(async move { link.close().await })
+        };
+
+        let closed = timeout(BOUND, closer)
+            .await
+            .expect("concurrent close() never returned")
+            .expect("closer task panicked");
+        let written = timeout(BOUND, writer)
+            .await
+            .expect("the progressing write never finished")
+            .expect("writer task panicked");
+        let received = reader.await.unwrap();
+        eprintln!(
+            "close={:?}; write={:?}; received={}/{}",
+            closed.as_ref().map(|_| "ok"),
+            written.as_ref().map(|_| "ok"),
+            received.len(),
+            payload.len()
+        );
+        closed.expect("close must not give up on a write that is still making progress");
+        written.expect("the progressing write must be allowed to finish");
+        assert_eq!(
+            received.len(),
+            payload.len(),
+            "慢但在推进的写入被关闭打断了: 排空没有等到它写完"
+        );
+        assert!(received == payload, "排空过程中字节被改动");
+    })
+    .await
+    .expect("TLS slow-write close test exceeded its time limit");
+}
+
 /// 负对照: 去掉整调用 `write_gate`, 对端慢读时一次 `write_all` 会被拆成多次 poll, 另一个写入
 /// 就插进帧体中间, 长度前缀或帧体齐整性断言变红。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
