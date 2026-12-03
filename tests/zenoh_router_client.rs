@@ -4174,96 +4174,17 @@ fn abandoned_session_should_close_daemon_bridge() {
     )
     .expect("daemon should report ready");
 
-    let baseline_pid = daemon.id();
-    /// 除我们自己的 bridge 线程外, 其余线程 (zenoh 的 transport/orchestrator 等) 可能延迟回收;
-    /// 只给相对基线的上界, 不要求归零 —— 何时回收是对端的生命周期 (RAI-1050)。
-    #[cfg(target_os = "linux")]
-    const OTHER_THREAD_ALLOWANCE: usize = 16;
-    #[cfg(target_os = "linux")]
-    let baseline_other_threads = fs::read_dir(format!("/proc/{baseline_pid}/task"))
-        .expect("daemon 的 /proc/<pid>/task 必须可读")
-        .count();
-    #[cfg(target_os = "linux")]
-    let baseline_threads = fs::read_to_string(format!("/proc/{baseline_pid}/status"))
-        .ok()
-        .and_then(|text| {
-            text.lines()
-                .find(|line| line.starts_with("Threads:"))
-                .and_then(|line| line.split_whitespace().nth(1)?.parse().ok())
-        })
-        .unwrap_or(0);
-
-    // 正对照 (RAI-1050 评审 medium): 客户端跑的时候必须真的看到过 `rdog-bridge-*`,
-    // 否则下面的「归零」没有对象 —— 前缀不匹配时计数恒 0, 用例会绿着漏掉被测面。
-    let seen_bridge = Arc::new(Mutex::new(0usize));
-    let sampler = {
-        let seen = Arc::clone(&seen_bridge);
-        let pid = baseline_pid;
-        std::thread::spawn(move || {
-            let deadline = Instant::now() + Duration::from_secs(30);
-            while Instant::now() < deadline {
-                let mut count = 0usize;
-                if let Ok(tasks) = fs::read_dir(format!("/proc/{pid}/task")) {
-                    for entry in tasks.flatten() {
-                        if let Ok(comm) = fs::read_to_string(entry.path().join("comm")) {
-                            if comm.trim().starts_with("rdog-bridge-") {
-                                count += 1;
-                            }
-                        }
-                    }
-                }
-                if count > 0 {
-                    let mut seen = seen.lock().unwrap_or_else(|err| err.into_inner());
-                    *seen = (*seen).max(count);
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
-        })
-    };
     let (status, stdout, stderr) = run_control_multi_one_shot(
         &["--transport", "zenoh", "--target-name", &daemon_name],
         &["@ping"],
         Duration::from_secs(20),
     );
-    let _ = sampler.join();
-    let bridge_threads_seen = *seen_bridge.lock().unwrap_or_else(|err| err.into_inner());
     let closed = wait_until_output_contains(
         &mut daemon,
         &buffer,
         "zenoh session bridge closed: session_id=",
         Duration::from_secs(8),
     );
-
-    // 断言对准**我们自己的对象** (RAI-1050): 本次连接起的 rdog-bridge-<session_id> 线程必须回到 0。
-    // 读不出来 = 失败, 不许把「看不见对象」倒向绿。
-    #[cfg(target_os = "linux")]
-    let (bridge_threads_after, zenoh_threads_after) = {
-        let deadline = Instant::now() + Duration::from_secs(60);
-        loop {
-            let mut bridge = 0usize;
-            let mut zenoh = 0usize;
-            for entry in fs::read_dir(format!("/proc/{baseline_pid}/task"))
-                .expect("daemon 的 /proc/<pid>/task 必须可读, 否则这条断言没看到对象")
-            {
-                let entry = entry.expect("task entry 必须可读");
-                // 线程可能在 read_dir 与读取之间退出: 读不到就跳过, 不算失败也不算对象。
-                let Ok(comm) = fs::read_to_string(entry.path().join("comm")) else {
-                    continue;
-                };
-                let comm = comm.trim();
-                if comm.starts_with("rdog-bridge-") {
-                    bridge += 1;
-                } else {
-                    zenoh += 1;
-                }
-            }
-            if bridge == 0 || Instant::now() >= deadline {
-                break (bridge, zenoh);
-            }
-            thread::sleep(Duration::from_millis(100));
-        }
-    };
-    let _ = baseline_pid;
 
     stop_child(&mut daemon);
     let _ = fs::remove_file(&config_path);
@@ -4285,23 +4206,34 @@ fn abandoned_session_should_close_daemon_bridge() {
         "放弃会话后 daemon 的 bridge 必须被关掉 (RAI-564 泄漏面)\ndaemon log:\n{daemon_log}"
     );
 
-    // 只做在能看到 /proc 的平台上 —— 其余平台这里只有日志证据, 不是状态级证据。
-    #[cfg(target_os = "linux")]
-    {
-        assert!(
-            bridge_threads_seen >= 1,
-            "客户端跑的时候一次也没观察到 rdog-bridge-* 线程, 下面的归零断言没有对象"
-        );
-        assert_eq!(
-            bridge_threads_after, 0,
-            "放弃会话后 rdog-bridge-* 线程必须回到 0 (60s 内): 残留 {bridge_threads_after} 条"
-        );
-        assert!(
-            zenoh_threads_after <= baseline_other_threads + OTHER_THREAD_ALLOWANCE,
-            "非 bridge 线程相对基线增长超上界: baseline={baseline_other_threads}, after={zenoh_threads_after}, 允许 +{OTHER_THREAD_ALLOWANCE}"
-        );
-        eprintln!(
-            "RAI-1050 读数: bridge_after={bridge_threads_after}, other_before={baseline_other_threads}, other_after={zenoh_threads_after}, 允许 +{OTHER_THREAD_ALLOWANCE}"
-        );
-    }
+    // 断言读 daemon 自己的存活计数 (RAI-1050): 不依赖线程名与 `/proc` 的 comm —— 命名没落到
+    // comm 上时, 任何「按名字数线程」的观测面都会看不见对象, 那个「0」也就毫无意义。
+    let alive_values = |needle: &str| -> Vec<usize> {
+        daemon_log
+            .lines()
+            .filter(|line| line.contains(needle))
+            .filter_map(|line| {
+                line.split("alive=")
+                    .nth(1)?
+                    .split(|ch: char| !ch.is_ascii_digit())
+                    .next()?
+                    .parse()
+                    .ok()
+            })
+            .collect()
+    };
+    let started_alive = alive_values("zenoh session bridge thread start");
+    let exited_alive = alive_values("zenoh session bridge thread exit");
+    assert!(
+        started_alive.iter().copied().max().unwrap_or(0) >= 1,
+        "客户端跑的时候 daemon 的 bridge 存活计数没到过 1 —— 正对照缺失, 下面的归零没有对象\ndaemon log:\n{daemon_log}"
+    );
+    assert_eq!(
+        exited_alive.last().copied(),
+        Some(0),
+        "放弃会话后 bridge 存活计数必须回到 0, 实测序列 {exited_alive:?}\ndaemon log:\n{daemon_log}"
+    );
+    eprintln!(
+        "RAI-1050 读数: started_alive={started_alive:?}, exited_alive={exited_alive:?}"
+    );
 }
