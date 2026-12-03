@@ -24,6 +24,15 @@ use crate::{
 ///
 /// 这里负责把 `to-daemon` 的文本 frame 翻译为 PTY lifecycle 或普通 control outcome,
 /// 并把结果统一发回 `to-control`。
+/// 存活的 bridge 线程数 (RAI-1050)。**不依赖线程名/comm** —— 命名没落到 comm 上时,
+/// 一切「按名字数线程」的观测面都会看不见对象, 于是「0 条」既可能真退了也可能压根没数到。
+static ALIVE_BRIDGE_THREADS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+fn alive_bridge_threads() -> usize {
+    ALIVE_BRIDGE_THREADS.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 pub(super) fn open_daemon_session_bridge(
     session: &zenoh::Session,
     keyexpr_root: &str,
@@ -59,7 +68,18 @@ pub(super) fn open_daemon_session_bridge(
     let shell = shell.to_owned();
     let session_id = session_id.to_owned();
 
-    thread::spawn(move || {
+    // 名字化 (RAI-1050): 让「哪一类线程没回收」能用 /proc/<pid>/task/*/comm 分开数,
+    // 而不是靠日志猜。名字里带 session_id, 与其他 transport 线程区分得开。
+    let bridge_thread_name = format!("rdog-bridge-{session_id}");
+    let bridge_thread = thread::Builder::new()
+        .name(bridge_thread_name)
+        .spawn(move || {
+        ALIVE_BRIDGE_THREADS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        log::info!(
+            "zenoh session bridge thread start: session_id={session_id}, alive={}, tid={:?}",
+            alive_bridge_threads(),
+            std::thread::current().id()
+        );
         let session_idle_timeout = Duration::from_secs(60);
         let session_active_poll = Duration::from_millis(25);
         let mut active_pty_session = None::<crate::pty_control::AttachedPtySession>;
@@ -148,8 +168,18 @@ pub(super) fn open_daemon_session_bridge(
                             if let Ok(mut bridges) = active_session_bridges.lock() {
                                 bridges.remove(&session_id);
                             }
-                            log::info!("zenoh session bridge closed: session_id={session_id}");
+                            log::info!(
+                                "zenoh session bridge closed: session_id={session_id}, alive={}, tid={:?}",
+                                alive_bridge_threads(),
+                                std::thread::current().id()
+                            );
                             let _ = publish_zenoh_text(&publisher, "@response 0");
+                            let alive =
+                                ALIVE_BRIDGE_THREADS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) - 1;
+                            log::info!(
+                                "zenoh session bridge thread exit: session_id={session_id}, alive={alive}, tid={:?}",
+                                std::thread::current().id()
+                            );
                             return;
                         }
                     }
@@ -385,6 +415,9 @@ pub(super) fn open_daemon_session_bridge(
             bridges.remove(&session_id);
         }
     });
+    // 线程起不来 (EAGAIN 等) 必须回给调用方, 由它把 session_id 从登记表撤掉;
+    // 静默丢弃会留下「已登记、无 bridge」的会话 (RAI-1050 评审 medium)。
+    bridge_thread.map_err(to_io_error)?;
 
     Ok(())
 }

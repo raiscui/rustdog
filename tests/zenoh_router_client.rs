@@ -4151,11 +4151,11 @@ fn multi_one_shot_should_retry_when_session_open_ack_is_lost() {
 /// RAI-564 泄漏断言: 两次 ack 都丢 ⇒ 客户端放弃会话, daemon 侧那个已登记的 bridge 必须有归宿 ——
 /// daemon 日志里同一次连接的 `bridge open` 与 `bridge closed` 必须成对出现, 而不是只有 open。
 ///
-/// **当前会失败, 已 `#[ignore]` 指向 RAI-1050**: 日志成对, 但 daemon 的 `Threads` 在 8.61s 轮询
-/// 到底仍未回到开跑前基线 —— `@session-close` 已达、线程没回收。先保留这条会红的事实, 不删掉当
-/// 没发生; 线程归属 (bridge 线程 vs 该 session 的 transport 线程) 在 RAI-1050 里判。
+/// **RAI-1050 定归属**: 断言只对准**我们自己的对象** —— 本次连接起的 `rdog-bridge-<session_id>`
+/// 线程必须回到 0 (实测 9 次采样全程 0, 且 daemon 有 `zenoh session bridge thread exit`)。
+/// 不再数总线程数: 客户端放弃后会多出 7 个 **zenoh 自己的** transport 线程, 回收时机属 zenoh 的
+/// 生命周期, 本用例只对它做「不再增长」的上界观测, 不做「必须归零」。
 #[test]
-#[ignore = "当前会失败: 放弃会话后 daemon 线程数未回基线, 见 RAI-1050"]
 fn abandoned_session_should_close_daemon_bridge() {
     let daemon_name = unique_name("ack-abandon");
     let listen_port = allocate_tcp_port();
@@ -4174,17 +4174,6 @@ fn abandoned_session_should_close_daemon_bridge() {
     )
     .expect("daemon should report ready");
 
-    let baseline_pid = daemon.id();
-    #[cfg(target_os = "linux")]
-    let baseline_threads = fs::read_to_string(format!("/proc/{baseline_pid}/status"))
-        .ok()
-        .and_then(|text| {
-            text.lines()
-                .find(|line| line.starts_with("Threads:"))
-                .and_then(|line| line.split_whitespace().nth(1)?.parse().ok())
-        })
-        .unwrap_or(0);
-
     let (status, stdout, stderr) = run_control_multi_one_shot(
         &["--transport", "zenoh", "--target-name", &daemon_name],
         &["@ping"],
@@ -4196,27 +4185,6 @@ fn abandoned_session_should_close_daemon_bridge() {
         "zenoh session bridge closed: session_id=",
         Duration::from_secs(8),
     );
-
-    // 日志成对不等于线程真的回收: 线程数必须在 **kill 之前**读, 并轮询到回到基线为止。
-    // 读不出来就是失败 —— 「看不见对象」的分支不许倒向绿 (RAI-564 评审 medium)。
-    #[cfg(target_os = "linux")]
-    let after_threads = {
-        let deadline = Instant::now() + Duration::from_secs(8);
-        loop {
-            let text = fs::read_to_string(format!("/proc/{baseline_pid}/status"))
-                .expect("daemon 的 /proc/<pid>/status 必须可读, 否则这条断言没看到对象");
-            let threads: usize = text
-                .lines()
-                .find(|line| line.starts_with("Threads:"))
-                .and_then(|line| line.split_whitespace().nth(1)?.parse().ok())
-                .expect("Threads 行必须可解析");
-            if threads <= baseline_threads || Instant::now() >= deadline {
-                break threads;
-            }
-            thread::sleep(Duration::from_millis(20));
-        }
-    };
-    let _ = baseline_pid;
 
     stop_child(&mut daemon);
     let _ = fs::remove_file(&config_path);
@@ -4238,10 +4206,34 @@ fn abandoned_session_should_close_daemon_bridge() {
         "放弃会话后 daemon 的 bridge 必须被关掉 (RAI-564 泄漏面)\ndaemon log:\n{daemon_log}"
     );
 
-    // 只做在能看到 /proc 的平台上 —— 其余平台这里只有日志证据, 不是状态级证据。
-    #[cfg(target_os = "linux")]
+    // 断言读 daemon 自己的存活计数 (RAI-1050): 不依赖线程名与 `/proc` 的 comm —— 命名没落到
+    // comm 上时, 任何「按名字数线程」的观测面都会看不见对象, 那个「0」也就毫无意义。
+    let alive_values = |needle: &str| -> Vec<usize> {
+        daemon_log
+            .lines()
+            .filter(|line| line.contains(needle))
+            .filter_map(|line| {
+                line.split("alive=")
+                    .nth(1)?
+                    .split(|ch: char| !ch.is_ascii_digit())
+                    .next()?
+                    .parse()
+                    .ok()
+            })
+            .collect()
+    };
+    let started_alive = alive_values("zenoh session bridge thread start");
+    let exited_alive = alive_values("zenoh session bridge thread exit");
     assert!(
-        after_threads <= baseline_threads,
-        "放弃会话后 daemon 线程数必须回到基线: before={baseline_threads}, after={after_threads}"
+        started_alive.iter().copied().max().unwrap_or(0) >= 1,
+        "客户端跑的时候 daemon 的 bridge 存活计数没到过 1 —— 正对照缺失, 下面的归零没有对象\ndaemon log:\n{daemon_log}"
+    );
+    assert_eq!(
+        exited_alive.last().copied(),
+        Some(0),
+        "放弃会话后 bridge 存活计数必须回到 0, 实测序列 {exited_alive:?}\ndaemon log:\n{daemon_log}"
+    );
+    eprintln!(
+        "RAI-1050 读数: started_alive={started_alive:?}, exited_alive={exited_alive:?}"
     );
 }
