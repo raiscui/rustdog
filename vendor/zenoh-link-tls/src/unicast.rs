@@ -82,6 +82,13 @@ pub struct LinkUnicastTls {
     /// 关闭信号。close() 推完待发字节后取消, 让仍在等唤醒的任务立刻醒来看到终止, 而不是
     /// 靠定时重试捱到下一次 poll。
     closed: CancellationToken,
+    /// 当前持 `write_gate` 的调用**最后一次真正写入字节**的时刻 (epoch ms), 没有在途写入时 `None`。
+    ///
+    /// 这是「关闭不杀慢写入」的依据: `close()` 判断该不该收手看的是这个时刻有没有往前走, 而不是
+    /// 自己等了多久。只按总时长判会把「对端在慢慢读、写入一直在推进」的大传输一起杀掉 ——
+    /// 8 MiB @ 1.6 MB/s 就是 5 s, 那不是卡住。
+    write_progress_ms: std::sync::atomic::AtomicU64,
+    write_in_flight: std::sync::atomic::AtomicBool,
     mtu: BatchSize,
     expiration_manager: Option<LinkCertExpirationManager>,
 }
@@ -103,6 +110,16 @@ impl std::task::Wake for Wake {
         self.permits.add_permits(1);
     }
 }
+
+/// `close()` 等 `write_gate` 的**无进展**预算: 在途写入连续这么久一个字节都没写出去, 才算卡住。
+///
+/// 不是"等这么久就收手" —— 慢但在推进的写入会重新计满预算 (见
+/// [`LinkUnicastTls::acquire_write_gate_for_close`])。只按墙钟判会让 8 MiB @ 1.6 MB/s 这种
+/// 正常但慢的传输在 `close()` 到来时被一起杀掉 (RAI-581 评审 low)。
+const CLOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// `close()` 拿到 `write_gate` 之后排空 flush/shutdown 的期限。
+const CLOSE_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 impl LinkUnicastTls {
     fn new(
@@ -178,6 +195,8 @@ impl LinkUnicastTls {
                 permits: tokio::sync::Semaphore::new(0),
             }),
             closed: CancellationToken::new(),
+            write_progress_ms: std::sync::atomic::AtomicU64::new(0),
+            write_in_flight: std::sync::atomic::AtomicBool::new(false),
             mtu,
             expiration_manager,
         }
@@ -207,7 +226,12 @@ impl LinkUnicastTls {
             {
                 let _guard = zasynclock!(self.tls_mtx);
                 match self.try_write_locked(buffer) {
-                    Ok(Some(written)) => return Ok(written),
+                    Ok(Some(written)) => {
+                        if written > 0 {
+                            self.stamp_write_progress();
+                        }
+                        return Ok(written);
+                    }
                     Ok(None) => {}
                     Err(err) => {
                         self.closed.cancel();
@@ -322,20 +346,38 @@ impl LinkUnicastTls {
     /// 关闭: 先把 rustls 已受理、尚未落到 TCP 的记录推完 (锁内非阻塞 poll, 锁外等可写), 再做
     /// TCP 半关闭, 最后取消 `closed` 唤醒所有仍在等唤醒的任务。
     ///
-    /// **期限只覆盖拿到 `write_gate` 之后的 flush/shutdown 循环** (5s)。等待 gate 本身没有上界:
-    /// 若另一个 `write_all` 正卡在背压里, 它一直持有 `write_gate`, `close()` 会一直等下去。
-    /// 该形状在 stock 1.8.0 上同样存在 (那一版在锁内 `flush().await`), 不是本地改动引入的,
-    /// 修它属于「背压下的关闭语义」另一个改动面。
+    /// **期限覆盖两段** (各 5s): 等 `write_gate` (`CLOSE_TIMEOUT`) 与拿到 gate 之后的
+    /// flush/shutdown 循环 (`CLOSE_DRAIN_TIMEOUT`)。等 gate 这一段以前没有上界 —— 一个
+    /// `write_all` 卡在背压里会一直持着 gate (它要等对端腾出窗口), `close()` 就跟着无限等下去
+    /// (RAI-581: 8 MiB 写入 + 对端完全不读, 实测 20 s 未返回)。该形状在 stock 1.8.0 上同样存在
+    /// (那一版在锁内 `flush().await`), 不是本地改动引入的。
+    ///
+    /// 等 gate 超时**必须报"未排空"而不是成功**: 那一刻 rustls 缓冲里还剩多少只有它自己知道,
+    /// 报成功就是"丢了字节还说没事"(RAI-524 评审 severe 的同一个错)。所以超时先 `closed.cancel()`
+    /// —— 让那个占着 gate 的 `write_all` 从 `write_bytes` 的等待里退出、把 gate 交出来 —— 然后回
+    /// `tls_close_gate_timeout`。
     ///
     /// 推不完或 shutdown 出错**都回报错误**: `tokio-rustls` 的 `poll_write` 只是写进 rustls 的
     /// 发送缓冲, 不 flush 就不保证落到 TcpStream。一版"poll 一次 flush 就 `Ok(())`"会在背压时
-    /// 丢掉尾部已受理的字节却报成功 (RAI-524 评审 severe)。
+    /// 丢掉尾部已受理的字节却报成功。
     async fn close(&self) -> ZResult<()> {
         tracing::trace!("Closing TLS link: {}", self);
-        const CLOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
-        let deadline = tokio::time::Instant::now() + CLOSE_TIMEOUT;
         // 同向整调用 gate: 关闭期间不再让新的 write 插到 flush 之后。
-        let _gate = zasynclock!(self.write_gate);
+        let Some(_gate) = self.acquire_write_gate_for_close().await else {
+            self.closed.cancel();
+            tracing::warn!(
+                "TLS link {} could not take write_gate: a write made no progress for {CLOSE_TIMEOUT:?}; \
+                 link closed without draining",
+                self
+            );
+            return Err(zerror!(
+                "tls_close_gate_timeout: TLS link {} not drained — a concurrent write made no progress \
+                 for {CLOSE_TIMEOUT:?}",
+                self
+            )
+            .into());
+        };
+        let deadline = tokio::time::Instant::now() + CLOSE_DRAIN_TIMEOUT;
         loop {
             let mut pending = false;
             {
@@ -358,7 +400,7 @@ impl LinkUnicastTls {
             if tokio::time::Instant::now() >= deadline {
                 self.closed.cancel();
                 return Err(zerror!(
-                    "TLS link {} could not flush accepted records within {CLOSE_TIMEOUT:?}",
+                    "tls_close_drain_timeout: TLS link {} could not flush accepted records within {CLOSE_DRAIN_TIMEOUT:?}",
                     self
                 )
                 .into());
@@ -392,7 +434,57 @@ impl LinkUnicastTls {
             }
         }
         self.closed.cancel();
-        Err(zerror!("TLS link {} could not finish shutdown", self).into())
+        Err(zerror!(
+            "tls_close_drain_timeout: TLS link {} could not finish shutdown within {CLOSE_DRAIN_TIMEOUT:?}",
+            self
+        )
+        .into())
+    }
+
+    fn stamp_write_progress(&self) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_millis() as u64)
+            .unwrap_or(0);
+        self.write_progress_ms
+            .store(now, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// 在途写入**最后一次真正写入字节**距今多久; 没有在途写入时 `None`。
+    ///
+    /// `close()` 用它判断"是不是卡住了" —— 看进展而不是看自己等了多久。
+    fn write_stall(&self) -> Option<std::time::Duration> {
+        if !self.write_in_flight.load(std::sync::atomic::Ordering::SeqCst) {
+            return None;
+        }
+        let last = self.write_progress_ms.load(std::sync::atomic::Ordering::SeqCst);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_millis() as u64)
+            .unwrap_or(0);
+        Some(std::time::Duration::from_millis(now.saturating_sub(last)))
+    }
+
+    /// 在 `CLOSE_TIMEOUT` 内拿到 `write_gate`; 期间只要在途写入还在推进就继续等。
+    ///
+    /// 只等 `CLOSE_TIMEOUT` 的墙钟会把"慢但在走"的传输一并判死: 8 MiB @ 1.6 MB/s 正好 5 s,
+    /// 而它显然没有卡住。所以每轮先等 `min(步长, 剩下的预算)`, 醒来再看进展:
+    /// 有进展 ⇒ 重新计满预算。卡住超过一整份预算 ⇒ 才算真的无解。
+    async fn acquire_write_gate_for_close(&self) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+        const STEP: std::time::Duration = std::time::Duration::from_millis(50);
+        let budget = CLOSE_TIMEOUT;
+        let mut remaining = budget;
+        loop {
+            match tokio::time::timeout(remaining.min(STEP), self.write_gate.lock()).await {
+                Ok(gate) => return Some(gate),
+                Err(_) => match self.write_stall() {
+                    // 没有在途写入却拿不到 gate: 有人刚拿到还没开始写, 再给一整份预算。
+                    None => remaining = budget,
+                    Some(stall) if stall < budget => remaining = budget - stall,
+                    Some(_) => return None,
+                },
+            }
+        }
     }
 
     /// 锁外等可写。返回 false 表示链路已被别处判死 (关闭信号已取消), 调用方应当立刻收手。
@@ -410,31 +502,10 @@ impl LinkUnicastTls {
     }
 }
 
-#[async_trait]
-impl LinkUnicastTrait for LinkUnicastTls {
-    async fn close(&self) -> ZResult<()> {
-        if let Some(expiration_manager) = &self.expiration_manager {
-            if !expiration_manager.set_closing() {
-                // expiration_task is closing link, return its returned ZResult to Transport
-                return expiration_manager.wait_for_expiration_task().await;
-            }
-            // cancel the expiration task and close link
-            expiration_manager.cancel_expiration_task();
-            let res = self.close().await;
-            let _ = expiration_manager.wait_for_expiration_task().await;
-            return res;
-        }
-        self.close().await
-    }
-
-    async fn write(&self, buffer: &[u8]) -> ZResult<usize> {
-        // 同向整调用 gate: 一次调用期间的每个分片都算同一次写, 不然两路写会交错帧。
-        let _gate = zasynclock!(self.write_gate);
-        self.write_bytes(buffer).await
-    }
-
-    async fn write_all(&self, buffer: &[u8]) -> ZResult<()> {
-        let _gate = zasynclock!(self.write_gate);
+/// `write_all` 的循环体。拆出来只为让在途标记的 `store(false)` 走同一条出口 —— 循环里有多个
+/// `return Err`, 逐个补清理就是给下一次改动留一个漏点。
+impl LinkUnicastTls {
+    async fn write_all_inner(&self, buffer: &[u8]) -> ZResult<()> {
         let seq = self.rai524_seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
         let mut written = 0usize;
         while written < buffer.len() {
@@ -459,6 +530,49 @@ impl LinkUnicastTrait for LinkUnicastTls {
             }
         }
         Ok(())
+    }
+}
+
+#[async_trait]
+impl LinkUnicastTrait for LinkUnicastTls {
+    async fn close(&self) -> ZResult<()> {
+        if let Some(expiration_manager) = &self.expiration_manager {
+            if !expiration_manager.set_closing() {
+                // expiration_task is closing link, return its returned ZResult to Transport
+                return expiration_manager.wait_for_expiration_task().await;
+            }
+            // cancel the expiration task and close link
+            expiration_manager.cancel_expiration_task();
+            let res = self.close().await;
+            let _ = expiration_manager.wait_for_expiration_task().await;
+            return res;
+        }
+        self.close().await
+    }
+
+    async fn write(&self, buffer: &[u8]) -> ZResult<usize> {
+        // 同向整调用 gate: 一次调用期间的每个分片都算同一次写, 不然两路写会交错帧。
+        let _gate = zasynclock!(self.write_gate);
+        // 标记在途并从这里起算进展: `close()` 靠它区分"卡住"与"只是慢"。
+        self.write_in_flight
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.stamp_write_progress();
+        let result = self.write_bytes(buffer).await;
+        self.write_in_flight
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        result
+    }
+
+    async fn write_all(&self, buffer: &[u8]) -> ZResult<()> {
+        let _gate = zasynclock!(self.write_gate);
+        // 同上: 在途标记必须在整次 `write_all` 内成立, 否则 `close()` 看不到"这次写入还活着"。
+        self.write_in_flight
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.stamp_write_progress();
+        let result = self.write_all_inner(buffer).await;
+        self.write_in_flight
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        result
     }
 
     async fn read(&self, buffer: &mut [u8]) -> ZResult<usize> {
