@@ -6,28 +6,37 @@ non-loopback addresses are the ULA pair fd00:9::1/64 and fd00:9::2/64. The
 caller owns the namespace; this script owns the processes.
 
     python3 tests/manual/iroh_v6_bulk.py <rdog-binary> <scratch-dir>
+    python3 tests/manual/iroh_v6_bulk.py --score-only
 
 WHAT THIS PROVES, AND WHAT IT DOES NOT
 --------------------------------------
 Both ULA addresses are local to this one namespace, so the kernel routes every
 packet between them over `local ... dev lo` — it never crosses the veth wire.
-The harness records that decision (`ip -6 route get`) in its output and labels
-the topology after the reading, so nothing here is claimed as two machines or
-as traffic over a link.
+The harness records that decision and labels the topology after the reading, so
+nothing here is claimed as two machines or as traffic over a link.
 
 What it does prove is what the ticket asks for at the loopback tier: two
-processes on an explicitly configured IPv6 socket complete an authenticated,
+processes on explicitly configured IPv6 sockets complete an authenticated,
 non-empty (65,536-byte) upload through the formal CLI, the selected data path
 reports direct on the fd00:9:: tuple at both ends, and both the transferred
-length and SHA-256 agree. Cross-network native IPv6 stays unproven; this
-fixture is not evidence for it.
+length and SHA-256 agree. Cross-network native IPv6 stays unproven.
 
-Every check below is an explicit branch that prints a reason and exits non-zero.
-None of them is a bare `assert`: under `python3 -O` assertions vanish and the
-harness would then print PROOF for a run that failed. The negative controls
-(`--negative sha` / `--negative path`) exist so that behaviour is testable in
-both modes.
+HOW THE RESULT IS DECIDED
+-------------------------
+One upload, one observation: the CLI exit, the landed file, and both evidence
+halves are captured once and never injected. `evaluate` then reports which codes
+those facts violate under the expected values. If the baseline violates anything
+the run failed for real — there is no code path that can call that a caught
+negative. Only a clean baseline goes on to the controls, which change exactly one
+field of a copy of that same observation and re-run the same `evaluate`. A control
+counts only when its targeted code is the only new one.
+
+Nothing uses `assert`: under `python3 -O` those vanish and a run could then claim
+a result it never checked. Every decision is an explicit branch with a printed
+reason and a distinct exit code.
 """
+
+import argparse
 
 import argparse
 
@@ -43,125 +52,199 @@ parser = argparse.ArgumentParser(add_help=True)
 parser.add_argument("binary", nargs="?")
 parser.add_argument("scratch", nargs="?")
 parser.add_argument(
-    "--negative",
-    choices=["sha", "path"],
-    help="deliberately corrupt the expected value so the harness must fail; "
-         "used to prove the checks still fire under python3 -O",
-)
-parser.add_argument(
-    "--negative-uncaught-demo",
-    action="store_true",
-    help="run the real upload but skip the injection, so the negative label must report "
-         "itself as not caught; demonstrates the two outcomes are distinguishable",
-)
-parser.add_argument(
     "--score-only",
     action="store_true",
-    help="score synthetic FAILURES through the same pure function used by a real run, "
-         "with no network and no upload; used to demonstrate the negative-control states",
+    help="exercise the scoring function alone (no network, no upload) and exit",
 )
 options = parser.parse_args()
 
 if not options.score_only and (options.binary is None or options.scratch is None):
     parser.error("binary and scratch are required unless --score-only is given")
 
-# Every check lands here as a (code, message) pair. `code` is what makes a
-# negative control verifiable: a negative run counts only when the failure that
-# fired is the one its injection targets, so "the label itself caused exit 1"
-# can never be scored as "the check caught it".
-FAILURES = []
+# ---------------------------------------------------------------------------
+# Scoring: one pure function over (observed facts, expectation).
+#
+# Comparing a failure CODE against an injected label was not enough: the same code
+# can come from a genuine defect unrelated to the injection, so "injection caught"
+# and "the upload was already broken the same way" looked identical.
+#
+# The rule here is differential. `evaluate` is pure: given the facts this run
+# actually observed plus one expectation, it returns the codes those facts
+# violate. The baseline is evaluated first, on the untouched observation. If it
+# violates anything the run simply failed — whatever label was passed. Only a
+# clean baseline earns the negative controls, and those run on a **copy of the
+# same observation** with exactly one field changed. A control counts only when
+# the target code appears there and was absent from the baseline.
+# ---------------------------------------------------------------------------
+EXIT_PASS = 0
+EXIT_REAL_FAILURE = 1
+EXIT_NEGATIVE_CAUGHT = 3
+EXIT_SELF_CHECK_BROKEN = 4
 
-# A negative run that never fired the check it targets is a distinct outcome from
-# a negative run that did. Same command, two very different meanings.
-EXIT_CHECK_FAILED = 1
-EXIT_NEGATIVE_EXPECTED = 3
-EXIT_NEGATIVE_NOT_CAUGHT = 4
-
-NEGATIVE_TARGET = {"sha": "landed-sha", "path": "landed-path"}
-NEGATIVE_EXPECTED_REASON = {
-    "sha": "landed sha256",
-    "path": "landed file missing",
-}
-
-
-def check(condition, code, message):
-    """One explicit pass/fail branch. Never optimised away, unlike `assert`."""
-    if not condition:
-        print(f"FAIL[{code}]: {message}", flush=True)
-        FAILURES.append((code, message))
-    return bool(condition)
-
-
-def verdict(negative):
-    """Pure scoring: the exit code and reason, with no I/O and no network.
-
-    Split out so the decision can be exercised directly (`--score-only`) instead
-    of being inferred from a whole upload run.
-    """
-    if negative is None:
-        return (0, "pass") if not FAILURES else (EXIT_CHECK_FAILED, "checks_failed")
-    target = NEGATIVE_TARGET[negative]
-    if not FAILURES:
-        return EXIT_NEGATIVE_NOT_CAUGHT, "negative_not_caught"
-    if any(code == target for code, _ in FAILURES):
-        return EXIT_NEGATIVE_EXPECTED, "negative_caught"
-    return EXIT_NEGATIVE_NOT_CAUGHT, "negative_caught_a_different_failure"
+LANDED_SHA = "landed-sha"
+LANDED_PATH = "landed-path"
+LANDED_LENGTH = "landed-length"
+CLI_EXIT = "cli-exit"
+CLIENT_PATH_CLASS = "client-path-class"
+CLIENT_DIRECT_ADDR = "client-direct-addr"
+CLIENT_BULK_BYTES = "client-bulk-bytes"
+CLIENT_CHUNKS = "client-chunks"
+CLIENT_VERDICT = "client-verdict"
+DAEMON_PATH_CLASS = "daemon-path-class"
+DAEMON_DIRECT_ADDR = "daemon-direct-addr"
+DAEMON_BULK_BYTES = "daemon-bulk-bytes"
+DAEMON_VERDICT = "daemon-verdict"
 
 
-def finish(negative):
-    """Print the outcome, then exit with the code the verdict names."""
+def _half(half, label, expect):
+    """Codes violated by one evidence half. Missing evidence is its own code."""
+    if half is None:
+        return [f"{label}-evidence"]
+    out = []
+    if half.get("path_class") != "direct":
+        out.append(f"{label}-path-class")
+    if "fd00:9::" not in (half.get("direct_addr") or ""):
+        out.append(f"{label}-direct-addr")
+    if half.get("bulk_bytes") != expect["size"]:
+        out.append(f"{label}-bulk-bytes")
+    if label == "client" and not (half.get("chunks") or 0) > 0:
+        out.append(f"{label}-chunks")
+    if half.get("verdict") != "relay_bytes_zero":
+        out.append(f"{label}-verdict")
+    return out
+
+
+def evaluate(observation, expect):
+    """Pure: which codes do these observed facts violate under this expectation?"""
+    codes = []
+    if observation.get("cli_exit") != 0:
+        codes.append(CLI_EXIT)
+    landed = observation.get("landed")
+    if landed is None:
+        codes.append(LANDED_PATH)
+    else:
+        if len(landed) != expect["size"]:
+            codes.append(LANDED_LENGTH)
+        if hashlib.sha256(landed).hexdigest() != expect["sha"]:
+            codes.append(LANDED_SHA)
+    codes.extend(_half(observation.get("client"), "client", expect))
+    codes.extend(_half(observation.get("daemon"), "daemon", expect))
+    return codes
+
+
+def _mutate(observation, field):
+    """One-field change on a copy. Never touches the observation that was measured."""
+    copy = dict(observation)
+    landed = observation.get("landed")
+    if field == "sha":
+        if landed is None:
+            return None
+        flip = bytearray(landed)
+        flip[0] ^= 0xFF
+        copy["landed"] = bytes(flip)
+    elif field == "path":
+        copy["landed"] = None
+    elif field == "length":
+        if landed is None:
+            return None
+        copy["landed"] = landed[:-1]
+    else:
+        raise ValueError(field)
+    return copy
+
+
+# Each control names the field it perturbs, the code it targets, and whether that
+# code is supposed to be the *only* new one. The last row is the wrong-reason
+# control: shortening the file breaks both length and sha, so it must NOT be
+# scored as a clean sha hit — that is exactly the case the old code could not
+# tell apart.
+CONTROLS = (
+    ("sha", "sha", LANDED_SHA, True),
+    ("path", "path", LANDED_PATH, True),
+    ("sha", "length", LANDED_SHA, False),
+)
+
+
+def self_check(observation, expect):
+    """Baseline first, then one-field controls on copies of the same observation."""
+    baseline = evaluate(observation, expect)
+    rows = []
+    if baseline:
+        return EXIT_REAL_FAILURE, baseline, rows
+    for name, field, target, expect_clean in CONTROLS:
+        mutated = _mutate(observation, field)
+        if mutated is None:
+            rows.append((name, field, target, "mutation_not_applicable", False))
+            continue
+        codes = evaluate(mutated, expect)
+        newly = [code for code in codes if code not in baseline]
+        caught = newly == [target]
+        ok = caught if expect_clean else not caught
+        rows.append((name, field, target, ",".join(newly) or "none", ok))
+    return (EXIT_PASS if all(row[-1] for row in rows) else EXIT_SELF_CHECK_BROKEN), baseline, rows
+
+
+def finish(exit_code):
+    """Stop the children, print the scored outcome, exit with its code."""
     for proc in processes:
         proc.kill()
     for proc in processes:
         proc.wait()
-    code, reason = verdict(negative)
-    if reason == "pass":
+    if exit_code == EXIT_PASS:
         print(
             "PROOF: authenticated direct put over explicit IPv6 — the selected data path is the "
             "fd00:9:: tuple at both ends, 65,536 bytes and SHA-256 agree on the landed file, "
-            "relay_bytes_zero on both halves. Topology: both ULAs are local to one namespace "
-            f"(route: {route_reading or 'unread'}), so this is the loopback tier, not a link test.",
+            "relay_bytes_zero on both halves, and this run's own one-field controls each "
+            "produced exactly the code they target. Topology: both ULAs are local to one "
+            f"namespace (route: {route_reading or 'unread'}), so this is the loopback tier, "
+            "not a link test.",
             flush=True,
         )
-    elif reason == "checks_failed":
-        print(f"RESULT: FAIL ({len(FAILURES)} check(s)) — no proof emitted", flush=True)
-    elif reason == "negative_caught":
-        for failure_code, message in FAILURES:
-            if failure_code == NEGATIVE_TARGET[negative]:
-                print(f"NEGATIVE: --negative {negative} caught the injected change as expected: "
-                      f"{message}", flush=True)
-    else:
-        print(f"NEGATIVE: --negative {negative} was NOT caught — no failure from "
-              f"'{NEGATIVE_TARGET[negative]}' fired, so this run proves nothing about that check",
-              flush=True)
-    print(f"RESULT: {reason} exit={code}", flush=True)
-    sys.exit(code)
-
+    sys.exit(exit_code)
 
 
 def score_only():
-    """Demonstrate the four outcomes the negative-control scoring can return.
+    """Show the scoring function alone, with no network and no upload.
 
-    Same `verdict` the real run calls, so this is the scoring function itself and
-    not a second copy of its rules. No interface, no upload, no processes.
+    Every row is a scoring decision over facts, not a claim about a network: the
+    rows that say a real defect is a real defect are the point, because that is
+    what the old label-matching could not express.
     """
+    size = 65536
+    good = bytes((byte % 251 for byte in range(size)))
+    expect = {"sha": hashlib.sha256(good).hexdigest(), "size": size}
+
+    def half(addr):
+        return {"path_class": "direct", "direct_addr": addr, "bulk_bytes": size,
+                "chunks": 1, "verdict": "relay_bytes_zero"}
+
+    def observed(landed=good, cli=0, client=None, daemon=None):
+        return {"cli_exit": cli,
+                "landed": landed,
+                "client": client or half("ip:[fd00:9::2]:1"),
+                "daemon": daemon or half("ip:[fd00:9::1]:2")}
+
     cases = [
-        ("clean run", [], None),
-        ("real bug, no injection", [("landed-sha", "sha mismatch")], None),
-        ("negative sha, caught", [("landed-sha", "sha mismatch")], "sha"),
-        ("negative sha, something else broke", [("cli-exit", "exit 1")], "sha"),
-        ("negative sha, not caught", [], "sha"),
-        ("negative path, caught", [("landed-path", "missing")], "path"),
-        ("negative path, not caught", [], "path"),
+        ("clean sample", observed()),
+        ("real: file missing", observed(landed=None)),
+        ("real: sha wrong", observed(landed=bytes([0]) * size)),
+        ("real: length short", observed(landed=good[:-1])),
+        ("real: cli failed", observed(cli=1)),
+        ("real: peer not direct", observed(client=dict(half("ip:[fd00:9::2]:1"),
+                                                       path_class="relay"))),
     ]
     print(f"interpreter: __debug__={__debug__} "
           f"(bare assert statements are {'active' if __debug__ else 'stripped'})", flush=True)
-    for label, failures, negative in cases:
-        saved = FAILURES[:]
-        FAILURES[:] = failures
-        code, reason = verdict(negative)
-        FAILURES[:] = saved
-        print(f"score case: {label:<38} exit={code} reason={reason}", flush=True)
+    for label, observation in cases:
+        baseline = evaluate(observation, expect)
+        if baseline:
+            print(f"score case: {label:<26} baseline={','.join(baseline)} → "
+                  f"exit={EXIT_REAL_FAILURE} checks_failed", flush=True)
+            continue
+        code, _, rows = self_check(observation, expect)
+        joined = "; ".join(f"{name}/{field}→{newly}" for name, field, target, newly, _ in rows)
+        print(f"score case: {label:<26} baseline=none controls=[{joined}] → exit={code}",
+              flush=True)
     print("RESULT: score_only exit=0", flush=True)
     sys.exit(0)
 
@@ -374,18 +457,25 @@ try:
 
     registrations = [line for line in rendezvous_log.read_text(errors="replace").splitlines()
                      if "candidates=" in line]
-    if check(len(registrations) == 1, "registration-count",
-             f"expected exactly one registration line, saw {len(registrations)}"):
-        if check("fd00:9::2" in registrations[0], "registered-candidate",
-                 f"registered candidate is not the v6 socket: {registrations[0]}"):
-            print(f"registered candidate: {registrations[0].split('candidates=')[-1].strip()}",
-                  flush=True)
+    # Setup facts are captured, not scored here: a bad setup still has to reach the
+    # one scoring function so that every failure has a single, readable cause.
+    setup_codes = []
+    if len(registrations) != 1:
+        setup_codes.append("registration-count")
+        print(f"setup: expected exactly one registration line, saw {len(registrations)}",
+              flush=True)
+    elif "fd00:9::2" not in registrations[0]:
+        setup_codes.append("registered-candidate")
+        print(f"setup: registered candidate is not the v6 socket: {registrations[0]}", flush=True)
+    else:
+        print(f"registered candidate: {registrations[0].split('candidates=')[-1].strip()}",
+              flush=True)
 
-    # The topology reading must match the shape the claims are written for. If the
-    # kernel says the destination is local, the run is the loopback tier and may
-    # not be described as a link; if it says otherwise, say so rather than assume.
+    # Name the tier from the kernel's reading, never from the diagram: if the
+    # destination is local, this run is the loopback tier and may not be called a link.
     if route_reading is None:
-        check(False, "route-reading", f"route reading unavailable: {route_problem}")
+        setup_codes.append("route-reading")
+        print(f"setup: route reading unavailable: {route_problem}", flush=True)
     else:
         local = " local " in f" {route_reading} " or route_reading.startswith("local ")
         print(f"route class: {'local (loopback tier)' if local else 'non-local (leaves this host)'}",
@@ -399,59 +489,59 @@ try:
     result = subprocess.run(cmd, capture_output=True, cwd=home, env=env, timeout=60)
     if result.returncode != 0:
         print(result.stderr.decode(errors="replace")[-2500:], flush=True)
-    check(result.returncode == 0, "cli-exit", f"rdog control --put exited {result.returncode}")
 
-    inject = options.negative is not None and not options.negative_uncaught_demo
-    expected_sha = sha if not (inject and options.negative == "sha") else ("0" * len(sha))
-    expected_remote = remote if not (inject and options.negative == "path") else (home / "never-written.bin")
-
-    if not expected_remote.exists():
-        check(False, "landed-path", f"landed file missing at {expected_remote}")
+    # Gather what this upload actually produced, exactly once. The path, the SHA and
+    # the two evidence halves are facts, not expectations: nothing here is injected,
+    # so the observation is the same whether or not a control was requested.
+    landed = remote.read_bytes() if remote.exists() else None
+    if landed is not None:
+        print(f"landed sha256={hashlib.sha256(landed).hexdigest()} size={len(landed)}",
+              flush=True)
     else:
-        landed = expected_remote.read_bytes()
-        check(len(landed) == SIZE, "landed-length", f"landed size {len(landed)} != {SIZE}")
-        landed_sha = hashlib.sha256(landed).hexdigest()
-        if check(landed_sha == expected_sha, "landed-sha",
-                 f"landed sha256 {landed_sha} != expected {expected_sha}"):
-            print(f"landed sha256={landed_sha} (matches)", flush=True)
-
-    if not client_evidence.exists():
-        check(False, "client-evidence", f"client evidence missing at {client_evidence}")
-    else:
-        evidence = json.loads(client_evidence.read_text())
-        if check(evidence.get("path_class") == "direct", "client-path-class",
-                 f"client path_class is {evidence.get('path_class')!r}, not 'direct'"):
-            addr = evidence.get("direct_addr") or ""
-            check("fd00:9::" in addr, "client-direct-addr",
-                  f"client direct_addr is not an fd00:9:: tuple: {addr!r}")
-            check(evidence.get("bulk_bytes") == SIZE, "client-bulk-bytes",
-                  f"client bulk_bytes is {evidence.get('bulk_bytes')!r}, not {SIZE}")
-            check((evidence.get("chunks") or 0) > 0, "client-chunks",
-                  f"client chunks is {evidence.get('chunks')!r}, not positive")
-            check(evidence.get("verdict") == "relay_bytes_zero", "client-verdict",
-                  f"client verdict is {evidence.get('verdict')!r}")
-            print(f"client: path_class=direct direct_addr={addr} "
-                  f"bulk_bytes={evidence.get('bulk_bytes')} verdict={evidence.get('verdict')}",
+        print(f"landed file missing at {remote}", flush=True)
+    client_half = json.loads(client_evidence.read_text()) if client_evidence.exists() else None
+    daemon_evidence_path = home / "bulk-path.daemon.json"
+    daemon_half = (json.loads(daemon_evidence_path.read_text())
+                   if daemon_evidence_path.exists() else None)
+    for label, half in (("client", client_half), ("daemon", daemon_half)):
+        if half:
+            print(f"{label}: path_class={half.get('path_class')} "
+                  f"direct_addr={half.get('direct_addr')} "
+                  f"bulk_bytes={half.get('bulk_bytes')} verdict={half.get('verdict')}",
                   flush=True)
 
-    daemon_evidence_path = home / "bulk-path.daemon.json"
-    if not daemon_evidence_path.exists():
-        check(False, "daemon-evidence", f"daemon evidence missing at {daemon_evidence_path}")
-    else:
-        daemon_evidence = json.loads(daemon_evidence_path.read_text())
-        if check(daemon_evidence.get("path_class") == "direct", "daemon-path-class",
-                 f"daemon path_class is {daemon_evidence.get('path_class')!r}, not 'direct'"):
-            addr = daemon_evidence.get("direct_addr") or ""
-            check("fd00:9::" in addr, "daemon-direct-addr",
-                  f"daemon direct_addr is not an fd00:9:: tuple: {addr!r}")
-            check(daemon_evidence.get("bulk_bytes") == SIZE, "daemon-bulk-bytes",
-                  f"daemon bulk_bytes is {daemon_evidence.get('bulk_bytes')!r}, not {SIZE}")
-            check(daemon_evidence.get("verdict") == "relay_bytes_zero", "daemon-verdict",
-                  f"daemon verdict is {daemon_evidence.get('verdict')!r}")
-            print(f"daemon: path_class=direct direct_addr={addr} "
-                  f"bulk_bytes={daemon_evidence.get('bulk_bytes')} "
-                  f"verdict={daemon_evidence.get('verdict')}", flush=True)
+    observation = {
+        "cli_exit": result.returncode,
+        "landed": landed,
+        "client": client_half,
+        "daemon": daemon_half,
+    }
+    expected = {"sha": sha, "size": SIZE}
 
+    # Baseline first, on this untouched observation. A run whose own upload was
+    # already broken reports a real failure and never consults the controls.
+    baseline = setup_codes + evaluate(observation, expected)
+    if baseline:
+        for code in baseline:
+            print(f"FAIL[{code}]: observed fact violated the expected value", flush=True)
+        print(f"RESULT: checks_failed exit={EXIT_REAL_FAILURE}", flush=True)
+        finish(EXIT_REAL_FAILURE)
+
+    print("baseline: this upload's own facts pass; running the one-field controls",
+          flush=True)
+    _, _, rows = self_check(observation, expected)
+    for name, field, target, newly, ok in rows:
+        verdict_word = "ok" if ok else "BROKEN"
+        print(f"control {name}/{field}: newly={newly} target={target} {verdict_word}",
+              flush=True)
+    if not all(row[-1] for row in rows):
+        print("RESULT: self_check_broken — the checks cannot tell these apart, which is a "
+              "defect in the checks themselves", flush=True)
+        finish(EXIT_SELF_CHECK_BROKEN)
+
+    print(f"landed sha256={hashlib.sha256(landed).hexdigest()} (matches expected)", flush=True)
+    print(f"RESULT: pass exit={EXIT_PASS}", flush=True)
+    finish(EXIT_PASS)
     finish(options.negative)
 finally:
     for proc in processes:

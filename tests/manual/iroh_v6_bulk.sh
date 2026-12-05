@@ -28,7 +28,7 @@
 # and this profile shape; the root cause is not judged here, and no broader
 # conclusion is drawn about IPv6 relays in general.
 #
-# Usage: tests/manual/iroh_v6_bulk.sh <rdog-binary> [scratch-dir] [--negative sha|path]
+# Usage: tests/manual/iroh_v6_bulk.sh <rdog-binary> [scratch-dir]
 #
 # <scratch-dir> defaults to a fresh `mktemp -d` and must be outside the tracked
 # tree: each run creates its own brand-new private subdirectory there and never
@@ -37,8 +37,11 @@
 # subdirectory, so a scratch inside the repo is one careless `git add` away from
 # committing key material.
 #
-# `--negative` corrupts one expected value on purpose so the checks must fail;
-# it is how the harness proves its own checks survive `python3 -O`.
+# The run itself has no injection switch. It scores this upload's own facts first:
+# a run whose file is missing or whose SHA is wrong is reported as the real failure
+# it is. Only past a clean baseline does it perturb one field of a COPY of the same
+# observation and re-run the same check, which is how the checks are shown to tell
+# those cases apart. `iroh_v6_bulk.py --score-only` exercises that scoring offline.
 set -euo pipefail
 
 BIN=${1:?usage: iroh_v6_bulk.sh <rdog-binary> [scratch-dir] [--negative sha|path]}
