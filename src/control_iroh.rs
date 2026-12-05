@@ -3,7 +3,8 @@ use std::{
     fs::{File, OpenOptions, TryLockError},
     future::Future,
     io::{self, BufReader, Read},
-    net::SocketAddr,
+    net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4},
+    num::NonZeroU16,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -24,7 +25,7 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::{
     runtime::{Builder, Handle, Runtime},
-    sync::Semaphore,
+    sync::{oneshot, watch, Semaphore},
     task::JoinSet,
     time::{timeout, timeout_at},
 };
@@ -286,6 +287,8 @@ struct DaemonConfig {
     #[serde(default)]
     routable: bool,
     #[serde(default)]
+    gateway_port_mapping: bool,
+    #[serde(default)]
     bind: Option<SocketAddr>,
     #[serde(default)]
     policy_file: Option<PathBuf>,
@@ -319,6 +322,13 @@ struct ClientConfig {
 }
 
 impl DaemonConfig {
+    fn check_gateway_port_mapping(&self) -> Result<()> {
+        if self.gateway_port_mapping && !self.routable {
+            return Err("iroh gateway_port_mapping requires routable mode".into());
+        }
+        Ok(())
+    }
+
     fn frame_timeout(&self) -> Duration {
         self.frame_timeout_ms.map_or(IO, Duration::from_millis)
     }
@@ -1818,26 +1828,99 @@ pub(crate) fn run_rendezvous(path: &Path) -> Result<()> {
     })
 }
 
+struct ReceiverMapping {
+    client: portmapper::Client,
+    addr: watch::Receiver<Option<SocketAddrV4>>,
+    bind: SocketAddrV4,
+    port: NonZeroU16,
+    gateway: Option<(Ipv4Addr, Ipv4Addr)>,
+}
+
+impl ReceiverMapping {
+    fn new(receiver: &Endpoint) -> Option<Self> {
+        let bind = receiver
+            .bound_sockets()
+            .into_iter()
+            .find_map(|addr| match addr {
+                SocketAddr::V4(addr) if !addr.ip().is_loopback() => Some(addr),
+                _ => None,
+            })?;
+        let port = NonZeroU16::new(bind.port())?;
+        let client = portmapper::Client::default();
+        Some(Self {
+            addr: client.watch_external_address(),
+            client,
+            bind,
+            port,
+            gateway: None,
+        })
+    }
+
+    fn current_gateway(&self) -> Option<(Ipv4Addr, Ipv4Addr)> {
+        let router = netwatch::interfaces::HomeRouter::new()?;
+        let (IpAddr::V4(gateway), Some(IpAddr::V4(local))) = (router.gateway, router.my_ip) else {
+            return None;
+        };
+        if local.is_unspecified()
+            || local.is_loopback()
+            || (!self.bind.ip().is_unspecified() && *self.bind.ip() != local)
+        {
+            return None;
+        }
+        Some((gateway, local))
+    }
+
+    async fn refresh(&mut self) {
+        let gateway = self.current_gateway();
+        if gateway != self.gateway {
+            if self.gateway.is_some() {
+                self.release().await;
+                self.client = portmapper::Client::default();
+                self.addr = self.client.watch_external_address();
+            }
+            self.gateway = gateway;
+        }
+        if self.gateway.is_none() || self.addr.borrow().is_some() {
+            return;
+        }
+        let Ok(Ok(Ok(probe))) = timeout(IO, self.client.probe()).await else {
+            return;
+        };
+        if probe.upnp || probe.pcp || probe.nat_pmp {
+            self.client.update_local_port(self.port);
+        }
+    }
+
+    async fn release(&self) {
+        if self.gateway.is_some() {
+            self.client.deactivate();
+            // The service handles these messages in order. It finishes the release
+            // attempt before answering the following probe.
+            let _ = timeout(IO, self.client.probe()).await;
+        }
+    }
+}
+
 async fn register(
     ep: &Endpoint,
     dial: &DirectoryDial,
     cfg: &DaemonConfig,
-    data: &Endpoint,
+    addr: EndpointAddr,
+    mapped: Option<SocketAddrV4>,
     budget: Duration,
 ) -> Result<Instant> {
-    // Every interface the endpoint actually has, not just the first bound socket:
-    // a wildcard bind covers several, and a peer may not reach the first one.
-    let mut addrs: Vec<TransportAddr> = data
-        .addr()
+    let mut addrs: Vec<TransportAddr> = addr
         .ip_addrs()
-        .filter(|ip| ip.port() != 0 && candidate_ok(**ip, cfg.routable).is_ok())
-        .map(|ip| TransportAddr::Ip(*ip))
+        .copied()
+        .chain(mapped.map(SocketAddr::V4))
+        .filter(|ip| ip.port() != 0 && candidate_ok(*ip, cfg.routable).is_ok())
+        .map(TransportAddr::Ip)
         .collect();
     if addrs.is_empty() {
         return Err("missing daemon IP candidate".into());
     }
     addrs.push(TransportAddr::Relay(cfg.relay.url.clone()));
-    let addr = EndpointAddr::from_parts(data.id(), addrs);
+    let addr = EndpointAddr::from_parts(addr.id, addrs);
     match directory_call(
         ep,
         dial,
@@ -1852,6 +1935,103 @@ async fn register(
     {
         DirectoryReply::Registered => Ok(Instant::now() + LEASE),
         _ => Err("unexpected iroh directory registration response".into()),
+    }
+}
+
+async fn renew_registration(
+    directory: Endpoint,
+    dial: DirectoryDial,
+    cfg: DaemonConfig,
+    data: Endpoint,
+    expires: Arc<Mutex<Instant>>,
+    mut mapping: Option<ReceiverMapping>,
+    mut stop: oneshot::Receiver<()>,
+) {
+    if let Some(mapping) = &mut mapping {
+        mapping.refresh().await;
+    }
+    loop {
+        let update = tokio::select! {
+            biased;
+            _ = &mut stop => break,
+            update = async {
+                match &mut mapping {
+                    Some(mapping) => mapping.addr.changed().await,
+                    None => std::future::pending().await,
+                }
+            } => Some(update),
+            _ = tokio::time::sleep(RENEW) => None,
+        };
+        match update {
+            Some(Err(_)) => mapping = None,
+            Some(Ok(())) => {}
+            None => {
+                if let Some(mapping) = &mut mapping {
+                    mapping.refresh().await;
+                }
+            }
+        }
+        let mapped = mapping
+            .as_mut()
+            .and_then(|mapping| *mapping.addr.borrow_and_update());
+        let remaining = expires
+            .lock()
+            .map(|when| when.saturating_duration_since(Instant::now()))
+            .unwrap_or(DIRECTORY_CONNECT);
+        let budget = if cfg.gateway_port_mapping && remaining.is_zero() {
+            DIRECTORY_CONNECT
+        } else {
+            renewal_budget(remaining)
+        };
+        match register(&directory, &dial, &cfg, data.addr(), mapped, budget).await {
+            Ok(deadline) => {
+                if let Ok(mut when) = expires.lock() {
+                    *when = deadline;
+                }
+            }
+            Err(err) => log::info!("iroh directory renewal failed: {err}"),
+        }
+    }
+    if let Some(mapping) = mapping {
+        let (_, result) = tokio::join!(
+            mapping.release(),
+            register(&directory, &dial, &cfg, data.addr(), None, IO),
+        );
+        if let Err(err) = result {
+            log::info!("iroh directory mapping withdrawal failed: {err}");
+        }
+    }
+}
+
+fn mapping_shutdown(enabled: bool) -> io::Result<impl Future<Output = ()>> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let signals = enabled
+            .then(|| {
+                Ok::<_, io::Error>((
+                    signal(SignalKind::interrupt())?,
+                    signal(SignalKind::terminate())?,
+                ))
+            })
+            .transpose()?;
+        Ok(async move {
+            if let Some((mut interrupt, mut terminate)) = signals {
+                tokio::select! {
+                    _ = interrupt.recv() => {},
+                    _ = terminate.recv() => {},
+                }
+            }
+        })
+    }
+    #[cfg(windows)]
+    {
+        let signal = enabled.then(tokio::signal::windows::ctrl_c).transpose()?;
+        Ok(async move {
+            if let Some(mut signal) = signal {
+                signal.recv().await;
+            }
+        })
     }
 }
 
@@ -2082,6 +2262,7 @@ fn iso_ms(ms: u64) -> String {
 pub(crate) fn run_daemon(path: &Path) -> Result<()> {
     let cfg: DaemonConfig = profile(path)?;
     cfg.check_frame_budget()?;
+    cfg.check_gateway_port_mapping()?;
     let frame_timeout = cfg.frame_timeout();
     if !name_valid(&cfg.name) || cfg.allow.is_empty() {
         return Err("iroh daemon requires a name and an explicit ping allowlist".into());
@@ -2134,7 +2315,15 @@ pub(crate) fn run_daemon(path: &Path) -> Result<()> {
         // is reachable; whether the lane relay carries this daemon is a separate
         // question, answered by that relay's own connection state.
         timeout(CONNECT, data.online()).await?;
-        let deadline = register(&directory, &dial, &cfg, &data, DIRECTORY_CONNECT).await?;
+        let deadline =
+            register(&directory, &dial, &cfg, data.addr(), None, DIRECTORY_CONNECT).await?;
+        let mapping = cfg
+            .gateway_port_mapping
+            .then(|| ReceiverMapping::new(&data))
+            .flatten();
+        let mapping_enabled = mapping.is_some();
+        let shutdown = mapping_shutdown(mapping_enabled)?;
+        tokio::pin!(shutdown);
         let allow = Arc::new(cfg.allow.clone());
         let routable = cfg.routable;
         let admission = match &cfg.policy_file {
@@ -2154,32 +2343,17 @@ pub(crate) fn run_daemon(path: &Path) -> Result<()> {
             expires: expires.clone(),
             slots: Semaphore::new(MAX_DIRECT_PROBES),
         });
-        let renewal_expires = expires.clone();
-        let renewal_data = data.clone();
         let probe_relay = cfg.relay.url.clone();
-        tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(RENEW).await;
-                let remaining = renewal_expires
-                    .lock()
-                    .map(|when| when.saturating_duration_since(Instant::now()))
-                    .unwrap_or(DIRECTORY_CONNECT);
-                match register(
-                    &directory,
-                    &dial,
-                    &cfg,
-                    &renewal_data,
-                    renewal_budget(remaining),
-                )
-                .await
-                {
-                    Ok(deadline) => {
-                        if let Ok(mut when) = renewal_expires.lock() { *when = deadline; }
-                    }
-                    Err(err) => log::info!("iroh directory renewal failed: {err}"),
-                }
-            }
-        });
+        let (stop, stopped) = oneshot::channel();
+        let renewal = tokio::spawn(renew_registration(
+            directory,
+            dial,
+            cfg,
+            data.clone(),
+            expires.clone(),
+            mapping,
+            stopped,
+        ));
         log::info!(
             "iroh daemon registered pty={}",
             if admission.is_some() {
@@ -2189,11 +2363,14 @@ pub(crate) fn run_daemon(path: &Path) -> Result<()> {
             }
         );
         let mut tasks = JoinSet::new();
-        loop {
+        let outcome = loop {
             tokio::select! {
+                _ = &mut shutdown, if mapping_enabled => break Ok(()),
                 _ = tasks.join_next(), if !tasks.is_empty() => {},
                 incoming = data.accept(), if tasks.len() < MAX_SESSIONS => {
-                    let incoming = incoming.ok_or("iroh daemon stopped")?;
+                    let Some(incoming) = incoming else {
+                        break Err("iroh daemon stopped".into());
+                    };
                     let allow = allow.clone();
                     let expires = expires.clone();
                     let admission = admission.clone();
@@ -2301,7 +2478,12 @@ pub(crate) fn run_daemon(path: &Path) -> Result<()> {
                     });
                 }
             }
+        };
+        if mapping_enabled {
+            let _ = stop.send(());
+            renewal.await?;
         }
+        outcome
     })
 }
 

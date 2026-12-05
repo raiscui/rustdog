@@ -652,3 +652,35 @@ fn a_public_relay_spelled_with_the_default_port_is_accepted_where_it_matters() {
     assert!(err.to_string().contains("HTTPS"), "{err}");
     println!("relay: a public relay is spellable, and both profiles keep their own gate");
 }
+
+#[test]
+fn only_routable_daemon_profiles_can_opt_into_gateway_mapping() {
+    let scratch = Scratch::new();
+    for (routable, mapping, allowed) in [
+        (false, None, true),
+        (true, None, true),
+        (true, Some(false), true),
+        (false, Some(true), false),
+        (true, Some(true), true),
+    ] {
+        let field = mapping
+            .map(|value| format!(", \"gateway_port_mapping\": {value}"))
+            .unwrap_or_default();
+        let body = daemon_profile(
+            &format!(", \"routable\": {routable}"),
+            &field,
+            "127.0.0.1:7000",
+            "https://127.0.0.1:7001",
+        );
+        let path = scratch.write("daemon.json", &body);
+        let cfg: DaemonConfig = profile(&path).unwrap();
+        assert_eq!(cfg.gateway_port_mapping, mapping.unwrap_or(false));
+        assert_eq!(cfg.check_gateway_port_mapping().is_ok(), allowed);
+    }
+
+    let field = r#", "routable": true, "gateway_port_mapping": true"#;
+    let client = client_profile(field, "", "127.0.0.1:7000", "https://127.0.0.1:7001");
+    assert!(profile::<ClientConfig>(&scratch.write("client.json", &client)).is_err());
+    let directory = rendezvous_profile(field, "10.21.0.1:7001", "10.21.0.1:7002", "10.21.0.1:7003");
+    assert!(profile::<RendezvousConfig>(&scratch.write("directory.json", &directory)).is_err());
+}

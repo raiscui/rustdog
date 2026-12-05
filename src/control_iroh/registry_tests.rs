@@ -191,3 +191,122 @@ fn a_registry_declared_on_another_relay_still_pins_the_one_registration_carries(
     assert_eq!(reason, "iroh_registration_denied");
     println!("registry: the declared relay is expected, and nothing else is accepted");
 }
+
+#[tokio::test]
+async fn receiver_updates_the_directory_when_the_mapped_candidate_changes() {
+    let receiver_key = SecretKey::generate();
+    let directory_key = SecretKey::generate();
+    let bind: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let fallback: SocketAddr = "10.42.0.2:7000".parse().unwrap();
+    let data = Endpoint::builder(presets::Minimal)
+        .secret_key(receiver_key.clone())
+        .clear_ip_transports()
+        .relay_mode(RelayMode::Disabled)
+        .portmapper_config(PortmapperConfig::Disabled)
+        .external_addr(fallback)
+        .bind_addr(bind)
+        .unwrap()
+        .bind()
+        .await
+        .unwrap();
+    let server = directory_endpoint(directory_key, Some(bind), None, true)
+        .await
+        .unwrap();
+    let dial = DirectoryDial {
+        addr: server.addr(),
+        relay: None,
+    };
+    let directory = directory_endpoint(receiver_key.clone(), Some(bind), None, true)
+        .await
+        .unwrap();
+    let cfg: DaemonConfig = serde_json::from_value(serde_json::json!({
+        "key_file": "receiver.key",
+        "name": "lab/daemon",
+        "directory": { "id": server.id() },
+        "allow": [endpoint_id(9)],
+        "relay": { "url": relay_url(), "qad_port": 7002, "root_cert": "relay.pem" },
+        "routable": true,
+        "gateway_port_mapping": true,
+    }))
+    .unwrap();
+
+    let (looked_up, mut lookup) = watch::channel(None);
+    let server_task = tokio::spawn({
+        let server = server.clone();
+        async move {
+            let mut registry = registry(receiver_key.public());
+            loop {
+                let conn = server.accept().await.unwrap().await.unwrap();
+                let (mut send, mut read) = conn.accept_bi().await.unwrap();
+                let request = frame_get(&mut read).await.unwrap();
+                let reply = registry.request(conn.remote_id(), request);
+                let lookup = registry.request(
+                    endpoint_id(9),
+                    DirectoryRequest::Lookup {
+                        name: "lab/daemon".into(),
+                    },
+                );
+                if let DirectoryReply::Found { addr } = lookup {
+                    looked_up.send_replace(Some(addr));
+                }
+                frame_put(&mut send, &reply).await.unwrap();
+                send.stopped().await.unwrap();
+            }
+        }
+    });
+    let deadline = super::register(
+        &directory,
+        &dial,
+        &cfg,
+        data.addr(),
+        None,
+        DIRECTORY_CONNECT,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        lookup
+            .borrow_and_update()
+            .as_ref()
+            .unwrap()
+            .ip_addrs()
+            .copied()
+            .collect::<Vec<_>>(),
+        [fallback]
+    );
+
+    let (lease, addr) = watch::channel(None);
+    let mapping = ReceiverMapping {
+        client: portmapper::Client::default(),
+        addr,
+        bind: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 7000),
+        port: NonZeroU16::new(7000).unwrap(),
+        gateway: None,
+    };
+    let (stop, stopped) = oneshot::channel();
+    let renewal = tokio::spawn(renew_registration(
+        directory.clone(),
+        dial,
+        cfg,
+        data.clone(),
+        Arc::new(Mutex::new(deadline)),
+        Some(mapping),
+        stopped,
+    ));
+    for external in [Some("198.51.100.1:64001"), Some("198.51.100.1:64002"), None] {
+        let external = external.map(|addr| addr.parse::<SocketAddrV4>().unwrap());
+        lease.send(external).unwrap();
+        timeout(RENEW / 2, lookup.changed()).await.unwrap().unwrap();
+        let current = lookup.borrow_and_update();
+        let current = current.as_ref().unwrap();
+        let expected = std::iter::once(fallback).chain(external.map(SocketAddr::V4));
+        assert!(current.ip_addrs().copied().eq(expected));
+        assert!(current.relay_urls().eq([&relay_url()]));
+    }
+    stop.send(()).unwrap();
+    renewal.await.unwrap();
+    server_task.abort();
+    directory.close().await;
+    data.close().await;
+    server.close().await;
+}
