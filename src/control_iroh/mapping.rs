@@ -1,0 +1,324 @@
+//! 接收端网关映射的驱动: 申请、续租、归还都由这里从**当前接口**发出, 不再交给会自己选路的库。
+//!
+//! 锁定的 `portmapper` 0.19.3 只把"最近一次拿到的外地址"当作通知面: 申请与自主续租在库内重新
+//! 选路、重新探测, 调用方既固定不了源地址也看不到"这次请求到底发给了谁"。本模块把这三件事
+//! 收回到一个显式 `Link`(源地址 + 网关 + 实际数据监听口) 上, 于是:
+//!
+//! - 申请/续租的包只从 `link.source` 发出、只发给 `link.gateway`;
+//! - 归还的包同样只从这条 link 发出, 并且只按**内网口**发 —— RFC 6886 的映射以内网 ip:port 为键,
+//!   所以这条零时长请求只能删掉本实例自己的映射, 不可能是别人的;
+//! - 地址已经不在本机、或网关已经不是这一台时, 包根本发不出去, 于是如实报 `ExpiryBound`,
+//!   而不是把"进了队列"说成"已释放"。
+//!
+use std::net::{Ipv4Addr, SocketAddrV4};
+use std::num::NonZeroU16;
+use std::time::{Duration, Instant};
+
+use tokio::net::UdpSocket;
+
+use super::Result;
+
+/// 一次租约所属的那条 link。源地址、网关、数据监听口三者任一变化都是另一条 link。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Link {
+    pub(crate) source: Ipv4Addr,
+    pub(crate) gateway: Ipv4Addr,
+    pub(crate) local_port: NonZeroU16,
+}
+
+impl Link {
+    fn local(&self) -> SocketAddrV4 {
+        SocketAddrV4::new(self.source, 0)
+    }
+}
+
+/// What the daemon will ask a gateway for. NAT-PMP only: its release is keyed
+/// on our own internal port, so it can only ever give back our own lease. PCP
+/// in the pinned `portmapper` renews with a fresh nonce (RFC 6887 §15 makes
+/// that a new mapping), and UPnP deletes by external port alone, so neither
+/// can be released with an ownership guarantee from this lane.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Protocol {
+    NatPmp,
+}
+
+/// 一次成功申请到的租约。
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) struct Lease {
+    pub(crate) link: Link,
+    pub(crate) protocol: Protocol,
+    pub(crate) external: SocketAddrV4,
+    pub(crate) lifetime: Duration,
+    /// 网关给的租约走到哪一刻。到期后这条地址不再属于我们, 即使还没人告诉我们。
+    pub(crate) expires_at: Instant,
+}
+
+impl Lease {
+    /// 这条租约现在还算不算: 到期即失效, 与网关是否回过话无关。
+    pub(crate) fn live(&self, now: Instant) -> bool {
+        now < self.expires_at
+    }
+}
+
+/// 一次续租的结果。三种都要能被调用方分别处理:
+/// 网关说仍然持有、网关换了个外端口、网关明确说不再持有。
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) enum Renewal {
+    /// 续租成功, 外地址没变。
+    Held,
+    /// 网关把同一个内网口续到了另一个外端口, 旧外地址已不属于本实例。
+    Moved(Lease),
+    /// 网关回了话且结果非零: 它已经不认为我们持有这条映射。
+    Refused(u16),
+}
+
+/// 归还的结果 —— 只说得出的事, 不说"大概删了"。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ReleaseFact {
+    /// 包已经发到持有该租约的网关, 且协议本身以本实例为键 (NAT-PMP 按内网口)。
+    Sent,
+    /// 这条 link 已经不属于本机(地址没了或网关变了), 包发不出去: 只剩租约自己到期。
+    ExpiryBound,
+}
+
+impl ReleaseFact {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Sent => "sent",
+            Self::ExpiryBound => "expiry_bound",
+        }
+    }
+}
+
+const SERVER_PORT: u16 = 5351;
+const NAT_PMP_LIFETIME: u32 = 2 * 60 * 60;
+const REQUEST_TIMEOUT: Duration = Duration::from_millis(700);
+
+/// 绑一个只用于控制请求的 socket: 源地址就是 link 的源地址, 端口由内核分配。
+///
+/// 这一步同时是归属判据: 本机已经没有那个地址时这里就失败, 调用方因此拿不到可以发请求的
+/// socket, 也就不会把请求发给一个它已经不属于的网关。
+/// 控制 socket 只和这一台网关说话。`connect` 让内核滤掉其它来源的回复 —— 外部地址请求和
+/// 映射请求走同一个五元组, 而网关回两条的类型不同; 没这层过滤, 先到的外地址回复会被当成
+/// 映射回复吞掉, 映射回复再被外地址请求吞掉, 每一步都超时。
+async fn control_socket(link: &Link) -> Result<UdpSocket> {
+    let socket = UdpSocket::bind(link.local()).await.map_err(|err| {
+        format!(
+            "iroh gateway mapping cannot bind source {}: {err}",
+            link.local()
+        )
+    })?;
+    socket.connect((link.gateway, SERVER_PORT)).await?;
+    Ok(socket)
+}
+
+/// RFC 6886 的映射请求。`external_port` 非零时是建议值: 网关能保留就保留这个外端口。
+/// 续租建议持有时用的那个 —— 网关自由换一个时就不是同一份租约了, 那个状态由调用方
+/// 按新获取处理。
+pub(crate) fn nat_pmp_request(local_port: NonZeroU16, external_port: u16, lifetime: u32) -> [u8; 12] {
+    let mut buf = [0u8; 12];
+    buf[1] = 1; // MapUdp
+    buf[4..6].copy_from_slice(&local_port.get().to_be_bytes());
+    buf[6..8].copy_from_slice(&external_port.to_be_bytes());
+    buf[8..12].copy_from_slice(&lifetime.to_be_bytes());
+    buf
+}
+
+/// 解析映射响应: 外端口、外地址、网关给的租约秒数。
+///
+/// 形状按 RFC 6886 §3.3: version, op|0x80, result(2), epoch(4), 内网口(2), 外端口(2), 租约(4)。
+/// 内网口必须是我们自己的那个, 否则这条响应不属于本实例的请求。
+pub(crate) fn parse_nat_pmp_mapping(
+    buf: &[u8],
+    local_port: NonZeroU16,
+) -> std::result::Result<(u16, Duration), &'static str> {
+    if buf.len() != 16 {
+        return Err("nat_pmp_malformed");
+    }
+    if buf[0] != 0 || buf[1] & 0x80 == 0 || buf[1] & 0x7f != 1 {
+        return Err("nat_pmp_not_a_mapping_reply");
+    }
+    let result = u16::from_be_bytes([buf[2], buf[3]]);
+    if result != 0 {
+        return Err("nat_pmp_refused");
+    }
+    let internal = u16::from_be_bytes([buf[8], buf[9]]);
+    if internal != local_port.get() {
+        return Err("nat_pmp_wrong_local_port");
+    }
+    let external = u16::from_be_bytes([buf[10], buf[11]]);
+    if external == 0 {
+        return Err("nat_pmp_zero_external_port");
+    }
+    let lifetime = u32::from_be_bytes([buf[12], buf[13], buf[14], buf[15]]);
+    Ok((external, Duration::from_secs(lifetime.into())))
+}
+
+/// 一条 UDP 应答。同一控制 socket 上只有两种回复: 外地址应答(版本+op 0x80)和映射应答(0x81)。
+#[derive(Debug)]
+enum NatPmpReply {
+    Address(Ipv4Addr),
+    Mapping { internal: u16, external: u16, lifetime: u32, result: u16 },
+}
+
+fn read_nat_pmp(buf: &[u8]) -> Option<NatPmpReply> {
+    if buf.len() < 12 || buf[0] != 0 || buf[1] & 0x80 == 0 {
+        return None;
+    }
+    match buf[1] & 0x7f {
+        0 => parse_nat_pmp_address(buf).map(NatPmpReply::Address),
+        1 if buf.len() == 16 => Some(NatPmpReply::Mapping {
+            result: u16::from_be_bytes([buf[2], buf[3]]),
+            internal: u16::from_be_bytes([buf[8], buf[9]]),
+            external: u16::from_be_bytes([buf[10], buf[11]]),
+            lifetime: u32::from_be_bytes([buf[12], buf[13], buf[14], buf[15]]),
+        }),
+        _ => None,
+    }
+}
+
+/// 发一个映射请求并等到它的应答。外地址应答若先到会被收下, 因为它对这份租约同样是证据。
+async fn ask_mapping(
+    socket: &UdpSocket,
+    request: &[u8],
+) -> Result<(NatPmpReply, Option<Ipv4Addr>)> {
+    socket.send(request).await?;
+    let mut address = None;
+    let deadline = Instant::now() + REQUEST_TIMEOUT;
+    loop {
+        let mut buf = [0u8; 16];
+        let len = tokio::time::timeout_at(deadline.into(), socket.recv(&mut buf))
+            .await
+            .map_err(|_| "nat_pmp_mapping_timeout")??;
+        match read_nat_pmp(&buf[..len]) {
+            Some(NatPmpReply::Address(ip)) => address = Some(ip),
+            Some(reply @ NatPmpReply::Mapping { .. }) => return Ok((reply, address)),
+            None => {}
+        }
+    }
+}
+
+/// 网关的外网地址。单独的 socket、单独的请求, 不掺进映射交换里。
+async fn nat_pmp_external_address(link: &Link) -> Result<Ipv4Addr> {
+    let socket = control_socket(link).await?;
+    socket.send(&[0u8, 0u8]).await?;
+    let deadline = Instant::now() + REQUEST_TIMEOUT;
+    loop {
+        let mut buf = [0u8; 16];
+        let len = tokio::time::timeout_at(deadline.into(), socket.recv(&mut buf))
+            .await
+            .map_err(|_| "nat_pmp_address_timeout")??;
+        if let Some(NatPmpReply::Address(ip)) = read_nat_pmp(&buf[..len]) {
+            return Ok(ip);
+        }
+    }
+}
+
+/// Parse the external-address reply: version, op|0x80, result(2), epoch(4),
+/// then the four address bytes. The epoch sits where the address does not, so
+/// reading it as an address is the failure this function exists to prevent.
+pub(crate) fn parse_nat_pmp_address(buf: &[u8]) -> Option<Ipv4Addr> {
+    if buf.len() < 12 || buf[0] != 0 || buf[1] != 0x80 || buf[2..4] != [0, 0] {
+        return None;
+    }
+    Some(Ipv4Addr::new(buf[8], buf[9], buf[10], buf[11]))
+}
+
+async fn nat_pmp_acquire(link: &Link) -> Result<Lease> {
+    let socket = control_socket(link).await?;
+    let (reply, address) = ask_mapping(&socket, &nat_pmp_request(link.local_port, 0, NAT_PMP_LIFETIME)).await?;
+    let NatPmpReply::Mapping { internal, external: external_port, lifetime, result } = reply else {
+        return Err("nat_pmp_malformed".into());
+    };
+    if result != 0 {
+        return Err("nat_pmp_refused".into());
+    }
+    if internal != link.local_port.get() {
+        return Err("nat_pmp_wrong_local_port".into());
+    }
+    if external_port == 0 {
+        return Err("nat_pmp_zero_external_port".into());
+    }
+    let address = match address {
+        Some(ip) => ip,
+        None => nat_pmp_external_address(link).await?,
+    };
+    Ok(Lease {
+        link: *link,
+        protocol: Protocol::NatPmp,
+        external: SocketAddrV4::new(address, external_port),
+        lifetime: Duration::from_secs(lifetime.into()),
+        expires_at: Instant::now() + Duration::from_secs(lifetime.into()),
+    })
+}
+
+/// 续租: 同一条 link、同一个内网口再请求一次。
+///
+/// 网关把同一个内网口续到**另一个**外端口时, 回来的外端口与旧租约不同 —— 那已经不是同一份
+/// 租约了, 调用方必须按新租约处理, 不能把旧外地址继续公布。
+async fn nat_pmp_renew(held: &Lease) -> Result<Renewal> {
+    let socket = control_socket(&held.link).await?;
+    // Suggesting the port we hold is what makes "still held" observable: a gateway
+    // that keeps granting it is renewing the same lease, while one that answers
+    // with another port has already dropped this one.
+    let (reply, address) = ask_mapping(
+        &socket,
+        &nat_pmp_request(held.link.local_port, held.external.port(), NAT_PMP_LIFETIME),
+    )
+    .await?;
+    let NatPmpReply::Mapping { internal, external: external_port, lifetime, result } = reply else {
+        return Err("nat_pmp_malformed".into());
+    };
+    if result != 0 {
+        return Ok(Renewal::Refused(result));
+    }
+    if internal != held.link.local_port.get() {
+        return Err("nat_pmp_wrong_local_port".into());
+    }
+    if external_port == 0 {
+        return Err("nat_pmp_zero_external_port".into());
+    }
+    let lifetime = Duration::from_secs(lifetime.into());
+    if external_port == held.external.port() {
+        return Ok(Renewal::Held);
+    }
+    let address = match address {
+        Some(ip) => ip,
+        None => nat_pmp_external_address(&held.link).await?,
+    };
+    Ok(Renewal::Moved(Lease {
+        link: held.link,
+        protocol: Protocol::NatPmp,
+        external: SocketAddrV4::new(address, external_port),
+        lifetime,
+        expires_at: Instant::now() + lifetime,
+    }))
+}
+
+/// 零时长请求: 只按内网口发, 所以删不掉别人的映射。
+async fn nat_pmp_release(held: &Lease) -> Result<ReleaseFact> {
+    let socket = match control_socket(&held.link).await {
+        Ok(socket) => socket,
+        // 源地址已经不在本机: 这条 link 不再属于我们, 包发不出去。
+        Err(_) => return Ok(ReleaseFact::ExpiryBound),
+    };
+    socket.send(&nat_pmp_request(held.link.local_port, 0, 0)).await?;
+    Ok(ReleaseFact::Sent)
+}
+
+/// 申请: 从 link 自己的源地址发出, 只发给 link 自己的网关。
+pub(crate) async fn acquire(link: &Link) -> Result<Lease> {
+    nat_pmp_acquire(link).await
+}
+
+pub(crate) async fn renew(held: &Lease) -> Result<Renewal> {
+    match held.protocol {
+        Protocol::NatPmp => nat_pmp_renew(held).await,
+    }
+}
+
+pub(crate) async fn release(held: &Lease) -> Result<ReleaseFact> {
+    match held.protocol {
+        Protocol::NatPmp => nat_pmp_release(held).await,
+    }
+}

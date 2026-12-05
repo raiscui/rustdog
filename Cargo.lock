@@ -5894,6 +5894,7 @@ dependencies = [
  "iroh-relay",
  "libc",
  "log",
+ "netwatch",
  "oar-ocr",
  "objc2",
  "objc2-app-kit",

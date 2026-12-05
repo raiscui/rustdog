@@ -27,11 +27,31 @@
 
 relay 侧另有一个 `advertise` 字段（缺省空），只改写给对端的 relay URL，不改绑定位：1:1 NAT 机型的公网地址（EIP）只存在于 NAT 设备上，本机网卡根本绑不住（`EADDRNOTAVAIL`），而 registry 原本用绑定地址拼 relay URL，于是对端拿到一个它到不了的地址、注册被 `iroh_registration_denied` 拒。所以 `bind`/`relay_*`/`qad` 绑网卡上的私有地址，`advertise` 填公网地址。**`advertise` 有意不过 [`network`](../src/control_iroh.rs)**：它不是本机地址，按绑定地址的规则校验它只会把唯一可用的配置方式判死；它进 URL 后仍要过 `RelayUrl` 解析与对端的 `relay_allowed`（https + 主机名 + 非 0 QAD 端口；端口按 profile 分档，见下）。
 
-运维事实（真机跨网两轮后补，别当 bug 查）：
+## 接收端临时映射（`gateway_port_mapping`）
 
-- **`bind` 可以整条不写。** [`bind_addr`](../src/control_iroh.rs) 在 `routable` 下把"省略"和 `0.0.0.0:0` 都解析成通配绑定 `0.0.0.0:0`（[`bindable`](../src/control_iroh.rs) 让绑定面接受未指定地址），daemon 与 client 都适用：换网（家宽 → 手机热点）、换 IP 都不用改配置。只有这两种写法被放宽——通配地址 + 固定端口仍按 `iroh routable profile requires an explicit address` 拒，不静默丢掉端口；loopback profile 仍要回环 socket。**被通告/被拨的地址永远具体**：daemon 注册时用 [`register`](../src/control_iroh.rs) 枚举端点实际拥有的接口地址（通配绑定下是逐接口展开，不会出现 `0.0.0.0` 字面值），client 侧 [`connect_route`](../src/control_iroh.rs) 把**所有**候选 IP 一起拨，不再只用第一个。若主动钉了具体地址，它仍须跟本机当前地址走：旧地址不在网卡上时新建连接 `EADDRNOTAVAIL`，CLI 表面是 `Failed to bind sockets`（实测 `192.168.50.143` 切 `172.20.10.2` 沿用旧值即报该错），这时先重填 `bind`。
-- **relay 主机的运行库**：本地 glibc 2.39 构建在 glibc 2.38 的宿主上 `GLIBC_2.39 not found`，用 `rust:1-slim-bookworm` 容器构建可解。用 `LD_LIBRARY_PATH` 外带依赖库时只能带 GUI 那几个（`libgbm`/`wayland`/`xcb`/`drm`/`expat`/`Xau`/`Xdmcp`/`bsd`/`md`/`ffi`/`stdc++`），把 `ld-linux`/`libc`/`libm`/`libpthread`/`libgcc_s` 混进去会让进程直接 `Floating point exception (core dumped)`。
+跨网发送端原本只能拿到接收端的网卡地址和 QAD 观测值，部分网络上门宽接收端因此没有可拨地址。接收 daemon 可以显式申请网关映射：`DaemonConfig::gateway_port_mapping`（**缺省 `false`**，非 `routable` profile 写它就是 `iroh gateway_port_mapping requires routable mode`）。
 
+- **只作用于接收端**：`ReceiverMapping::new` 取 [`Endpoint::bound_sockets`](../src/control_iroh.rs) 里实际在听的非回环 UDP 口。client、目录、探测、预热与临时 endpoint 一律仍走 `PortmapperConfig::Disabled`；`deny_unknown_fields` 让 client 与 rendezvous profile 写这个字段直接解析失败。
+- **请求由本实例自己发**：[`mapping`](../src/control_iroh/mapping.rs) 直接讲 NAT-PMP，不再交给会自行选路的库。申请、续租、归还三个请求都只用 `Link{source, gateway, local_port}` 这一条链路: 控制 socket 绑在 `link.source` 上并 `connect` 到网关, 因此包只能从这条 link 的地址发出、只能发给这台网关; 这条地址已经不在本机时 `bind` 失败, 请求根本发不出去。
+- **续租建议持有时用的那个外端口**（RFC 6886 §3.3 的建议外端口）。网关保留它就是同一份租约（`Renewal::Held`）；网关回了别的端口说明它已经把这条映射换掉了（`Renewal::Moved`），**旧外端口先零时长归还再公布新的**，不让一个已经不属于本实例的地址继续出现在候选里；网关明确拒绝（结果码非零）或这次交换超时/畸形，都是"证不出还持有"（`Renewal::Refused` / `Err`），此时撤回候选并归还，下一轮重新申请。
+- **租约到期自己失效**：`Lease::expires_at` 由网关给的租约秒数算出，`published()` 到期就不再返回地址，与网关是否回过话无关——网关不说话时不会无限期公布一个已经过期的映射。
+- **归还只说得出的事实**：零时长请求按**内网口**发（RFC 6886 的映射以内网 ip:port 为键），因此只能删掉本实例自己的映射。包发出去了记 `release=sent`；源地址已经不在本机、包发不出去记 `release=expiry_bound`，不声称已释放。**只讲 NAT-PMP**：锁定的 `portmapper` 0.19.3 续租 PCP 时会重抽 nonce（RFC 6887 §15 里那是新映射而不是续租），而 UPnP 的删除请求只带协议与外端口、不带归属条件，两者都给不出归属保证，所以这条 lane 不碰它们。
+- **候选随租约变化**：`renew_registration` 每次续期先把租约对齐到当前 link（申请/续租/归还），再把仍属当前 link 且未到期的外部位址并进既有 IP/QAD 候选发布；外部位址这一项变了就记一行 `iroh receiver mapping candidate=<addr|->`。租约撤回后候选回到原 IP/QAD 集合，目录里不会留下一个已经归还的地址。
+- **代际失效的旧写不能复活旧候选**：目录 `Registry` 为每个名字记 `generations`，注册写入带可选 `generation`；小于已接受代际的写入按 `iroh_registration_stale` 拒绝。daemon 的 `RegistrationSequence` 是**单调墙钟毫秒**，所以重启后的第一次写一定高于上一轮，慢到的旧注册不会把一次撤回顶回去；同一个毫秒内的两次写取同一个数，目录按重复接受。
+- **有界正常关机**：开关打开时 SIGINT/SIGTERM 一到就停止接受新连接、关闭本实例正在服务的连接以唤醒被阻塞的读取，并把 `stop` 立刻交给续期任务——撤回注册、归还租约与 drain 共用同一个绝对截止 `SHUTDOWN_BUDGET`，不是排在 drain 之后再要一份预算。开关关闭时信号行为与原来完全一致（进程被信号终止，不安装任何处理）。
+- **目录故障时的边界**：目录不可达时撤回做不到，旧候选可能在本机一侧继续被自己用作候选，最长不超过一次 `LEASE`；网络断开期间不承诺瞬时一致。
+
+隔离验收见 [#227](https://github.com/raiscui/rustdog/pull/227)：两个自有网络 namespace 只经一个伪 NAT-PMP 网关相连，同一构建只翻接收端开关。一次完整跑完的输出：
+
+```
+off: strict upload did not land, gateway received no requests
+on: mapped endpoint selected, both endpoints direct, 65536 bytes, SHA-256=7daca2...
+mapping replacement: prior external port withdrawn
+lease expiry: last external port withdrawn, receiver address still registered
+SIGTERM: receiver sent zero-lifetime request for its own socket and withdrew the mapping
+```
+
+具体读数：OFF 臂 exit 非零、未落盘、网关 `requests` 为空；ON 臂 `selected_address=ip:<外网网关>:60001`、两端 `path_class=direct`、两端 SHA-256 一致、`verdict=relay_bytes_zero`、网关转发计数 82/30。**家宽与公网路径未验**，也没有现场成功率读数。
 ### 目录的 relay 承载（`directory.via_relay`）
 
 数据路径可以走 relay，目录原本不行：目录端点只能按 `id + SocketAddr` 拨，两端都没有入站地址时连"去哪儿查这个 daemon"都发不出去。拨号目标由 [`Directory::dial`](../src/control_iroh.rs) 决定，`directory` 写 `via_relay: true` 配 `relay: {url, root_cert}` 时改走 relay（两个字段都必填：见下面的信任面）：

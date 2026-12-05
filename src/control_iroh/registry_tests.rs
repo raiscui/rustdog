@@ -20,6 +20,7 @@ fn registry(owner: EndpointId) -> Registry {
         owners: HashMap::from([("lab/daemon".into(), owner)]),
         readers: vec![endpoint_id(9)],
         leases: HashMap::new(),
+        generations: HashMap::new(),
         relay: relay_url(),
         routable: true,
     }
@@ -35,8 +36,37 @@ fn register(
         DirectoryRequest::Register {
             name: "lab/daemon".into(),
             addr: EndpointAddr::from_parts(peer, addrs),
+            generation: None,
         },
     )
+}
+
+fn register_at(
+    registry: &mut Registry,
+    peer: EndpointId,
+    generation: u64,
+    addrs: Vec<TransportAddr>,
+) -> DirectoryReply {
+    registry.request(
+        peer,
+        DirectoryRequest::Register {
+            name: "lab/daemon".into(),
+            addr: EndpointAddr::from_parts(peer, addrs),
+            generation: Some(generation),
+        },
+    )
+}
+
+fn lookup(registry: &mut Registry) -> EndpointAddr {
+    let DirectoryReply::Found { addr } = registry.request(
+        endpoint_id(9),
+        DirectoryRequest::Lookup {
+            name: "lab/daemon".into(),
+        },
+    ) else {
+        panic!("the daemon stays registered");
+    };
+    addr
 }
 
 fn ip(addr: &str) -> TransportAddr {
@@ -190,4 +220,113 @@ fn a_registry_declared_on_another_relay_still_pins_the_one_registration_carries(
     };
     assert_eq!(reason, "iroh_registration_denied");
     println!("registry: the declared relay is expected, and nothing else is accepted");
+}
+
+#[test]
+fn a_slow_old_write_cannot_bring_a_withdrawn_candidate_back() {
+    // The mapped candidate is published, then withdrawn. The publish was slow
+    // on the wire and lands at the directory only after the withdrawal did.
+    let owner = endpoint_id(2);
+    let mut directory = registry(owner);
+    let mapped = ip("198.51.100.1:64001");
+    let published = register_at(
+        &mut directory,
+        owner,
+        7,
+        vec![ip("10.42.0.2:7000"), mapped.clone(), TransportAddr::Relay(relay_url())],
+    );
+    assert!(matches!(published, DirectoryReply::Registered));
+    assert!(lookup(&mut directory).ip_addrs().any(|a| TransportAddr::Ip(*a) == mapped));
+
+    let withdrawn = register_at(
+        &mut directory,
+        owner,
+        8,
+        vec![ip("10.42.0.2:7000"), TransportAddr::Relay(relay_url())],
+    );
+    assert!(matches!(withdrawn, DirectoryReply::Registered));
+    let after = lookup(&mut directory);
+    assert!(!after.ip_addrs().any(|a| TransportAddr::Ip(*a) == mapped));
+
+    // The slow write from before the withdrawal arrives now.
+    let late = register_at(
+        &mut directory,
+        owner,
+        6,
+        vec![ip("10.42.0.2:7000"), mapped.clone(), TransportAddr::Relay(relay_url())],
+    );
+    let DirectoryReply::Rejected { reason } = late else {
+        panic!("a write older than what the directory holds must be refused");
+    };
+    assert_eq!(reason, "iroh_registration_stale");
+    let current = lookup(&mut directory);
+    assert!(
+        !current.ip_addrs().any(|a| TransportAddr::Ip(*a) == mapped),
+        "the withdrawn candidate stays withdrawn"
+    );
+    assert_eq!(current.ip_addrs().count(), 1, "the interface candidate is untouched");
+    assert_eq!(current.relay_urls().count(), 1);
+
+    // The same generation re-sent (a retry that was not stale) is still accepted.
+    let retry = register_at(
+        &mut directory,
+        owner,
+        8,
+        vec![ip("10.42.0.2:7000"), TransportAddr::Relay(relay_url())],
+    );
+    assert!(matches!(retry, DirectoryReply::Registered));
+    let newer = register_at(
+        &mut directory,
+        owner,
+        9,
+        vec![ip("10.42.0.2:7000"), ip("198.51.100.1:64002"), TransportAddr::Relay(relay_url())],
+    );
+    assert!(matches!(newer, DirectoryReply::Registered));
+    assert!(lookup(&mut directory).ip_addrs().any(|a| *a == "198.51.100.1:64002".parse().unwrap()));
+}
+
+#[test]
+fn a_peer_without_a_generation_keeps_registering_as_before() {
+    // A daemon built before the field existed sends none. The directory treats
+    // it as the current generation rather than refusing it.
+    let owner = endpoint_id(2);
+    let mut directory = registry(owner);
+    let mapped = ip("198.51.100.1:64001");
+    let stale = register_at(
+        &mut directory,
+        owner,
+        3,
+        vec![ip("10.42.0.2:7000"), mapped.clone(), TransportAddr::Relay(relay_url())],
+    );
+    assert!(matches!(stale, DirectoryReply::Registered));
+    let legacy = register(
+        &mut directory,
+        owner,
+        vec![ip("10.42.0.2:7000"), TransportAddr::Relay(relay_url())],
+    );
+    assert!(matches!(legacy, DirectoryReply::Registered));
+    let after = lookup(&mut directory);
+    assert!(!after.ip_addrs().any(|a| TransportAddr::Ip(*a) == mapped));
+    assert_eq!(after.ip_addrs().count(), 1);
+}
+
+#[test]
+fn a_generation_rides_the_wire_without_changing_the_old_shape() {
+    let legacy = serde_json::to_value(DirectoryRequest::Register {
+        name: "lab/daemon".into(),
+        addr: EndpointAddr::from_parts(endpoint_id(2), [ip("10.42.0.2:7000")]),
+        generation: None,
+    })
+    .unwrap();
+    assert!(legacy.get("generation").is_none(), "{legacy}");
+    let parsed: DirectoryRequest = serde_json::from_value(serde_json::json!({
+        "op": "register",
+        "name": "lab/daemon",
+        "addr": EndpointAddr::from_parts(endpoint_id(2), [ip("10.42.0.2:7000")]),
+    }))
+    .unwrap();
+    let DirectoryRequest::Register { generation, .. } = parsed else {
+        panic!("register");
+    };
+    assert_eq!(generation, None);
 }
