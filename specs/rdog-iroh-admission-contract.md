@@ -27,6 +27,17 @@
 
 relay 侧另有一个 `advertise` 字段（缺省空），只改写给对端的 relay URL，不改绑定位：1:1 NAT 机型的公网地址（EIP）只存在于 NAT 设备上，本机网卡根本绑不住（`EADDRNOTAVAIL`），而 registry 原本用绑定地址拼 relay URL，于是对端拿到一个它到不了的地址、注册被 `iroh_registration_denied` 拒。所以 `bind`/`relay_*`/`qad` 绑网卡上的私有地址，`advertise` 填公网地址。**`advertise` 有意不过 [`network`](../src/control_iroh.rs)**：它不是本机地址，按绑定地址的规则校验它只会把唯一可用的配置方式判死；它进 URL 后仍要过 `RelayUrl` 解析与对端的 `relay_allowed`（https + 主机名 + 非 0 QAD 端口；端口按 profile 分档，见下）。
 
+## 接收端临时映射（`gateway_port_mapping`）
+
+跨网发送端原本只能拿到接收端的网卡地址和 QAD 观测值，家宽接收端没有可拨的公网地址。接收 daemon 现在可以显式申请网关映射：`DaemonConfig::gateway_port_mapping`（**缺省 `false`**，且非 `routable` profile 写它就是 `iroh gateway_port_mapping requires routable mode`）。
+
+- **只作用于接收端**：`ReceiverMapping::new` 取 [`Endpoint::bound_sockets`](../src/control_iroh.rs) 里实际在听的非回环 UDP 口，用 iroh 已锁定的 `portmapper`（UPnP / PCP / NAT-PMP）为这个口申请租约。client、目录、探测、预热与临时 endpoint 一律仍走 `PortmapperConfig::Disabled`；`deny_unknown_fields` 让 client 与 rendezvous profile 写这个字段直接解析失败。
+- **候选随租约变化**：[`renew_registration`](../src/control_iroh.rs) 在每次目录续期与每次映射变化时，把租约的外部地址并进既有 IP/QAD 候选一起注册，迟到、替换、撤销三种状态都会反映到目录候选上；撤销那次注册仍保留原接口候选与那一条 relay，所以拨号退路不受影响。
+- **退出释放本实例租约**：开关打开时 SIGINT/SIGTERM 会让接收端对自己的 socket 发一次零时长请求、发布不含外部地址的注册，然后以 0 退出（其余退出路径不变）。
+- **网关卡不同则重建**：网关租约跟着网关状态走，`HomeRouter` 报出不同的网关时先释放旧端口的租约再按新网关重新探测；网关拒绝我们零时长请求时退化为等租约到期。
+
+隔离验收见 [#227](https://github.com/raiscui/rustdog/pull/227)：两个自有网络 namespace 只经一个伪 NAT-PMP 网关相连，同一构建只翻接收端开关。关闭时严格上传失败且网关零请求；打开时映射地址被认证数据路径实选、两端 `path_class=direct` 且 `verdict=relay_bytes_zero`、65,536 字节落盘 SHA-256 一致。替换与到期都从目录撤下，SIGTERM 释放本实例租约。**家宽与公网路径未验**：没有用真网关，也没有现场提升读数。
+
 运维事实（真机跨网两轮后补，别当 bug 查）：
 
 - **`bind` 可以整条不写。** [`bind_addr`](../src/control_iroh.rs) 在 `routable` 下把"省略"和 `0.0.0.0:0` 都解析成通配绑定 `0.0.0.0:0`（[`bindable`](../src/control_iroh.rs) 让绑定面接受未指定地址），daemon 与 client 都适用：换网（家宽 → 手机热点）、换 IP 都不用改配置。只有这两种写法被放宽——通配地址 + 固定端口仍按 `iroh routable profile requires an explicit address` 拒，不静默丢掉端口；loopback profile 仍要回环 socket。**被通告/被拨的地址永远具体**：daemon 注册时用 [`register`](../src/control_iroh.rs) 枚举端点实际拥有的接口地址（通配绑定下是逐接口展开，不会出现 `0.0.0.0` 字面值），client 侧 [`connect_route`](../src/control_iroh.rs) 把**所有**候选 IP 一起拨，不再只用第一个。若主动钉了具体地址，它仍须跟本机当前地址走：旧地址不在网卡上时新建连接 `EADDRNOTAVAIL`，CLI 表面是 `Failed to bind sockets`（实测 `192.168.50.143` 切 `172.20.10.2` 沿用旧值即报该错），这时先重填 `bind`。
