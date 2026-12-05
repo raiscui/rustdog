@@ -67,6 +67,12 @@ def free_tcp6():
 
 
 def identity(home, label):
+    """A fresh throwaway Ed25519 seed for this run, and nothing else.
+
+    Written to the run directory and never read back out of it. `os.urandom` is
+    a CSPRNG per invocation, so two runs never share an identity; the seed is
+    only ever a test fixture, never an organisation, shared, or real credential.
+    """
     seed = os.urandom(32)
     private = home / (label + ".key")
     private.write_bytes(seed)
@@ -92,16 +98,24 @@ def wait_for(proc, logfile, marker, budget=40):
     raise RuntimeError(f"{marker}: timed out: {logfile.read_text(errors='replace')[-3000:]}")
 
 
-home = scratch / "home"
-if home.exists():
-    import shutil
-    shutil.rmtree(home)
-home.mkdir(parents=True)
+# Each run gets its own brand-new private directory. Never reuse, clear, or
+# follow anything that was already under the scratch root: the caller may keep
+# other files there, and a symlink planted as `home` must not redirect a
+# delete onto someone else's tree. Nothing below this point deletes a path the
+# caller created.
+import tempfile
+
+run_dir = Path(tempfile.mkdtemp(prefix="iroh-v6-bulk-", dir=scratch))
+home = run_dir
+print(f"run dir: {home}", flush=True)
 
 rendezvous_key, rendezvous_id = identity(home, "rendezvous")
 daemon_key, daemon_id = identity(home, "daemon")
 client_key, client_id = identity(home, "client")
 
+# A self-signed EC certificate for the fake `v6relay` name, valid one day, and
+# trusted only by the three profiles written below via `root_cert`. It is not a
+# CA, it chains to nothing, and no store on this machine or any other is touched.
 cert, key = home / "relay.pem", home / "relay-key.pem"
 subprocess.run(
     ["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
