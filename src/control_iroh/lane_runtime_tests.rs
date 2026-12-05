@@ -105,7 +105,7 @@ fn client_config_for(key_file: &Path) -> ClientConfig {
             qad_port: 1,
             root_cert: key_file.to_path_buf(),
         },
-        path: Route::Direct,
+        path: Some(Route::Direct),
         probe_direct_via_relay: false,
         bulk_prewarm: false,
         direct_connect_timeout_ms: None,

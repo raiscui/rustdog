@@ -18,7 +18,7 @@ fn config(key_file: PathBuf) -> ClientConfig {
             qad_port: 1,
             root_cert: PathBuf::new(),
         },
-        path: Route::Direct,
+        path: Some(Route::Direct),
         probe_direct_via_relay: false,
         bulk_prewarm: true,
         direct_connect_timeout_ms: None,

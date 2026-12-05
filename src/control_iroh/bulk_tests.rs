@@ -118,9 +118,14 @@ fn pair() -> (TcpStream, TcpStream) {
 /// 生产形态: daemon profile 给了 `policy_file`, 走 `serve_admitted`。bulk 只在这条 lane 上。
 ///
 /// `relay` 钉住括号两端各取一次的 relay 读数 (空 = 一次都读不到, 门禁之外的证据一律 `null`)。
-fn start_admitted_with_relay(
+fn start_admitted_with_relay(readings: Vec<PathClass>, relay: Vec<Option<RelayReading>>) -> Lane {
+    start_admitted_policy(readings, relay, false)
+}
+
+fn start_admitted_policy(
     readings: Vec<PathClass>,
     relay: Vec<Option<RelayReading>>,
+    permit_relay: bool,
 ) -> Lane {
     let root = TempRoot::new("admitted");
     let target = SecretKey::generate();
@@ -132,6 +137,11 @@ fn start_admitted_with_relay(
         &policy,
         &admission::Policy {
             allow: BTreeSet::from([client.public()]),
+            bulk_relay: if permit_relay {
+                BTreeSet::from([client.public()])
+            } else {
+                BTreeSet::new()
+            },
             ..admission::Policy::default()
         },
         |_| Ok(()),
@@ -210,6 +220,42 @@ fn read_chunk(lane: &mut Lane, id: &str, offset: usize, length: usize) -> (Vec<u
         .decode(reply["data"].as_str().expect("file-read data"))
         .expect("file-read data is base64");
     (bytes, reply["eof"].as_bool().expect("file-read eof"))
+}
+
+#[test]
+fn relay_permission_requires_negotiation_and_a_matching_open() {
+    let mut lane = start_admitted_policy(vec![PathClass::Relay], Vec::new(), true);
+    let root = TempRoot::new("scoped-relay");
+    let target = root.0.join("landed.bin");
+    let sha = sha256_hex(b"yes");
+    let id = transfer_id("scoped-relay");
+    let open = serde_json::json!({"transfer_id": id, "path": target, "size": 3, "sha256": sha, "resume": false});
+    lane.send(&format!("@put-file:{open}"));
+    assert_eq!(lane.reply()["error"], IROH_DIRECT_PATH_UNAVAILABLE);
+    assert!(!root.0.join(".rdog-partial").exists());
+
+    lane.send(
+        &serde_json::json!({"op": "bulk_upload_v1", "transfer_id": id, "policy": "auto"})
+            .to_string(),
+    );
+    assert_eq!(lane.reply()["policy"], "auto");
+    let chunk =
+        serde_json::json!({"transfer_id": id, "offset": 0, "data": BASE64_STANDARD.encode(b"yes")});
+    lane.send(&format!("@file-chunk:{chunk}"));
+    assert_eq!(lane.reply()["error"], IROH_DIRECT_PATH_UNAVAILABLE);
+
+    lane.send(&format!("@put-file:{open}"));
+    assert_eq!(lane.reply()["state"], "open");
+    let mut foreign = chunk.clone();
+    foreign["transfer_id"] = transfer_id("foreign-relay").into();
+    lane.send(&format!("@file-chunk:{foreign}"));
+    assert_eq!(lane.reply()["error"], IROH_DIRECT_PATH_UNAVAILABLE);
+    lane.send(&format!("@file-chunk:{chunk}"));
+    assert_eq!(lane.reply()["written"], 3);
+    let end = serde_json::json!({"transfer_id": id, "sha256": sha});
+    lane.send(&format!("@file-end:{end}"));
+    assert_eq!(lane.reply()["state"], "committed");
+    assert_eq!(fs::read(target).unwrap(), b"yes");
 }
 
 #[test]
