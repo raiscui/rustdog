@@ -3,7 +3,7 @@ use std::{
     fs::{File, OpenOptions, TryLockError},
     future::Future,
     io::{self, BufReader, Read},
-    net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4},
+    net::{IpAddr, SocketAddr, SocketAddrV4},
     num::NonZeroU16,
     path::{Path, PathBuf},
     sync::{
@@ -25,7 +25,7 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::{
     runtime::{Builder, Handle, Runtime},
-    sync::{oneshot, watch, Semaphore},
+    sync::{oneshot, Semaphore},
     task::JoinSet,
     time::{timeout, timeout_at},
 };
@@ -39,6 +39,11 @@ use crate::{
 };
 
 pub(crate) mod admission;
+
+#[cfg(test)]
+mod mapping_tests;
+
+pub(crate) mod mapping;
 
 #[cfg(all(test, target_os = "linux"))]
 mod fixtures;
@@ -389,7 +394,17 @@ impl Route {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields, tag = "op", rename_all = "snake_case")]
 enum DirectoryRequest {
-    Register { name: String, addr: EndpointAddr },
+    Register {
+        name: String,
+        addr: EndpointAddr,
+        /// The registration's generation. A directory accepts a write only when
+        /// it is at least as new as what it already holds for that name, so a
+        /// slow write that left before a withdrawal cannot arrive after it and
+        /// bring the old candidate back. Peers that predate the field send
+        /// nothing, and are treated as the current generation.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        generation: Option<u64>,
+    },
     Lookup { name: String },
 }
 
@@ -1657,6 +1672,9 @@ struct Registry {
     owners: HashMap<String, EndpointId>,
     readers: Vec<EndpointId>,
     leases: HashMap<String, (EndpointAddr, Instant)>,
+    /// The newest generation accepted per name. Monotonic: a write older than
+    /// this is refused, never merged into the lease above.
+    generations: HashMap<String, u64>,
     relay: RelayUrl,
     routable: bool,
 }
@@ -1667,7 +1685,11 @@ impl Registry {
             reason: reason.into(),
         };
         match request {
-            DirectoryRequest::Register { name, addr } => {
+            DirectoryRequest::Register {
+                name,
+                addr,
+                generation,
+            } => {
                 // One name, one owner, one relay; the IP candidates are whatever
                 // interfaces the daemon currently has. A wildcard bind advertises
                 // the enumerated addresses, never a literal unspecified one, and
@@ -1693,6 +1715,19 @@ impl Registry {
                             .join(",")
                     );
                     return reject("iroh_registration_denied");
+                }
+                if let Some(generation) = generation {
+                    let newest = self.generations.entry(name.clone()).or_insert(generation);
+                    if generation < *newest {
+                        // A withdrawal already moved this name past that
+                        // generation: accepting the write would re-publish a
+                        // candidate the receiver has given up.
+                        log::info!(
+                            "iroh directory refused stale write name={name} generation={generation} newest={newest}"
+                        );
+                        return reject("iroh_registration_stale");
+                    }
+                    *newest = generation;
                 }
                 log::info!(
                     "iroh directory registered name={name} candidates={}",
@@ -1790,6 +1825,7 @@ pub(crate) fn run_rendezvous(path: &Path) -> Result<()> {
         };
         let registry = Arc::new(Mutex::new(Registry {
             owners: cfg.registrations, readers: cfg.lookups, leases: HashMap::new(),
+            generations: HashMap::new(),
             relay: expected_relay, routable: cfg.routable,
         }));
         let registry_relay = cfg
@@ -1832,88 +1868,19 @@ pub(crate) fn run_rendezvous(path: &Path) -> Result<()> {
 }
 
 /// The socket and gateway one lease belongs to. A lease is only valid for the
-/// generation that asked for it: the same external port published for a
-/// different gateway or a different listening socket is a different promise.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-struct Generation {
-    bind: SocketAddrV4,
-    gateway: (Ipv4Addr, Ipv4Addr),
-}
-
-/// What we can honestly say about a lease we are giving up.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum LeaseRelease {
-    /// Our zero-lifetime request went out to the gateway that held the lease.
-    Requested,
-    /// The generation's gateway is no longer this machine's gateway, so the
-    /// request cannot be delivered and only the lease's own expiry ends it.
-    /// Nothing is claimed about the gateway's table.
-    AwaitingExpiry,
-}
-
-impl LeaseRelease {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Requested => "requested",
-            Self::AwaitingExpiry => "awaiting_expiry",
-        }
-    }
-}
-
-/// The protocols this lane accepts, and why PCP is not one of them.
-///
-/// The pinned portmapper (0.19.3) renews a PCP lease by calling the full
-/// `Mapping::new` again, which draws a fresh random nonce every time, and per
-/// RFC 6887 §15 a new nonce is a new PCP mapping rather than an extension of the
-/// old one. NAT-PMP renews by internal port and UPnP by external port, which do
-/// extend the lease they already hold. A PCP-only gateway therefore gets no
-/// lease from this lane; the receiver keeps its interface and QAD candidates.
-fn mapping_config() -> portmapper::Config {
-    portmapper::Config {
-        enable_upnp: true,
-        enable_pcp: false,
-        enable_nat_pmp: true,
-        protocol: portmapper::Protocol::Udp,
-    }
-}
-
-/// Whether a release request for `held` can still reach the gateway that holds it.
-///
-/// A zero-lifetime request is addressed to the gateway named in the generation
-/// it releases. Once this machine's gateway is different (a switch, a link
-/// change, a router reassignment) that address is no longer our gateway, so the
-/// request would go to the wrong device: it is not sent, and nothing is claimed
-/// about the old gateway's table. The same socket on the same gateway is the only
-/// case where the request is both ours and deliverable.
-fn release_is_deliverable(held: Generation, current: Option<Generation>) -> bool {
-    current.is_some_and(|now| now.gateway == held.gateway)
-}
-
-/// The external candidate to publish, and only while the lease still belongs to
-/// the generation being registered. A withdrawal inside the same gateway drops
-/// it; a stale lease from another generation never reaches the directory.
-fn publishable(
-    generation: Option<Generation>,
-    current: Option<Generation>,
-    external: Option<SocketAddrV4>,
-) -> Option<SocketAddrV4> {
-    match (generation, current) {
-        (Some(lease), Some(now)) if lease == now => external,
-        _ => None,
-    }
-}
+/// link that asked for it: the same external port published for a different
+/// gateway or a different listening socket is a different promise.
+pub(crate) use mapping::{Link, Lease, ReleaseFact};
+use mapping as lease_driver;
 
 struct ReceiverMapping {
-    client: portmapper::Client,
-    addr: watch::Receiver<Option<SocketAddrV4>>,
-    generation: Option<Generation>,
+    /// The link as the machine is right now, re-read on every tick.
+    link: Option<Link>,
+    /// The lease this daemon holds, on the link it was asked on.
+    lease: Option<Lease>,
+    /// The listening socket the daemon was bound to. A socket pinned to one
+    /// address only belongs to a link whose local address is that address.
     bind: SocketAddrV4,
-}
-
-impl ReceiverMapping {
-    fn port(&self) -> NonZeroU16 {
-        NonZeroU16::new(self.bind.port()).expect("a listening socket has a non-zero port")
-    }
 }
 
 impl ReceiverMapping {
@@ -1926,22 +1893,18 @@ impl ReceiverMapping {
                     .map(|port| SocketAddrV4::new(*addr.ip(), port.into())),
                 _ => None,
             })?;
-        let client = portmapper::Client::new(mapping_config());
-        let addr = client.watch_external_address();
         let mut mapping = Self {
-            client,
-            addr,
-            generation: None,
+            link: None,
+            lease: None,
             bind,
         };
-        mapping.generation = mapping.observe();
+        mapping.link = mapping.observe();
         Some(mapping)
     }
 
-    /// The generation as the machine is right now: the socket this daemon is
-    /// actually listening on and the gateway it would reach. Read fresh on every
-    /// tick, never carried over from the request that started the lease.
-    fn observe(&self) -> Option<Generation> {
+    /// The link as the machine is right now: the gateway it would reach, the
+    /// local address that reaches it, and the port this daemon listens on.
+    fn observe(&self) -> Option<Link> {
         let router = netwatch::interfaces::HomeRouter::new()?;
         let (IpAddr::V4(gateway), Some(IpAddr::V4(local))) = (router.gateway, router.my_ip) else {
             return None;
@@ -1949,90 +1912,88 @@ impl ReceiverMapping {
         if local.is_unspecified() || local.is_loopback() {
             return None;
         }
-        // A socket pinned to one address only belongs to the generation whose
-        // local address is that address; a wildcard socket follows whatever the
-        // machine has.
         if !self.bind.ip().is_unspecified() && *self.bind.ip() != local {
             return None;
         }
-        Some(Generation {
-            bind: self.bind,
-            gateway: (gateway, local),
+        Some(Link {
+            source: local,
+            gateway,
+            local_port: self
+                .port(),
         })
     }
 
-    /// Give up the lease held for `generation`, and say only what is true.
-    ///
-    /// The zero-lifetime request goes out through the client that holds it, so it
-    /// names our own internal socket, gateway and (on PCP) nonce — never an
-    /// external port looked up from somewhere else. When this machine is no
-    /// longer on that generation's gateway the request cannot be delivered at
-    /// all, so it is not sent and nothing is reported as released.
-    async fn release(
-        &mut self,
-        generation: Generation,
-        current: Option<Generation>,
-    ) -> LeaseRelease {
-        if !release_is_deliverable(generation, current) {
-            return LeaseRelease::AwaitingExpiry;
-        }
-        self.client.deactivate();
-        // The service handles these messages in order, so answering this probe
-        // means the release attempt ahead of it has already run.
-        let _ = timeout(IO, self.client.probe()).await;
-        LeaseRelease::Requested
+    fn port(&self) -> NonZeroU16 {
+        NonZeroU16::new(self.bind.port()).expect("a listening socket has a non-zero port")
     }
 
-    /// Stop using any lease that no longer belongs to this generation.
+    /// The external address to publish: the lease, and only while it is still
+    /// held on the link the machine has.
+    fn published(&self) -> Option<SocketAddrV4> {
+        let lease = self.lease.as_ref()?;
+        (self.link == Some(lease.link) && lease.live(Instant::now())).then_some(lease.external)
+    }
+
+    /// Bring the lease in line with the link the machine has now.
     ///
-    /// Returns the fact to log when a lease was given up. Safe to call on every
-    /// tick: it re-derives the generation from the machine, so a rebind, a
-    /// network switch or a new gateway all end the old generation here instead of
-    /// letting the library keep renewing a lease for a socket or gateway that is
-    /// no longer ours.
-    async fn prime(&mut self) -> Option<LeaseRelease> {
-        let current = self.observe();
-        if current == self.generation {
-            return None;
+    /// Three outcomes, each one observable: the lease is still on this link and
+    /// gets renewed; the link changed and the old lease is released (or reported
+    /// as expiry-bound when it can no longer be reached); or there is no lease
+    /// yet and one is asked for.
+    async fn settle(&mut self) -> Option<ReleaseFact> {
+        let now = self.observe();
+        if now != self.link {
+            self.link = now;
+            if let Some(held) = self.lease.take() {
+                let fact = lease_driver::release(&held).await.unwrap_or(ReleaseFact::ExpiryBound);
+                return Some(fact);
+            }
         }
-        let held = self.generation;
-        self.generation = current;
-        let Some(held) = held else {
-            // Startup, or the first tick after a gateway appeared: this client
-            // holds no lease yet, so there is nothing to give up and no reason to
-            // throw away a lease the library may already have granted.
+        let Some(link) = self.link else {
+            self.lease = None;
             return None;
         };
-        let fact = self.release(held, current).await;
-        // The old client would otherwise keep renewing a lease for a socket or a
-        // gateway that is no longer ours; dropping it ends its service.
-        self.client = portmapper::Client::new(mapping_config());
-        self.addr = self.client.watch_external_address();
-        Some(fact)
-    }
-
-    /// Ask the gateway for a lease on the current generation, once.
-    async fn procure(&mut self) {
-        if self.generation.is_none() || self.addr.borrow().is_some() {
-            return;
+        if let Some(held) = &self.lease {
+            if held.link != link || !held.live(Instant::now()) {
+                self.lease = None;
+            }
         }
-        let Ok(Ok(Ok(probe))) = timeout(IO, self.client.probe()).await else {
-            return;
+        let Some(held) = self.lease.clone() else {
+            self.lease = lease_driver::acquire(&link).await.ok();
+            return None;
         };
-        if probe.upnp || probe.nat_pmp {
-            self.client.update_local_port(self.port());
+        match lease_driver::renew(&held).await {
+            Ok(lease_driver::Renewal::Held) => {
+                self.lease = Some(held);
+            }
+            // The gateway moved this internal port to another external port: the
+            // old one is no longer ours, so it is given back before the new one
+            // is published.
+            Ok(lease_driver::Renewal::Moved(moved)) => {
+                let fact = lease_driver::release(&held)
+                    .await
+                    .unwrap_or(ReleaseFact::ExpiryBound);
+                self.lease = Some(moved);
+                return Some(fact);
+            }
+            // A refusal, a malformed reply or a timeout all mean the same thing:
+            // this daemon cannot show it still holds the address. It stops being
+            // published and is given back, and the next round asks again.
+            Ok(lease_driver::Renewal::Refused(_)) | Err(_) => {
+                let fact = lease_driver::release(&held)
+                    .await
+                    .unwrap_or(ReleaseFact::ExpiryBound);
+                self.lease = None;
+                return Some(fact);
+            }
         }
+        None
     }
 
-    /// The external address to publish, and the generation it belongs to.
-    fn published(&mut self) -> (Option<SocketAddrV4>, Option<Generation>) {
-        let external = *self.addr.borrow_and_update();
-        (external, self.generation)
-    }
-
-    /// The generation whose lease this task currently holds, if any.
-    fn held(&self) -> Option<Generation> {
-        self.generation
+    /// Give the lease back and report only what the driver can show.
+    async fn release(&mut self) -> Option<ReleaseFact> {
+        let held = self.lease.take()?;
+        Some(lease_driver::release(&held).await.unwrap_or(ReleaseFact::ExpiryBound))
     }
 }
 
@@ -2042,6 +2003,7 @@ async fn register(
     cfg: &DaemonConfig,
     addr: EndpointAddr,
     mapped: Option<SocketAddrV4>,
+    generation: Option<u64>,
     budget: Duration,
 ) -> Result<Instant> {
     let mut addrs: Vec<TransportAddr> = addr
@@ -2062,6 +2024,7 @@ async fn register(
         DirectoryRequest::Register {
             name: cfg.name.clone(),
             addr,
+            generation,
         },
         cfg.routable,
         budget,
@@ -2073,35 +2036,56 @@ async fn register(
     }
 }
 
+/// The registration sequence this daemon is on.
+///
+/// It is wall-clock milliseconds, so it survives a restart: a daemon that comes
+/// back keeps a sequence above what it left behind, and the directory never
+/// reads its first write as a slow old one. Within a run every write is at
+/// least as new as the one before, and the directory refuses anything older
+/// than what it has already accepted, which is what keeps a slow old write from
+/// undoing a withdrawal. Two writes in the same millisecond take the same
+/// number, which the directory accepts as a repeat.
+#[derive(Clone, Copy)]
+struct RegistrationSequence(u64);
+
+impl RegistrationSequence {
+    fn start() -> Self {
+        Self(utc_ms())
+    }
+
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.saturating_add(1).max(utc_ms());
+        self.0
+    }
+}
+
 async fn renew_registration(
     directory: Endpoint,
     dial: DirectoryDial,
     cfg: DaemonConfig,
     data: Endpoint,
     expires: Arc<Mutex<Instant>>,
+    mut sequence: RegistrationSequence,
     mut mapping: Option<ReceiverMapping>,
     mut stop: oneshot::Receiver<()>,
 ) {
-    if let Some(mapping) = &mut mapping {
-        mapping.prime().await;
-    }
+    let mut published = None;
     loop {
-        // Work first, then wait: a lease change and the renewal heartbeat are
-        // the same tick, so neither can starve the other. Ownership is
-        // re-derived from the machine every time, and the publish below only
-        // accepts a lease whose generation is still the current one.
+        // Work first, then wait: the lease is settled on the link the machine
+        // has now, and only an address still held on that link is published.
         if let Some(mapping) = &mut mapping {
-            if let Some(fact) = mapping.prime().await {
+            if let Some(fact) = mapping.settle().await {
                 log::info!("iroh receiver mapping release={}", fact.label());
             }
-            mapping.procure().await;
         }
-        let current = mapping.as_ref().and_then(|mapping| mapping.held());
-        let (external, generation) = match &mut mapping {
-            Some(mapping) => mapping.published(),
-            None => (None, None),
-        };
-        let mapped = publishable(generation, current, external);
+        let mapped = mapping.as_ref().and_then(|mapping| mapping.published());
+        if mapped != published {
+            log::info!(
+                "iroh receiver mapping candidate={}",
+                mapped.map(|addr| addr.to_string()).unwrap_or_else(|| "-".into())
+            );
+            published = mapped;
+        }
         let remaining = expires
             .lock()
             .map(|when| when.saturating_duration_since(Instant::now()))
@@ -2111,7 +2095,18 @@ async fn renew_registration(
         } else {
             renewal_budget(remaining)
         };
-        match register(&directory, &dial, &cfg, data.addr(), mapped, budget).await {
+        let generation = sequence.next();
+        match register(
+            &directory,
+            &dial,
+            &cfg,
+            data.addr(),
+            mapped,
+            Some(generation),
+            budget,
+        )
+        .await
+        {
             Ok(deadline) => {
                 if let Ok(mut when) = expires.lock() {
                     *when = deadline;
@@ -2119,30 +2114,31 @@ async fn renew_registration(
             }
             Err(err) => log::info!("iroh directory renewal failed: {err}"),
         }
-        // One wait, capped by the heartbeat, woken early by a lease change and
-        // cut short by the shutdown budget.
-        let wake = tokio::select! {
+        // One wait, capped by the heartbeat and cut short by shutdown.
+        tokio::select! {
             biased;
             _ = &mut stop => break,
-            wake = async {
-                match &mut mapping {
-                    Some(mapping) => mapping.addr.changed().await,
-                    None => std::future::pending().await,
-                }
-            } => Some(wake),
-            _ = tokio::time::sleep(RENEW) => None,
-        };
-        if matches!(wake, Some(Err(_))) {
-            mapping = None;
+            _ = tokio::time::sleep(RENEW) => {},
         }
     }
-    let withdrew = register(&directory, &dial, &cfg, data.addr(), None, IO).await;
-    if let Some(mapping) = &mut mapping {
-        if let Some(held) = mapping.held() {
-            let current = mapping.observe();
-            let fact = mapping.release(held, current).await;
-            log::info!("iroh receiver mapping release={} exit", fact.label());
-        }
+    // The withdrawal takes a number after every write that preceded it, so the
+    // directory refuses any of them that is still on the wire when this lands.
+    let generation = sequence.next();
+    let withdrew = register(
+        &directory,
+        &dial,
+        &cfg,
+        data.addr(),
+        None,
+        Some(generation),
+        IO,
+    )
+    .await;
+    if let Some(fact) = match &mut mapping {
+        Some(mapping) => mapping.release().await,
+        None => None,
+    } {
+        log::info!("iroh receiver mapping release={} exit", fact.label());
     }
     if let Err(err) = withdrew {
         log::info!("iroh directory mapping withdrawal failed: {err}");
@@ -2461,8 +2457,17 @@ pub(crate) fn run_daemon(path: &Path) -> Result<()> {
         // is reachable; whether the lane relay carries this daemon is a separate
         // question, answered by that relay's own connection state.
         timeout(CONNECT, data.online()).await?;
-        let deadline =
-            register(&directory, &dial, &cfg, data.addr(), None, DIRECTORY_CONNECT).await?;
+        let mut sequence = RegistrationSequence::start();
+        let deadline = register(
+            &directory,
+            &dial,
+            &cfg,
+            data.addr(),
+            None,
+            Some(sequence.next()),
+            DIRECTORY_CONNECT,
+        )
+        .await?;
         let mapping = cfg
             .gateway_port_mapping
             .then(|| ReceiverMapping::new(&data))
@@ -2471,7 +2476,23 @@ pub(crate) fn run_daemon(path: &Path) -> Result<()> {
         let shutdown = mapping_shutdown(mapping_enabled)?;
         tokio::pin!(shutdown);
         let mut draining = false;
+        let mut woke = false;
+        let mut stopped_at: Option<tokio::time::Instant> = None;
         let mut drain_deadline = tokio::time::Instant::now();
+        // Connections this daemon is serving right now. The drain closes them:
+        // a blocked reader on this side returns at once instead of waiting for
+        // its own read timeout, and the peer sees a close rather than silence.
+        let serving: Arc<Mutex<Vec<Connection>>> = Arc::default();
+        let wake = async {
+            let closed = serving.clone();
+            async move {
+                let connections = std::mem::take(&mut *closed.lock().unwrap());
+                for conn in connections {
+                    conn.close(0u8.into(), b"rdog daemon shutdown");
+                }
+            }
+        };
+        tokio::pin!(wake);
         let allow = Arc::new(cfg.allow.clone());
         let routable = cfg.routable;
         let admission = match &cfg.policy_file {
@@ -2493,12 +2514,17 @@ pub(crate) fn run_daemon(path: &Path) -> Result<()> {
         });
         let probe_relay = cfg.relay.url.clone();
         let (stop, stopped) = oneshot::channel();
+        // Held here so the signal can release the renewal task at once: the
+        // withdraw and the lease release have to run while the drain budget is
+        // still whole, not after it has been spent waiting for sessions.
+        let mut stop = Some(stop);
         let renewal = tokio::spawn(renew_registration(
             directory,
             dial,
             cfg,
             data.clone(),
             expires.clone(),
+            sequence,
             mapping,
             stopped,
         ));
@@ -2517,14 +2543,21 @@ pub(crate) fn run_daemon(path: &Path) -> Result<()> {
                 // default-off daemon keeps exactly the signal behaviour it had.
                 biased;
                 _ = &mut shutdown, if mapping_enabled && !draining => {
-                    // Bounded normal shutdown: stop accepting, let the sessions
-                    // already admitted finish inside one shared budget, and only
-                    // then withdraw the mapping.
+                    // One absolute deadline for the whole exit: stop accepting,
+                    // wake the readers this daemon owns, and let the renewal
+                    // task's withdraw and release fit inside what is left.
                     draining = true;
                     drain_deadline = tokio::time::Instant::now() + SHUTDOWN_BUDGET;
+                    stopped_at = Some(tokio::time::Instant::now());
+                    if let Some(stop) = stop.take() {
+                        let _ = stop.send(());
+                    }
                 },
                 // Draining after a signal: live sessions get one bounded budget
                 // that the renewal task shares, then the daemon leaves.
+                _ = &mut wake, if draining && !woke => {
+                    woke = true;
+                },
                 _ = tokio::time::sleep_until(drain_deadline), if draining => break Ok(()),
                 _ = tasks.join_next(), if !tasks.is_empty() => {},
                 incoming = data.accept(), if tasks.len() < MAX_SESSIONS => {
@@ -2537,9 +2570,11 @@ pub(crate) fn run_daemon(path: &Path) -> Result<()> {
                     let probe_gate = probe_gate.clone();
                     let data = data.clone();
                     let probe_relay = probe_relay.clone();
+                    let serving = serving.clone();
                     tasks.spawn(async move {
                         let outcome = async {
                             let conn = timeout(IO, incoming).await??;
+                            serving.lock().unwrap().push(conn.clone());
                             if conn.alpn() == DIRECTORY_ALPN {
                                 // This endpoint carries the directory client, not a
                                 // directory server: say so instead of serving a line
@@ -2640,11 +2675,19 @@ pub(crate) fn run_daemon(path: &Path) -> Result<()> {
             }
         };
         if mapping_enabled {
-            // The renewal task withdraws the mapping and releases the lease; give
-            // it the same budget the drain got rather than waiting forever.
-            let _ = stop.send(());
-            if timeout(SHUTDOWN_BUDGET, renewal).await.is_err() {
-                log::info!("iroh receiver mapping release=awaiting_expiry shutdown");
+            // The withdraw and the lease release come out of the same absolute
+            // deadline the drain was given, not out of a second budget. The stop
+            // was already sent when the signal arrived, so this only waits for
+            // what is left of that budget.
+            if let Some(stop) = stop.take() {
+                let _ = stop.send(());
+            }
+            let left = stopped_at
+                .map(|at| at + SHUTDOWN_BUDGET)
+                .map(|deadline| deadline.saturating_duration_since(tokio::time::Instant::now()))
+                .unwrap_or_default();
+            if timeout(left, renewal).await.is_err() {
+                log::info!("iroh receiver mapping release=deadline_exit");
             }
         }
         outcome
