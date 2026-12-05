@@ -331,6 +331,11 @@ impl LookupFixture {
             EndpointAddr::from_parts(SecretKey::from_bytes(&daemon_key).public(), candidates);
         let client = SecretKey::from_bytes(&client_key).public();
         let runtime = tokio::runtime::Runtime::new().unwrap();
+        let bind = SocketAddr::new(direct.ip(), 0);
+        if direct.is_ipv6() {
+            profile["routable"] = true.into();
+            profile["bind"] = bind.to_string().into();
+        }
         let endpoint = runtime.block_on(async {
             Endpoint::builder(presets::Minimal)
                 .secret_key(SecretKey::generate())
@@ -338,7 +343,7 @@ impl LookupFixture {
                 .clear_address_lookup()
                 .relay_mode(iroh::RelayMode::Disabled)
                 .alpns(vec![b"rdog/iroh-directory/1".to_vec()])
-                .bind_addr(SocketAddr::from(([127, 0, 0, 1], 0)))
+                .bind_addr(bind)
                 .unwrap()
                 .bind()
                 .await
@@ -391,27 +396,31 @@ impl DirectProxy {
             atomic::{AtomicBool, Ordering},
             Arc,
         };
-        let socket = std::net::UdpSocket::bind(("127.0.0.1", 0)).unwrap();
-        socket
-            .set_read_timeout(Some(Duration::from_millis(50)))
-            .unwrap();
-        let addr = socket.local_addr().unwrap();
+        let upstream = std::net::UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+        let downstream = std::net::UdpSocket::bind(("::1", 0)).unwrap();
+        upstream.set_nonblocking(true).unwrap();
+        downstream.set_nonblocking(true).unwrap();
+        let addr = downstream.local_addr().unwrap();
         let forward = Arc::new(AtomicBool::new(true));
         let active = forward.clone();
         let thread = std::thread::spawn(move || {
             let mut packet = vec![0; 65_536];
             let mut client = None;
             while active.load(Ordering::Relaxed) {
-                if let Ok((size, from)) = socket.recv_from(&mut packet) {
-                    let to = if from == receiver {
-                        client
-                    } else {
-                        client = Some(from);
-                        Some(receiver)
-                    };
-                    if let Some(to) = to {
-                        socket.send_to(&packet[..size], to).unwrap();
+                let mut busy = false;
+                if let Ok((size, from)) = downstream.recv_from(&mut packet) {
+                    client = Some(from);
+                    upstream.send_to(&packet[..size], receiver).unwrap();
+                    busy = true;
+                }
+                if let Ok((size, from)) = upstream.recv_from(&mut packet) {
+                    if let Some(to) = client.filter(|_| from == receiver) {
+                        downstream.send_to(&packet[..size], to).unwrap();
                     }
+                    busy = true;
+                }
+                if !busy {
+                    std::thread::sleep(Duration::from_micros(200));
                 }
             }
         });
