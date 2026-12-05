@@ -41,9 +41,18 @@
 # it is how the harness proves its own checks survive `python3 -O`.
 set -euo pipefail
 
-BIN=$1
-SCRATCH=${2:-$(mktemp -d)}
-shift 2 2>/dev/null || shift $#
+BIN=${1:?usage: iroh_v6_bulk.sh <rdog-binary> [scratch-dir] [--negative sha|path]}
+shift
+
+# The scratch dir is optional, so the next word may already be a flag. Treat
+# anything starting with `-` as "no scratch given" and mint one, instead of
+# swallowing the flag as a path — that mismatch is exactly the kind of usage
+# drift this harness must not have.
+SCRATCH=$(mktemp -d)
+if [ $# -gt 0 ] && [ "${1#-}" = "$1" ]; then
+    SCRATCH=$1
+    shift
+fi
 DRIVER=$(cd "$(dirname "$0")" && pwd)/iroh_v6_bulk.py
 
 exec unshare --user --net --mount --map-root-user bash -c '
