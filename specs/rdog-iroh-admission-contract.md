@@ -29,14 +29,17 @@ relay 侧另有一个 `advertise` 字段（缺省空），只改写给对端的 
 
 ## 接收端临时映射（`gateway_port_mapping`）
 
-跨网发送端原本只能拿到接收端的网卡地址和 QAD 观测值，家宽接收端没有可拨的公网地址。接收 daemon 现在可以显式申请网关映射：`DaemonConfig::gateway_port_mapping`（**缺省 `false`**，且非 `routable` profile 写它就是 `iroh gateway_port_mapping requires routable mode`）。
+跨网发送端原本只能拿到接收端的网卡地址和 QAD 观测值，部分网络上门宽接收端因此没有可拨地址。接收 daemon 可以显式申请网关映射：`DaemonConfig::gateway_port_mapping`（**缺省 `false`**，非 `routable` profile 写它就是 `iroh gateway_port_mapping requires routable mode`）。
 
-- **只作用于接收端**：`ReceiverMapping::new` 取 [`Endpoint::bound_sockets`](../src/control_iroh.rs) 里实际在听的非回环 UDP 口，用 iroh 已锁定的 `portmapper`（UPnP / PCP / NAT-PMP）为这个口申请租约。client、目录、探测、预热与临时 endpoint 一律仍走 `PortmapperConfig::Disabled`；`deny_unknown_fields` 让 client 与 rendezvous profile 写这个字段直接解析失败。
-- **候选随租约变化**：[`renew_registration`](../src/control_iroh.rs) 在每次目录续期与每次映射变化时，把租约的外部地址并进既有 IP/QAD 候选一起注册，迟到、替换、撤销三种状态都会反映到目录候选上；撤销那次注册仍保留原接口候选与那一条 relay，所以拨号退路不受影响。
-- **退出释放本实例租约**：开关打开时 SIGINT/SIGTERM 会让接收端对自己的 socket 发一次零时长请求、发布不含外部地址的注册，然后以 0 退出（其余退出路径不变）。
-- **网关卡不同则重建**：网关租约跟着网关状态走，`HomeRouter` 报出不同的网关时先释放旧端口的租约再按新网关重新探测；网关拒绝我们零时长请求时退化为等租约到期。
+- **只作用于接收端**：`ReceiverMapping::new` 取 [`Endpoint::bound_sockets`](../src/control_iroh.rs) 里实际在听的非回环 UDP 口，用 iroh 已锁定的 `portmapper` 为这个口申请租约。client、目录、探测、预热与临时 endpoint 一律仍走 `PortmapperConfig::Disabled`；`deny_unknown_fields` 让 client 与 rendezvous profile 写这个字段直接解析失败。
+- **租约属于一个网络代际**：`Generation` 由监听 socket 与 `(网关, 本机地址)` 组成，每次 tick 从机器现读，不沿用申请时那一次。代际变了就放弃旧租约、换新的 portmapper client，旧 client 会继续续租一个已经不属于本机接口/网关的租约。约束不到时（换网、退网、按地址钉住的 socket 与本机地址不符）**停止申请并撤下该映射候选**，原 IP/QAD/relay 候选照旧。
+- **释放只说得出的事实**：只有 `held.gateway == current.gateway` 时零时长请求才是发得出去的，此时记 `release=requested`；网关已经不是本机网关时请求发不到，记 `release=awaiting_expiry`，不声称已释放，也不按外端口盲删一个可能已不属于本实例的映射。零时长请求走持有该租约的 client，因此指向的是我们自己的内网 socket、网关和（PCP 的）nonce。
+- **协议范围**：只启用 UPnP 与 NAT-PMP。锁定的 portmapper 0.19.3 续租 PCP 时会重跑 `Mapping::new` 并重新抽一个 nonce，按 RFC 6887 §15 这是新映射而不是续租；NAT-PMP 按内网口续租、UPnP 按外端口续租，两者才真正延长已持有的租约。PCP-only 网关因此拿不到本 lane 的租约，接收端保持原候选。
+- **候选只在代际内发布**：`renew_registration` 每次续期先发一版不含外部地址的注册，再把仍属当前代际的外部位址并进既有 IP/QAD 候选发布；发布前的候选来自上一版注册，所以旧代的外端口即使还在库里也进不了目录。撤销那次注册同样保留接口候选与那一条 relay。
+- **有界正常关机**：开关打开时 SIGINT/SIGTERM 先停止接受新连接，给已准入会话与续期任务一个共享预算（`SHUTDOWN_BUDGET`）收尾，然后发布不含外部地址的注册、对仍属本实例的租约发零时长请求、以 0 退出。开关关闭时信号行为与原来完全一致（进程被信号终止，不安装任何处理）。
+- **目录故障时的边界**：目录不可达时撤回做不到，旧候选可能在本机一侧继续被自己用作候选，最长不超过一次 `LEASE`；网络断开期间不承诺瞬时一致。
 
-隔离验收见 [#227](https://github.com/raiscui/rustdog/pull/227)：两个自有网络 namespace 只经一个伪 NAT-PMP 网关相连，同一构建只翻接收端开关。关闭时严格上传失败且网关零请求；打开时映射地址被认证数据路径实选、两端 `path_class=direct` 且 `verdict=relay_bytes_zero`、65,536 字节落盘 SHA-256 一致。替换与到期都从目录撤下，SIGTERM 释放本实例租约。**家宽与公网路径未验**：没有用真网关，也没有现场提升读数。
+隔离验收见 [#227](https://github.com/raiscui/rustdog/pull/227)：两个自有网络 namespace 只经一个伪 NAT-PMP 网关相连，同一构建只翻接收端开关。OFF 臂严格上传失败、未落盘、网关零请求；ON 臂映射地址被认证数据路径实选，两端 `path_class=direct`、`verdict=relay_bytes_zero`，65,536 字节源与落盘 SHA-256 一致。替换、到期、开关打开时的 SIGTERM（有活会话，5s 预算内以 0 退出）、开关关闭时的信号行为都有读数。**家宽与公网路径未验**，也没有现场成功率读数。
 
 运维事实（真机跨网两轮后补，别当 bug 查）：
 

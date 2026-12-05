@@ -684,3 +684,83 @@ fn only_routable_daemon_profiles_can_opt_into_gateway_mapping() {
     let directory = rendezvous_profile(field, "10.21.0.1:7001", "10.21.0.1:7002", "10.21.0.1:7003");
     assert!(profile::<RendezvousConfig>(&scratch.write("directory.json", &directory)).is_err());
 }
+
+fn generation(gateway: [u8; 4], local: [u8; 4]) -> Generation {
+    Generation {
+        bind: SocketAddrV4::new(Ipv4Addr::new(10, 92, 0, 2), 42312),
+        gateway: (Ipv4Addr::from(gateway), Ipv4Addr::from(local)),
+    }
+}
+
+#[test]
+fn a_release_is_only_sent_to_the_gateway_that_holds_the_lease() {
+    let held = generation([192, 168, 0, 1], [192, 168, 0, 10]);
+    let same_gateway_after_rebind = Generation {
+        bind: SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 42312),
+        gateway: held.gateway,
+    };
+    assert!(
+        release_is_deliverable(held, Some(same_gateway_after_rebind)),
+        "a wildcard socket on the same gateway still reaches the lease holder"
+    );
+    for other in [
+        generation([192, 168, 1, 1], [192, 168, 1, 10]),
+        generation([10, 0, 0, 1], [10, 0, 0, 10]),
+    ] {
+        assert!(
+            !release_is_deliverable(held, Some(other)),
+            "a different gateway never receives this lease's release"
+        );
+    }
+    assert!(
+        !release_is_deliverable(held, None),
+        "a machine with no gateway left sends nothing"
+    );
+    assert_eq!(
+        LeaseRelease::AwaitingExpiry.label(),
+        "awaiting_expiry",
+        "an undeliverable release is not reported as released"
+    );
+    assert_eq!(LeaseRelease::Requested.label(), "requested");
+}
+
+#[test]
+fn only_the_generation_that_holds_the_lease_publishes_a_candidate() {
+    let held = generation([192, 168, 0, 1], [192, 168, 0, 10]);
+    let external: SocketAddrV4 = "203.0.113.7:60001".parse().unwrap();
+    assert_eq!(
+        publishable(Some(held), Some(held), Some(external)),
+        Some(external),
+        "a lease held for this exact generation is publishable"
+    );
+    assert_eq!(
+        publishable(Some(held), Some(held), None),
+        None,
+        "a withdrawal inside the same gateway drops the candidate"
+    );
+    let moved = generation([192, 168, 9, 1], [192, 168, 9, 10]);
+    assert_eq!(
+        publishable(Some(held), Some(moved), Some(external)),
+        None,
+        "a stale lease from the previous generation never reaches the directory"
+    );
+    assert_eq!(
+        publishable(Some(held), None, Some(external)),
+        None,
+        "a generation the machine no longer has publishes nothing"
+    );
+}
+
+#[test]
+fn the_lane_refuses_pcp_and_keeps_the_protocols_that_extend_a_lease() {
+    let config = mapping_config();
+    assert!(
+        config.enable_upnp && config.enable_nat_pmp,
+        "UPnP renews by external port and NAT-PMP by internal port, so both extend the lease they hold"
+    );
+    assert!(
+        !config.enable_pcp,
+        "the pinned portmapper re-issues PCP with a fresh nonce, which is a new mapping, not a renewal"
+    );
+    assert!(matches!(config.protocol, portmapper::Protocol::Udp));
+}
