@@ -1,22 +1,29 @@
 # bulk 传输原语与直连强制规格 (RAI-367)
 
-> 状态: **设计已定, 实现未开始**
+> 本文的直连门禁与诊断快照适用于严格传输。Iroh 准入上传的请求级 `auto` 见 §0.1。
 > 父票: RAI-302 P7 第 3 项「bulk 只允许直连」
 > 前置: RAI-366 (直连可用的拓扑与判据), RAI-413 (iroh lane 落到 main)
-> 本文只写协议与验收口径, 不含实现. 实现落地后须把本文里"待回填"的指针补成 `src/` 定义位置.
+> 历史验收记录保留对应版本的读数。
 
 ---
 
 ## 0. 这份规格要解决的问题
 
-P7 第 3 项今天**既不可验证也不可证伪**: 候选没有任何 bulk 传输入口, 所以"relay 上 bulk 字节为 0"
-这句话没有实测对象. 本规格落一个 bulk 原语, 并把"直连不可得时显式失败"写成可判定的条款.
+严格 Iroh 上传使用禁用 relay 的数据 endpoint。严格下载与旧协议边界判定沿用 §3。
+路径采样缺失时, 严格门禁返回拒绝, 诊断输出保留未知状态。使用同次运行的正对照复核诊断计数。
 
-三条不变量按优先级排列, 后面所有条款都服务于它们:
+### 0.1 准入上传的请求级选路
 
-1. **bulk 字节永远不会经过 relay.** 直连不可得就失败, 不存在"先用 relay 顶上"的中间态.
-2. **路径判定不可读时按失败处理.** 读不到路径类别 ≠ 直连.
-3. **失败与成功的判定必须能在同一台机器、同一次运行里被证伪.** 计数器坏了要能被正对照抓出来.
+`rdog control NAMESPACE/NAME --transport iroh --iroh-config PROFILE --put LOCAL --remote-path REMOTE`
+支持 `--upload-policy auto|direct_only`。配置和协商按 [`BulkDial` 与 `IrohBulkLane::negotiate_upload`](../src/control_iroh.rs) 执行。
+兼容性和权限字段定义见 [Iroh 会话准入契约](rdog-iroh-admission-contract.md#上传选路协商)。
+
+- 上传 profile 省略 `path` 或设 `path:"auto"` 时, 本次请求尝试协商 `auto`。原显式 `path:"direct"` 和本次 `direct_only` 使用独立的直连数据 endpoint。原显式 `path:"relay"` 保留严格上传门禁。
+- `auto` 按 [`connect_with_path`](../src/control_iroh.rs) 消耗一次直连预算, 然后可拨配置及目录共同准许的 relay。已准入的直连上传在 open 确认后遇到可恢复的传输错误时, [`run_iroh_bulk`](../src/transfer_cli.rs) 对同一签发方、接收端和 transfer ID 再准入一次, 只拨 relay。已收到的块按接收端 `written` 续传, 保持原 size/SHA-256。低于已确认 offset 就停止, 提交结果未知时终态为 `commit_unknown`。
+- `--upload-json` 在 stdout 输出单行 `rdog.iroh-upload.v1`。[`UploadReport`](../src/transfer_cli.rs) 提供 `transfer_id`、`upload_policy`、`state`、`confirmed_offset`、`initial_path`、`final_path` 和同一 ID 的 `route_events`（`from`、`to`、`offset`）。成功时回执包含接收端确认的 `bytes` 和 `sha256`, 失败时提供 `error`。默认终端输出继续给出原上传结果, 路径摘要走 stderr。
+- 文件路径取自该上传专用的数据连接和逐块回执。路径字段为 `direct`、`relay` 或 `unknown`。一旦有 relay 文件字节到达的回执, `relay_used` 固定为 `true`。证据仅有直连文件时为 `false`, 其余不完整读数为 `null`。目录、握手、续租、探针只走信令。`--bulk-path-json` 仍生成单次连接尝试的 `rdog.bulk-path.v1` 诊断快照, UDP 计数包含协议流量, 跨连接的上传回执从 `--upload-json` 获取。
+
+以 [`iroh_bulk_abort_resume`](../tests/iroh_bulk_abort_resume.rs) 的本机受控拓扑复核 CLI。跨网、家宽与 NAT 结果另记。
 
 ---
 
@@ -134,7 +141,9 @@ open 与每个 chunk 边界采样、读到非 `direct` 即拒; `path_class` 是*
 | `file_transfer_path_in_use` | 会话 | open 时另一条活跃会话已持有同一暂存路径 (§2.5 A2b) | 是 | 可, 等那条完成或取消它 |
 | `bulk_session_limit_reached` | 会话 | 活跃会话数超过 `file_transfer.max_concurrent_sessions` (§2.4) | 是 | 可, 等已有会话收尾 |
 | `file_transfer_staging_path_reserved` | 会话 | 目标路径包含保留目录 `.rdog-partial` 组件 (§2.5) | 是 | 不可, 换一个目标路径 |
-| `bulk_chunk_ack_unanswered` | bulk (客户端侧) | 客户端在 iroh 准入 lane 上读回执超时**且连接仍开着** (§3.1 的 ack 预算 `[file_transfer].chunk_ack_timeout_ms`); 只说"本端不知道对端做了什么" | **否 —— 不进自动重试集** | 该码 = 本端不知道对端做了什么, **不自动重拨**: daemon 没有"已提交结果"可回放, 盲目重开会让已提交的上传从 0 重传并替换成品。使用者须显式重跑, 并走 `resume:true` (daemon 的 `written` / 提交结果此时可核); 同 ID 幂等续传归 RAI-711。**下一个人不要把它接进任何重试循环** |
+| `bulk_chunk_ack_unanswered` | bulk (客户端侧) | [`IrohBulkLane::request`](../src/control_iroh.rs) 在仍开的连接上未收齐回执 | 取决于失败发生的阶段 | 已确认 open 且尚未发出不确定的提交时, `auto` 可按 §0.1 从接收端已写 offset 恢复。提交回执丢失时停止, 等待调用方对账 |
+| `iroh_upload_route_unavailable` | 路径 | [`with_bulk_lane_at_locked`](../src/control_iroh.rs) 的 `auto` 拨号失败 | 是 | 恢复可用路径后可重跑同 ID |
+| `iroh_upload_resume_offset_lost` | 路径 | [`run_put_inner`](../src/transfer_cli.rs) 收到的续传 offset 小于本次已确认进度 | 是 | 对照接收端半成品后再重试 |
 
 两个命名空间的分界是**事实类型**, 不是严重程度: `iroh_*` 只回答"路径是什么", 其余一律用
 `file_transfer_*` / `bulk_*`. 混着放会让"见到 `iroh_*` 就是路径问题"这条排查直觉失效.
@@ -329,7 +338,7 @@ B3 写成"唯一可续传的中止"是错的 —— 客户端被杀、断网、�
 
 ---
 
-## 3. 直连强制语义
+## 3. 严格模式的直连门禁
 
 ### 3.1 判定表 (穷举, 按尝试的开头与每个 chunk 边界各判一次)
 
@@ -378,7 +387,7 @@ B3 写成"唯一可续传的中止"是错的 —— 客户端被杀、断网、�
 
 | 禁止 | 理由 |
 | --- | --- |
-| `--allow-relay` / `file_transfer.allow_relay` / 任何形式的 relay 放行开关 | 一旦存在, "bulk 只允许直连"就退化为"默认只允许直连". 要证明的是不变量, 不是默认值 |
+| 在严格模式或未协商入口全局放行 relay | `auto` 的权限与单笔已准入上传关联, 判定入口为 [`decide_upload`](../src/bulk_path.rs) |
 | 直连不可得时降级为控制面内联 (把文件塞进 `@run` / `@cmd` 的 shell 参数) | 同一条字节流换了动词而已, 仍然过 relay, 而且绕开了本规格全部超时与上限 |
 | 直连失败后自动重试 N 次再报错 | 重试可以在路径层做 (见 D2), 但**不能**在 bulk 原语内偷偷改路径类别. 每次尝试的路径类别都要单独入账 |
 | 把路径判定结果缓存超过一次尝试 | 缓存是"上一次是直连"的证据, 不是"这一次是直连"的证据 |
@@ -785,13 +794,13 @@ rdog control <TARGET> --get <REMOTE_PATH> --local-path <LOCAL_PATH>
 | stderr | 进度行 (每 N 字节一条), 不污染 stdout |
 | 退出码 | 沿用现有约定: 成功 0, 失败 1. **不新造退出码** —— 细分原因读结果 JSON 里的 `error_code` |
 | 下载侧校验 | 客户端拼装完必须自己算 sha256 与 `@get-file` 返回的比对, 不符即失败并删本地半成品 |
-| 直连门禁 | 无开关. 由 §3 判定表决定, 默认且唯一行为 |
+| 选路 | 已协商且授权允许的 Iroh 上传见 §0.1, 严格门禁见 §3 |
 | 续传默认值 | 检测到未过期的半成品时**默认按续传发** (`resume:true`), 把"从头来"留给调用方显式选择 (`--restart`). 理由同 §2.5: 静默抹掉 178 MB 进度是比多传一遍更坏的默认 |
 | `--restart` | 只在 `--put` 上: 先按 id store 里的旧 id 发 `@file-cancel`, 再换新 id 从 0 开始 (§5.1) |
 
 远端路径与本地路径**不做 shell 解析** (走 JSON 字段, 这是 10-06 规格里列出的相对 scp 的价值之一).
 
-### 5.1 iroh 出口 (`--transport iroh`) 的客户端行为 (RAI-476)
+### 5.1 iroh 出口 (`--transport iroh`) 的严格客户端行为 (RAI-476)
 
 `--transport iroh --iroh-config <PROFILE> <NAMESPACE/NAME> --put/--get` 走**准入 lane**: 一条长
 连接承载整次尝试的七条 bulk 请求行, 能力声明与 daemon 侧同一格 (`path_aware=true` /

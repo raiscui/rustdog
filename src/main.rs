@@ -328,6 +328,8 @@ fn run(opts: input::Opts) -> Result<(), String> {
             get,
             local_path,
             restart,
+            upload_policy,
+            upload_json,
             bulk_path_json,
             bulk_zero_load_evidence,
             dry_run,
@@ -349,6 +351,11 @@ fn run(opts: input::Opts) -> Result<(), String> {
             {
                 return Err(
                     "`--bulk-zero-load-evidence` 只用于 iroh 的 `--put` / `--get`".to_string(),
+                );
+            }
+            if (upload_policy.is_some() || upload_json) && transport != Some(Transport::Iroh) {
+                return Err(
+                    "`--upload-policy` 和 `--upload-json` 只用于 iroh 的 `--put`".to_owned(),
                 );
             }
             if transport == Some(Transport::Iroh) {
@@ -389,15 +396,28 @@ fn run(opts: input::Opts) -> Result<(), String> {
                         },
                         _ => return Err("`--put` 与 `--get` 互斥".to_string()),
                     };
-                    let receipt = transfer_cli::run_iroh_bulk(
+                    let upload = matches!(&request, transfer_cli::IrohBulkRequest::Put { .. });
+                    let mut report = transfer_cli::UploadReport::default();
+                    let result = transfer_cli::run_iroh_bulk(
                         path,
                         name,
                         request,
                         bulk_path_json,
                         bulk_zero_load_evidence,
-                    )?;
-                    println!("{}", receipt.render());
-                    return Ok(());
+                        upload_policy,
+                        &mut report,
+                    );
+                    if upload_json {
+                        println!("{}", report.render(&result, true));
+                    } else {
+                        if upload {
+                            eprintln!("{}", report.render(&result, false));
+                        }
+                        if let Ok(receipt) = &result {
+                            println!("{}", receipt.render());
+                        }
+                    }
+                    return result.map(|_| ());
                 }
                 let lifecycle = [pty_close.is_some(), pty_detach.is_some(), pty_attach.is_some()]
                     .into_iter()

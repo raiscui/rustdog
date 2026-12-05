@@ -12,15 +12,15 @@
 
 - `@ping` 与 `@pty` / `@pty-attach` / `@pty-close` / `@pty-detach`，以及桥接内的 `@pty-stdin` / `@pty-resize`。
 - bulk 七个动词（`@put-file` / `@get-file` / `@file-chunk` / `@file-end` / `@file-read` / `@file-cancel` / `@file-list`）：每条 chunk 是一条独立请求行，同一连接按顺序服务；执行走与其它传输同一份 [`execute_file_transfer_request`](../src/control_core.rs)。**bulk 只在这条准入 lane 上**：未给 `policy_file` 的默认入口仍以 `iroh_bulk_path_pin_unavailable` 拒绝（没有租约与主体判定的入口不放字节）。
-- bulk 在准入通道上先过租约（与 PTY 同一份 `require_active`），再过**逐 chunk 路径检查**：open 与每个 chunk 边界读当前连接路径，只放行 `direct`；拒绝码取自 [`bulk_path::decide`](../src/bulk_path.rs)（`iroh_direct_path_unavailable` / `iroh_direct_path_lost` / `iroh_path_unknown`）。`@file-list` / `@file-cancel` 不搬字节，因此不过路径门禁。
+- bulk 在准入通道上先过租约。下载和未经上传协商的会话使用 [`bulk_path::decide`](../src/bulk_path.rs) 检查每个 chunk 边界。协商后的上传使用 [`decide_upload`](../src/bulk_path.rs)。`@file-list` / `@file-cancel` 仍需租约。
 - 这条 lane 的声明是 `path_aware=true` / `bulk_path_pin=false` / `bulk_path_checked_per_chunk=true`：**逐 chunk 检查不是传输层钉住**（边界之间的排队、重传与 QUIC 路径迁移未覆盖），所以它不主张"连接被钉在直连上"，也不构成 `iroh_bulk_path_pin_unavailable` 被解除的依据。
 - 上传可在 client profile 显式开 `bulk_prewarm:true`（缺省关，要求 `routable:true`、`path:"direct"`）。`--get` 忽略这个上传选项。daemon 使用既有 `probe_direct_via_relay` 和准入策略；客户端通过 ping 观察已认证路径的 UDP 元组，释放探针 endpoint 后用同一元组另开禁用 relay 的数据 endpoint。详见 [`with_bulk_lane_at_locked` 与 `dial_prewarmed_bulk`](../src/control_iroh.rs)。门禁、签名租约和既有重拨规则不变。
-- 同一 rdog 用户目录下、相同身份与规范化 relay URL 的客户端用 [`relay_client_lock`](../src/control_iroh.rs) 协调接收路由。上传预热持独占锁覆盖 lookup 到 probe 关闭；已有的 relay lookup 和 relay lane 持共享锁。冲突报 `iroh_relay_identity_busy`，已建立的直连数据传输不受锁序列化。复用同身份但使用不同用户目录、不同版本或其他程序，不在此互斥范围内。
+- 同一 rdog 用户目录下、相同身份与规范化 relay URL 的客户端用 [`relay_client_lock`](../src/control_iroh.rs) 协调接收路由。上传预热从 lookup 持独占锁到 probe 关闭。协商 `auto` 的 relay 数据 endpoint 在存续期持独占锁。目录 lookup 和旧 relay lane 持共享锁。冲突报 `iroh_relay_identity_busy`，已建立的直连数据传输不受锁序列化。复用同身份但使用不同用户目录、不同版本或其他程序，不在此互斥范围内。
 - `iroh_bulk_prewarm_*unavailable` / `iroh_bulk_prewarm_rebind_failed` 说明**报错的那次尝试**没有发出 bulk open，不说明先前已尝试的 open、已确认进度或 partial 被清理。重拨后的报错保留已知的先前 open 状态和 transfer ID，见 [`run_iroh_bulk_attempts`](../src/transfer_cli.rs)。
 - **lane 的存活只按事件判, 不按沉默判**。对端进程被杀之后, daemon 那条已准入的连接还在 (准入之后是无超时读), 而 iroh 按 endpoint id 管路径状态 —— 同一身份的第二条连接的路径会停在 `selected=false`, 门禁读到的就是 `iroh_path_unknown`: 修复前重跑十几次都一样, 只能等传输层自己关闭那条连接 (实测约 40 s) 或重启 daemon (RAI-591 三真进程复现: 中止后 0/2/5/15 s 的重试全部 `iroh_path_unknown`, 约 40 s 自己恢复)。
   daemon 侧**不为这条 lane 保留任何按身份的状态**: 连接真关了的时刻由 [`log_lane_closed`](../src/control_iroh.rs) 记一行 (`iroh_lane_closed session=… reason=…`), 那是唯一的"这条 lane 没了"的事实来源。不做"静默多久算死"的推断 —— 那会把活着但慢的传输当成死的 (40 kB/s 时一个 256 KiB 块就要 6.4 s, 静默窗口一定会误杀)。
   恢复靠客户端一侧: `--put` / `--get` 撞到 `iroh_path_unknown` (该码在 §2.2 里可重试) 按 2 s 间隔重拨 (重拨本身是修路径的手段: 实测 8.16 s 拿到可用路径, 不重试时那条死连接要 30.0 s 才被传输层放掉), 总预算 18 s, 所以使用者看到的第一条重跑命令就能续上; 重拨不碰任何活着的 lane (没有顶替逻辑), 同身份并发 `--put` 与"传输中打只读 `@ping`"都不受影响。lane 写失败的错误文本带上对端连接状态 (`对端已关: …` / `对端连接仍开着`)。
-  第二种理由是**回执没回来**, 但这一族**不做自动重拨**: 每块请求的 ack 预算 (`[file_transfer].chunk_ack_timeout_ms`, 缺省 30 s) 耗尽且连接仍开着时, lane 回 `bulk_chunk_ack_unanswered` ([`BULK_CHUNK_ACK_UNANSWERED`](../src/control_iroh.rs))。它只说**本端不知道对端做了什么** —— 上传的 chunk 载荷在请求行里, daemon 可能已把字节落盘, 甚至 `@file-end` 已提交, 而回执帧没回来。daemon 没有"已提交结果"可回放, 盲目重开会让一次已经提交的上传从 0 重传并替换成品, 所以这里如实报错、由使用者显式重跑 (那条路径上 daemon 的 `written` 与提交结果可核)。同 ID 幂等续传另开票 (RAI-711), 退出判据含"已提交就返回原终态"。
+  [`IrohBulkLane::request`](../src/control_iroh.rs) 区分活连接上回执超时与连接已关闭。严格传输保留原失败处理。协商 `auto` 的上传按阶段决定是否恢复, 见 [bulk 规格 §0.1](rdog-bulk-direct-only-spec.md#01-准入上传的请求级选路)。
 - 其余 control 行一律拒绝，错误码与文案取自 [`LANE_REFUSED`](../src/control_iroh.rs)。
 
 跨网地址放开用 profile 的 `routable` 字段（缺省 `false`）。地址的策略是 [`network`](../src/control_iroh.rs) 与 [`relay_allowed`](../src/control_iroh.rs)：目录、endpoint、relay/relay-QAD 的**绑定**地址与注册校验都走它们。缺省时仍是 P1 的 IPv4 回环门禁与原错误文案；`routable` 下拒绝未指定、组播和广播地址。relay 的 URL 门禁按 profile 分档：**回环 profile 要求 https + 显式端口 + `qad_port != 0`**；**`routable` profile 只要求 https、主机名与 `qad_port != 0`**，端口可缺省 —— 标准公共 relay 只监听 443，而 `RelayUrl` 会把默认端口规范化掉，要求显式端口等于拒绝公共 relay 唯一合法的写法。显式端口这条规则服务的是自建 relay 的随机端口，不是安全属性；`http://` 在两个 profile 下一律拒绝。
@@ -93,6 +93,14 @@ relay 侧另有一个 `advertise` 字段（缺省空），只改写给对端的 
 - 未准入不创建子进程：准入在 `@pty` 分派之前完成，`serve_lane` 先校验活动租约（[`require_active`](../src/control_iroh.rs)）再调用 PTY 打开。
 - 截止回收由生产定时器 [`lease_sweeper`](../src/control_iroh.rs) 驱动，无需后续请求，覆盖活动及已 detach 的会话。拒绝码与 PTY 终帧分别证明授权和生命周期，socket EOF 不等于终帧。
 
+## 上传选路协商
+
+客户端先发原有的签名 `admit`, 收到 `admitted` 后可发送 [`Handshake::BulkUploadV1`](../src/control_iroh.rs)（`op:"bulk_upload_v1"`, `transfer_id`, `policy`）。daemon 在活动租约上回复 [`UploadAgreement`](../src/control_iroh.rs)（`kind:"rdog.bulk-upload.v1"`, 同一 `transfer_id` 和生效 `policy`）。旧端回复原 lane 拒绝码时, 客户端按严格模式处理。
+
+管理员可在 daemon 的 `policy_file` JSON 中用 [`Policy::bulk_relay`](../src/control_iroh/admission.rs) 列出允许 relay 文件上传的 endpoint ID。这些 ID 同时需要在 `allow` 中, 协商与后续请求由 [`Admission::upload_policy`](../src/control_iroh/admission.rs) 检查租约、授权以及 emergency 撤权标记。空列表或缺字段时生效策略为 `direct_only`。新握手或换路重新准入仍验证原 grant 的签名、主体、目标和有效期。
+
+[`UploadAdmission`](../src/control_iroh.rs) 只给匹配 `transfer_id` 的 `@put-file` 及其确认后的 `@file-chunk` / `@file-end` 使用协商策略。`auto` 允许独立的数据连接使用已批准的直连和 relay。当接收端缺少即时路径样本, 诊断仍保留 `unknown`。只读入口、探针、下载与 PTY 沿用各自已有准入。
+
 ## 策略权威、角色和 ownership
 
 - **H2 = A：** 唯一策略权威是本地 allowlist 文件，读取入口为 [`Admission::policy`](../src/control_iroh/admission.rs)，没有中心或环境回退。准入通道上的 `@ping` 也由同一文件决定（[`Admission::admits_ping`](../src/control_iroh/admission.rs)）。策略不可读或损坏时拒绝新请求。生产 `rdog` 的本地策略管理子命令属未来范围：当前由操作者在 daemon 侧直接维护该文件。
@@ -122,7 +130,7 @@ relay 侧另有一个 `advertise` 字段（缺省空），只改写给对端的 
 | 情形 | 拒绝阶段与真相源 |
 |---|---|
 | 默认入口收到非 `@ping` 的行 | 本地或服务端只读门禁拒绝；错误来自 [`readonly_request`](../src/control_iroh.rs)，不能声称已建立可写会话。 |
-| bulk 在 relay 路径上、或读不出路径 | 该 lane 拒绝，码来自 [`bulk_path::decide`](../src/bulk_path.rs)，响应仍是 `@response {"code":66,"error":"…"}`。 |
+| 严格 bulk 在 relay 路径上、或读不出路径 | 该 lane 拒绝，码来自 [`bulk_path::decide`](../src/bulk_path.rs)。 |
 | 准入通道收到非 ping、非 PTY、非 bulk 的 control 行 | 该 lane 拒绝，文案取自 [`LANE_REFUSED`](../src/control_iroh.rs)。 |
 | 身份、授权或绑定校验失败 | 在处理器前拒绝，不执行操作。拒绝码与原因取自 [`DENIED_CODE` / `DENIED`](../src/control_iroh.rs)；准入通道上的拒绝以握手回复或连接关闭码两种形式送达。 |
 | 活动会话租约到期 | 关闭授权并回收该会话；拒绝取自 [`Rejection::Expired` 的 `code_reason`](../src/control_iroh/admission.rs)，终帧 reason 取自 [`EXPIRED`](../src/control_iroh/admission.rs)。 |
