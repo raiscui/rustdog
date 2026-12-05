@@ -74,10 +74,6 @@ pub(crate) trait LineExchange {
     fn observe_path(&self) -> Option<PathObservation> {
         None
     }
-
-    fn lane_unusable(&self) -> bool {
-        false
-    }
 }
 
 /// 一条控制出口的稳定身份, 用来给 `--put` 的 transfer_id 分桶 (见 `TransferIdStore`)。
@@ -124,6 +120,8 @@ pub(crate) enum FailureKind {
     PathRefused,
     /// 读回执超时、那一刻连接仍开着: 对端可能已执行, 本端只是没收到答案。
     AckUnansweredLive,
+    Transport,
+    AckReplaced,
     /// 本机原因 (写/读失败、协议错、文件动作失败) 或对端已关。
     Local,
 }
@@ -194,7 +192,7 @@ fn error_reply(reply: Reply, error: String, kind: FailureKind) -> ExchangeError 
         message: error,
         evidence: reply.evidence,
         kind,
-        refused: true,
+        refused: kind != FailureKind::AckReplaced,
     }
 }
 
@@ -206,6 +204,7 @@ fn kind_for_code(code: Option<&str>) -> FailureKind {
         Some(crate::bulk_path::IROH_DIRECT_PATH_UNAVAILABLE)
         | Some(crate::bulk_path::IROH_DIRECT_PATH_LOST)
         | Some(crate::bulk_path::IROH_BULK_PATH_PIN_UNAVAILABLE) => FailureKind::PathRefused,
+        Some(crate::control_frames::OUTPUT_BUDGET_EXCEEDED) => FailureKind::AckReplaced,
         _ => FailureKind::Local,
     }
 }
@@ -529,7 +528,9 @@ pub(crate) struct BulkPathRecorder {
     confirmed_offset: u64,
     commit_unknown: bool,
     unconfirmed_chunk: bool,
-    chunk_reply_received: bool,
+    event_path: Option<PathClass>,
+    previous_path: Option<PathClass>,
+    retry_chunk_via_relay: bool,
     /// 失败路径上写快照时用的 id (成功路径用收据里的那个)。
     last_transfer_id: String,
     probe_after_retry_wait: Option<Duration>,
@@ -568,7 +569,9 @@ impl BulkPathRecorder {
             confirmed_offset: 0,
             commit_unknown: false,
             unconfirmed_chunk: false,
-            chunk_reply_received: false,
+            event_path: None,
+            previous_path: None,
+            retry_chunk_via_relay: false,
             last_transfer_id: String::new(),
             probe_after_retry_wait: None,
             failure: None,
@@ -972,10 +975,6 @@ impl LineExchange for IrohExchange<'_> {
         Some(self.lane.borrow().observe())
     }
 
-    fn lane_unusable(&self) -> bool {
-        self.lane.borrow().unusable()
-    }
-
     /// 上传方向的块大小: 单帧必须远小于流窗口 (见 `IROH_CHUNK_PAYLOAD_BYTES`)。
     ///
     /// 下载方向不吃这个值 —— `run_get_inner` 自己按响应预算切 (36 KiB)。
@@ -993,7 +992,7 @@ fn iroh_reply(
             crate::control_iroh::LaneFailure::AckUnansweredLive => FailureKind::AckUnansweredLive,
             crate::control_iroh::LaneFailure::AckUnansweredClosed
             | crate::control_iroh::LaneFailure::PeerClosed
-            | crate::control_iroh::LaneFailure::Local => FailureKind::Local,
+            | crate::control_iroh::LaneFailure::Local => FailureKind::Transport,
         };
         ExchangeError::with_kind(err.message, kind)
     })?;
@@ -1026,6 +1025,7 @@ pub(crate) struct UploadReport {
     initial_path: Option<PathClass>,
     final_path: Option<PathClass>,
     route_events: Vec<Value>,
+    pub(crate) live_events: bool,
     relay_used: bool,
     path_uncertain: bool,
     confirmed_offset: u64,
@@ -1038,7 +1038,7 @@ impl UploadReport {
         self.confirmed_offset = self.confirmed_offset.max(attempt.offset);
         self.path_uncertain |= attempt.path != PathClass::Direct && attempt.unconfirmed_chunk;
         self.commit_unknown = attempt.commit_unknown;
-        if !attempt.chunk_reply_received {
+        if attempt.bytes == 0 {
             return;
         }
         self.initial_path.get_or_insert(attempt.path);
@@ -1111,9 +1111,18 @@ struct UploadAttempt {
     offset: u64,
     bytes: u64,
     unconfirmed_chunk: bool,
-    chunk_reply_received: bool,
     commit_unknown: bool,
     can_fallback: bool,
+}
+
+fn upload_event(event: &str, transfer_id: &str, path: PathClass, confirmed_offset: u64) {
+    use std::io::Write;
+    let event = serde_json::json!({
+        "schema": "rdog.iroh-upload-event.v1", "event": event, "transfer_id": transfer_id,
+        "path": path.as_str(), "confirmed_offset": confirmed_offset,
+    });
+    let mut stderr = std::io::stderr().lock();
+    let _ = writeln!(stderr, "{event}").and_then(|_| stderr.flush());
 }
 
 fn validate_zero_load_inputs(request: &IrohBulkRequest, out: &Path) -> Result<(), String> {
@@ -1212,6 +1221,8 @@ pub(crate) fn run_iroh_bulk(
             zero_load_evidence.then_some(waited),
             dial,
             relay_source.take(),
+            report.live_events,
+            report.final_path,
             if matches!(dial, BulkDial::ResumeViaRelay { .. }) {
                 report.confirmed_offset
             } else {
@@ -1231,11 +1242,14 @@ pub(crate) fn run_iroh_bulk(
             if let IrohBulkRequest::Put { restart, .. } = &mut request {
                 *restart = false;
             }
-            eprintln!(
-                "put transfer_id={} direct path lost at offset={}, trying relay",
-                report.transfer_id.as_deref().unwrap_or_default(),
-                report.confirmed_offset
-            );
+            if report.live_events {
+                upload_event(
+                    "fallback_attempt",
+                    report.transfer_id.as_deref().unwrap(),
+                    PathClass::Relay,
+                    report.confirmed_offset,
+                );
+            }
             continue;
         }
         return outcome;
@@ -1346,6 +1360,8 @@ fn run_iroh_bulk_once(
     probe_after_retry_wait: Option<Duration>,
     dial: BulkDial,
     relay_source: Option<(u64, String)>,
+    live_events: bool,
+    previous_path: Option<PathClass>,
     resume_floor: u64,
 ) -> (
     Result<TransferReceipt, AttemptFailure>,
@@ -1370,6 +1386,8 @@ fn run_iroh_bulk_once(
             out,
         );
         recorder.upload_policy = policy;
+        recorder.event_path = live_events.then_some(data_path);
+        recorder.previous_path = previous_path;
         recorder.resume_floor = resume_floor;
         if let IrohBulkRequest::Put { local, .. } = &request {
             recorder.upload_source = Some(match relay_source {
@@ -1409,17 +1427,10 @@ fn run_iroh_bulk_once(
             offset: recorder.confirmed_offset,
             bytes: recorder.bulk_bytes,
             unconfirmed_chunk: recorder.unconfirmed_chunk,
-            chunk_reply_received: recorder.chunk_reply_received,
             commit_unknown: recorder.commit_unknown,
             can_fallback: policy == UploadPolicy::Auto
                 && data_path == PathClass::Direct
-                && recorder
-                    .put_open
-                    .as_ref()
-                    .is_some_and(|open| open.acknowledged)
-                && !recorder.commit_unknown
-                && (matches!(kind, FailureKind::PathUnknown | FailureKind::PathRefused)
-                    || exchange_peer.lane_unusable()),
+                && recorder.retry_chunk_via_relay,
         });
         let outcome = outcome.map_err(|message| AttemptFailure {
             kind: if policy == UploadPolicy::Auto
@@ -1745,19 +1756,22 @@ fn run_put_inner(
         });
         // 门禁复查: 每个 chunk 边界都再来一次 (§3.1), 用这一刻的采样。只在 open 判一次会
         // 漏掉中途 direct → relay 的切换 —— 那正是 iroh_direct_path_lost 存在的理由。
-        recorder.recheck(exchange_peer)?;
+        if let Err(error) = recorder.recheck(exchange_peer) {
+            recorder.retry_chunk_via_relay = true;
+            return Err(error);
+        }
         recorder.unconfirmed_chunk = true;
         let accepted = match exchange_peer.request(&format!("@file-chunk:{chunk_line}")) {
             Ok(value) => value,
             Err(err) => {
-                recorder.chunk_reply_received |= err.refused;
-                recorder.unconfirmed_chunk = !err.refused;
-                let preserve_partial = recorder.upload_policy == UploadPolicy::Auto
-                    && (exchange_peer.lane_unusable()
-                        || matches!(
-                            err.kind,
-                            FailureKind::PathUnknown | FailureKind::PathRefused
-                        ));
+                recorder.retry_chunk_via_relay = matches!(
+                    err.kind,
+                    FailureKind::Transport
+                        | FailureKind::AckUnansweredLive
+                        | FailureKind::PathUnknown
+                );
+                let preserve_partial =
+                    recorder.upload_policy == UploadPolicy::Auto && recorder.retry_chunk_via_relay;
                 let reason = note_error(recorder, err, &transfer_id, true);
                 if !preserve_partial {
                     let _ = exchange_peer.request(&format!(
@@ -1767,11 +1781,11 @@ fn run_put_inner(
                 return Err(format!("@{offset} 处发送分块失败: {reason}"));
             }
         };
-        recorder.chunk_reply_received = true;
-        recorder.unconfirmed_chunk = false;
         let acknowledged = accepted.get("written").and_then(Value::as_u64);
         if recorder.upload_source.is_some()
-            && (acknowledged != Some(offset + read as u64)
+            && (accepted.get("state").and_then(Value::as_str) != Some("accepting")
+                || accepted.get("kind").and_then(Value::as_str) != Some("file-transfer")
+                || acknowledged != Some(offset + read as u64)
                 || accepted.get("transfer_id").and_then(Value::as_str) != Some(&transfer_id))
         {
             return Err("iroh upload chunk receipt does not match the request".to_owned());
@@ -1786,7 +1800,21 @@ fn run_put_inner(
             chunk_line["data"].as_str().map(str::len).unwrap_or(0) as u64,
         );
         offset = acknowledged.unwrap_or(offset + read as u64);
+        recorder.unconfirmed_chunk = false;
         recorder.confirmed_offset = offset;
+        if recorder.chunks == 1 {
+            if let Some(path) = recorder
+                .event_path
+                .filter(|path| Some(*path) != recorder.previous_path)
+            {
+                let event = if recorder.previous_path.is_some() {
+                    "route_change"
+                } else {
+                    "route"
+                };
+                upload_event(event, &transfer_id, path, offset);
+            }
+        }
         if offset >= next_report || offset >= size {
             progress.report(offset, size);
             next_report = offset + step;
@@ -1801,7 +1829,7 @@ fn run_put_inner(
         .request(&format!("@file-end:{end_line}"))
         .map_err(|err| {
             recorder.commit_unknown = !err.refused;
-            note_error(recorder, err, &transfer_id, true)
+            note_error(recorder, err, &transfer_id, !recorder.commit_unknown)
         })?;
     // 上传的终态是 `@file-end`: daemon 那一半随这条响应到达 (§4.3)。
     recorder.note_daemon_half(committed.evidence.clone());
@@ -2192,6 +2220,122 @@ mod tests {
             std::env::temp_dir().join(format!("rdog-transfer-cli-{tag}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn upload_receipts_require_matching_progress_and_preserve_commit_uncertainty() {
+        use crate::control_frames::{ControlExecutionOutcome, CONTROL_RESPONSE_MAX_BYTES};
+
+        struct ChangedReply<'a> {
+            peer: LoopbackPeer,
+            fault: &'a str,
+        }
+        impl LineExchange for ChangedReply<'_> {
+            fn request(&self, line: &str) -> Result<Reply, ExchangeError> {
+                if line.starts_with("@file-cancel:") {
+                    return Err(ExchangeError::with_kind(
+                        "peer closed".into(),
+                        FailureKind::Transport,
+                    ));
+                }
+                let mut reply = if self.fault == "budget" {
+                    self.peer.request(line)?.payload
+                } else {
+                    let (verb, args) = line.split_once(':').unwrap();
+                    let args: Value = serde_json::from_str(args).unwrap();
+                    match verb {
+                        "@put-file" => {
+                            serde_json::json!({"transfer_id": args["transfer_id"], "state": "open", "written": 0})
+                        }
+                        "@file-chunk" => {
+                            serde_json::json!({"transfer_id": args["transfer_id"], "state": "accepting", "kind": "file-transfer", "written": 3})
+                        }
+                        _ => panic!("unexpected request {verb}"),
+                    }
+                };
+                if line.starts_with("@file-chunk:") {
+                    match self.fault {
+                        "wrong-id" => reply["transfer_id"] = "other".into(),
+                        "wrong-offset" => reply["written"] = 999.into(),
+                        "no-progress" => reply["written"] = 0.into(),
+                        "wrong-state" => reply["state"] = "failed".into(),
+                        "denied" => {
+                            reply =
+                                serde_json::json!({"ok": false, "error_code": "iroh_target_denied"})
+                        }
+                        _ => {}
+                    }
+                } else if self.fault == "budget" && line.starts_with("@file-end:") {
+                    reply["evidence"] = "x".repeat(CONTROL_RESPONSE_MAX_BYTES).into();
+                }
+                let wire =
+                    ControlExecutionOutcome::from_response_line(format!("@response {reply}"))
+                        .into_single_response_line();
+                iroh_reply(Ok(wire))
+            }
+        }
+        for fault in [
+            "wrong-id",
+            "wrong-offset",
+            "no-progress",
+            "wrong-state",
+            "denied",
+            "budget",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let local = dir.path().join("source");
+            let remote = dir.path().join("landed");
+            std::fs::write(&local, b"abc").unwrap();
+            let peer = ChangedReply {
+                peer: LoopbackPeer::new(3),
+                fault,
+            };
+            let ids = TransferIdStore::at(dir.path().join("ids"));
+            let mut recorder = test_recorder(None);
+            recorder.upload_source = Some(upload_source(&local).unwrap());
+            recorder.upload_policy = UploadPolicy::Auto;
+            let result = run_put(
+                &peer,
+                &mut recorder,
+                &ids,
+                "test",
+                &local,
+                remote.to_str().unwrap(),
+                false,
+                None,
+            );
+            let error = result.as_ref().unwrap_err();
+            assert!(!recorder.retry_chunk_via_relay, "{fault}");
+            assert_eq!(recorder.commit_unknown, fault == "budget");
+            if fault == "budget" {
+                assert!(error.contains(crate::control_frames::OUTPUT_BUDGET_EXCEEDED));
+                assert_eq!(std::fs::read(&remote).unwrap(), b"abc");
+                assert_eq!(
+                    peer.peer
+                        .seen()
+                        .iter()
+                        .filter(|l| l.starts_with("@file-end:"))
+                        .count(),
+                    1
+                );
+                let report = UploadReport {
+                    commit_unknown: recorder.commit_unknown,
+                    ..Default::default()
+                };
+                let terminal: Value = serde_json::from_str(&report.render(&result, true)).unwrap();
+                assert_eq!(terminal["state"], "commit_unknown");
+            } else {
+                assert_eq!(
+                    (recorder.bulk_bytes, recorder.confirmed_offset),
+                    (0, 0),
+                    "{fault}"
+                );
+                assert!(!remote.exists());
+                if fault == "denied" {
+                    assert!(error.contains("iroh_target_denied"), "{error}");
+                }
+            }
+        }
     }
 
     #[test]

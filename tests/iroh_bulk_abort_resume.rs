@@ -457,29 +457,20 @@ fn changed_policy(harness: &Harness, change: impl FnOnce(&mut serde_json::Value)
 
 fn observe_put(
     mut command: Command,
-    on_confirmed: impl FnOnce(u64),
+    mut on_event: impl FnMut(serde_json::Value),
 ) -> (std::process::Output, Duration) {
     use std::io::{BufRead, BufReader};
     let started = Instant::now();
     let mut child = command.spawn().unwrap();
     let stderr = BufReader::new(child.stderr.take().unwrap());
-    let mut callback = Some(on_confirmed);
     let mut messages = String::new();
     for line in stderr.lines() {
         let line = line.unwrap();
         messages.push_str(&line);
         messages.push('\n');
-        let written = line
-            .strip_prefix("put ")
-            .and_then(|progress| progress.split_once('/'))
-            .and_then(|(written, _)| written.parse::<u64>().ok());
-        if let Some(written) = written.filter(|written| *written > 0) {
-            if let Some(callback) = callback.take() {
-                eprintln!(
-                    "first confirmed progress offset={written} after {} ms",
-                    started.elapsed().as_millis()
-                );
-                callback(written);
+        if let Ok(event) = serde_json::from_str::<serde_json::Value>(&line) {
+            if event["schema"] == "rdog.iroh-upload-event.v1" {
+                on_event(event);
             }
         }
     }
@@ -573,22 +564,46 @@ fn negotiated_upload_switches_after_confirmed_bytes_and_rechecks_revocation() {
         if strict {
             command.args(["--upload-policy", "direct_only"]);
         }
-        let mut confirmed = None;
-        let (output, _) = observe_put(command, |written| {
-            assert!(
-                written < harness.payload.len() as u64,
-                "direct cut must be mid-upload"
-            );
-            confirmed = Some(written);
-            if revoke {
-                changed_policy(&harness, |policy| {
-                    policy["revoked"] = policy["allow"].clone();
-                    policy["terminate"] = policy["allow"].clone();
-                });
+        let mut events = Vec::new();
+        let split = harness.payload.len() / 2;
+        let write_tail = |bytes: &[u8]| {
+            use std::io::{Seek, SeekFrom, Write};
+            let mut source = std::fs::OpenOptions::new()
+                .write(true)
+                .open(harness.source())
+                .unwrap();
+            source.seek(SeekFrom::Start(split as u64)).unwrap();
+            source.write_all(bytes).unwrap();
+        };
+        let (output, _) = observe_put(command, |event| {
+            match event["event"].as_str().unwrap() {
+                "route" => {
+                    assert_eq!(event["path"], "direct");
+                    assert!(
+                        (1..split as u64).contains(&event["confirmed_offset"].as_u64().unwrap())
+                    );
+                    if revoke {
+                        changed_policy(&harness, |policy| {
+                            policy["revoked"] = policy["allow"].clone();
+                            policy["terminate"] = policy["allow"].clone();
+                        });
+                    } else if !strict {
+                        write_tail(&vec![0; harness.payload.len() - split]);
+                    }
+                    direct.cut();
+                }
+                "route_change" => {
+                    assert!(!revoke && !strict);
+                    assert_eq!(event["path"], "relay");
+                    assert!(event["confirmed_offset"].as_u64().unwrap() < split as u64);
+                    write_tail(&harness.payload[split..]);
+                }
+                "fallback_attempt" => assert_eq!(event["path"], "relay"),
+                other => panic!("unexpected event {other}"),
             }
-            direct.cut();
+            events.push(event);
         });
-        let confirmed = confirmed.expect("the client confirmed bytes on the direct lane");
+        let confirmed = events[0]["confirmed_offset"].as_u64().unwrap();
         if revoke || strict {
             assert!(!output.status.success());
             let receipt: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
@@ -615,6 +630,17 @@ fn negotiated_upload_switches_after_confirmed_bytes_and_rechecks_revocation() {
             assert_eq!(receipt["final_path"], "relay");
             assert_eq!(receipt["relay_used"], true);
             assert_eq!(receipt["resume_honored"], true);
+            let kinds: Vec<_> = events
+                .iter()
+                .map(|e| e["event"].as_str().unwrap())
+                .collect();
+            assert_eq!(kinds, ["route", "fallback_attempt", "route_change"]);
+            assert!(events
+                .iter()
+                .all(|e| e["transfer_id"] == receipt["transfer_id"]));
+            assert!(
+                events[2]["confirmed_offset"].as_u64() > events[1]["confirmed_offset"].as_u64()
+            );
             let [event] = receipt["route_events"].as_array().unwrap().as_slice() else {
                 panic!("{receipt}")
             };

@@ -398,6 +398,7 @@ fn run(opts: input::Opts) -> Result<(), String> {
                     };
                     let upload = matches!(&request, transfer_cli::IrohBulkRequest::Put { .. });
                     let mut report = transfer_cli::UploadReport::default();
+                    report.live_events = upload && upload_json;
                     let result = transfer_cli::run_iroh_bulk(
                         path,
                         name,

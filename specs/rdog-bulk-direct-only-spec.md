@@ -21,9 +21,10 @@
 - 上传 profile 省略 `path` 或设 `path:"auto"` 时, 本次请求尝试协商 `auto`。原显式 `path:"direct"` 和本次 `direct_only` 使用独立的直连数据 endpoint。原显式 `path:"relay"` 保留严格上传门禁。
 - `auto` 按 [`connect_with_path`](../src/control_iroh.rs) 消耗一次直连预算, 然后可拨配置及目录共同准许的 relay。已准入的直连上传在 open 确认后遇到可恢复的传输错误时, [`run_iroh_bulk`](../src/transfer_cli.rs) 对同一签发方、接收端和 transfer ID 再准入一次, 只拨 relay。已收到的块按接收端 `written` 续传, 保持原 size/SHA-256。低于已确认 offset 就停止, 提交结果未知时终态为 `commit_unknown`。
 - `--upload-json` 在 stdout 输出单行 `rdog.iroh-upload.v1`。[`UploadReport`](../src/transfer_cli.rs) 提供 `transfer_id`、`upload_policy`、`state`、`confirmed_offset`、`initial_path`、`final_path` 和同一 ID 的 `route_events`（`from`、`to`、`offset`）。成功时回执包含接收端确认的 `bytes` 和 `sha256`, 失败时提供 `error`。默认终端输出继续给出原上传结果, 路径摘要走 stderr。
+- `--upload-json` 同时在 stderr 逐行刷新 `rdog.iroh-upload-event.v1`。按 `schema` 筛出事件, 用 `transfer_id` 关联终态。`event:"route"` 和 `event:"route_change"` 在新路径的首个有效分块回执后给出 `path` 与该块结尾的 `confirmed_offset`。`fallback_attempt` 表示准备重新准入, 其 offset 是此前确认的位置。终态 `route_events[].offset` 保持为换路区段的起始位置。
 - 文件路径取自该上传专用的数据连接和逐块回执。路径字段为 `direct`、`relay` 或 `unknown`。一旦有 relay 文件字节到达的回执, `relay_used` 固定为 `true`。证据仅有直连文件时为 `false`, 其余不完整读数为 `null`。目录、握手、续租、探针只走信令。`--bulk-path-json` 仍生成单次连接尝试的 `rdog.bulk-path.v1` 诊断快照, UDP 计数包含协议流量, 跨连接的上传回执从 `--upload-json` 获取。
 
-以 [`iroh_bulk_abort_resume`](../tests/iroh_bulk_abort_resume.rs) 的本机受控拓扑复核 CLI。跨网、家宽与 NAT 结果另记。
+Ubuntu 和 macOS CI 运行 [`iroh_bulk_abort_resume`](../tests/iroh_bulk_abort_resume.rs) 的多进程回环拓扑。Windows CI 未运行该上传夹具。真实设备间的 macOS 上传、公网和家宽 NAT 仍待验证。
 
 ---
 

@@ -101,6 +101,8 @@ relay 侧另有一个 `advertise` 字段（缺省空），只改写给对端的 
 
 [`UploadAdmission`](../src/control_iroh.rs) 只给匹配 `transfer_id` 的 `@put-file` 及其确认后的 `@file-chunk` / `@file-end` 使用协商策略。`auto` 允许独立的数据连接使用已批准的直连和 relay。当接收端缺少即时路径样本, 诊断仍保留 `unknown`。只读入口、探针、下载与 PTY 沿用各自已有准入。
 
+分块阶段的传输故障可触发同 ID 重新准入。授权拒绝、完整性错误和不匹配的分块回执终止本次上传。`@file-end` 的实际回执丢失或被统一输出预算替换时, 客户端报告 `commit_unknown` 并停止。回执字段和实时事件见 [bulk 规格](rdog-bulk-direct-only-spec.md#01-准入上传的请求级选路)。
+
 ## 策略权威、角色和 ownership
 
 - **H2 = A：** 唯一策略权威是本地 allowlist 文件，读取入口为 [`Admission::policy`](../src/control_iroh/admission.rs)，没有中心或环境回退。准入通道上的 `@ping` 也由同一文件决定（[`Admission::admits_ping`](../src/control_iroh/admission.rs)）。策略不可读或损坏时拒绝新请求。生产 `rdog` 的本地策略管理子命令属未来范围：当前由操作者在 daemon 侧直接维护该文件。

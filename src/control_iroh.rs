@@ -3935,10 +3935,6 @@ impl IrohBulkLane {
         (self.issuer, self.conn.remote_id())
     }
 
-    pub(crate) fn unusable(&self) -> bool {
-        self.poisoned.is_some() || self.conn.close_reason().is_some()
-    }
-
     pub(crate) fn negotiate_upload(&mut self, transfer_id: &str) -> Result<UploadPolicy> {
         if !self.upload_auto {
             return Ok(UploadPolicy::DirectOnly);
