@@ -153,16 +153,29 @@ def _mutate(observation, field):
     return copy
 
 
-# Each control names the field it perturbs, the code it targets, and whether that
-# code is supposed to be the *only* new one. The last row is the wrong-reason
-# control: shortening the file breaks both length and sha, so it must NOT be
-# scored as a clean sha hit — that is exactly the case the old code could not
-# tell apart.
+# Each control names the field it perturbs and the EXACT set of codes that must
+# newly appear. Exact sets matter: the length control necessarily reports two
+# codes, and accepting "anything except a lone landed-sha" would also accept a
+# mutation that changed nothing at all.
+#
+# A row whose required set is empty could never be load-bearing, so that shape is
+# rejected outright rather than run; `refute_control` demonstrates the refusal.
 CONTROLS = (
-    ("sha", "sha", LANDED_SHA, True),
-    ("path", "path", LANDED_PATH, True),
-    ("sha", "length", LANDED_SHA, False),
+    ("sha", "sha", frozenset({LANDED_SHA})),
+    ("path", "path", frozenset({LANDED_PATH})),
+    # Length corruption breaks the length too, so the sha code cannot arrive alone.
+    ("sha", "length", frozenset({LANDED_LENGTH, LANDED_SHA})),
 )
+
+
+def refute_control(must):
+    """A control is load-bearing only if it demands at least one code.
+
+    Used as the guard on CONTROLS and shown by --score-only: were a row to require
+    nothing, a mutation that changed nothing would satisfy it and the run would
+    print PROOF having checked nothing.
+    """
+    return bool(must)
 
 
 def self_check(observation, expect):
@@ -171,16 +184,17 @@ def self_check(observation, expect):
     rows = []
     if baseline:
         return EXIT_REAL_FAILURE, baseline, rows
-    for name, field, target, expect_clean in CONTROLS:
+    for name, field, must in CONTROLS:
+        if not refute_control(must):
+            rows.append((name, field, must, "control_requires_nothing", False))
+            continue
         mutated = _mutate(observation, field)
         if mutated is None:
-            rows.append((name, field, target, "mutation_not_applicable", False))
+            rows.append((name, field, must, "mutation_not_applicable", False))
             continue
         codes = evaluate(mutated, expect)
-        newly = [code for code in codes if code not in baseline]
-        caught = newly == [target]
-        ok = caught if expect_clean else not caught
-        rows.append((name, field, target, ",".join(newly) or "none", ok))
+        newly = frozenset(code for code in codes if code not in baseline)
+        rows.append((name, field, must, ",".join(sorted(newly)) or "none", newly == must))
     return (EXIT_PASS if all(row[-1] for row in rows) else EXIT_SELF_CHECK_BROKEN), baseline, rows
 
 
@@ -194,8 +208,10 @@ def finish(exit_code):
         print(
             "PROOF: authenticated direct put over explicit IPv6 — the selected data path is the "
             "fd00:9:: tuple at both ends, 65,536 bytes and SHA-256 agree on the landed file, "
-            "relay_bytes_zero on both halves, and this run's own one-field controls each "
-            "produced exactly the code they target. Topology: both ULAs are local to one "
+            "relay_bytes_zero on both halves. This run's own one-field controls each produced "
+            "exactly the code set they declare — including the length control, which necessarily "
+            "reports both landed-length and landed-sha rather than the sha code alone — so each "
+            "control is shown to be load-bearing. Topology: both ULAs are local to one "
             f"namespace (route: {route_reading or 'unread'}), so this is the loopback tier, "
             "not a link test.",
             flush=True,
@@ -224,6 +240,13 @@ def score_only():
                 "client": client or half("ip:[fd00:9::2]:1"),
                 "daemon": daemon or half("ip:[fd00:9::1]:2")}
 
+    # The refutation first: a control row that requires nothing would accept a
+    # mutation that changed nothing, so that shape is refused outright.
+    print(f"refute_control(empty set) = {refute_control(frozenset())} (must be False)",
+          flush=True)
+    print(f"refute_control({{'{LANDED_SHA}'}}) = "
+          f"{refute_control(frozenset({LANDED_SHA}))} (must be True)", flush=True)
+
     cases = [
         ("clean sample", observed()),
         ("real: file missing", observed(landed=None)),
@@ -242,7 +265,8 @@ def score_only():
                   f"exit={EXIT_REAL_FAILURE} checks_failed", flush=True)
             continue
         code, _, rows = self_check(observation, expect)
-        joined = "; ".join(f"{name}/{field}→{newly}" for name, field, target, newly, _ in rows)
+        joined = "; ".join(f"{name}/{field}→{newly} (must {','.join(sorted(must)) or 'empty'})"
+                           for name, field, must, newly, _ in rows)
         print(f"score case: {label:<26} baseline=none controls=[{joined}] → exit={code}",
               flush=True)
     print("RESULT: score_only exit=0", flush=True)
@@ -530,9 +554,10 @@ try:
     print("baseline: this upload's own facts pass; running the one-field controls",
           flush=True)
     _, _, rows = self_check(observation, expected)
-    for name, field, target, newly, ok in rows:
+    for name, field, must, newly, ok in rows:
         verdict_word = "ok" if ok else "BROKEN"
-        print(f"control {name}/{field}: newly={newly} target={target} {verdict_word}",
+        required = ",".join(sorted(must)) or "none (refutation)"
+        print(f"control {name}/{field}: newly={newly} required={required} {verdict_word}",
               flush=True)
     if not all(row[-1] for row in rows):
         print("RESULT: self_check_broken — the checks cannot tell these apart, which is a "
