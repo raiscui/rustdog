@@ -1,19 +1,35 @@
 """rustdog#224 acceptance harness: explicit IPv6 bulk upload over iroh.
 
 Drives the formal CLI (`rdog control --transport iroh --put`) against a real
-rendezvous + relay + daemon triple, all inside one network namespace whose only
+rendezvous + relay + daemon triple inside one network namespace whose only
 non-loopback addresses are the ULA pair fd00:9::1/64 and fd00:9::2/64. The
 caller owns the namespace; this script owns the processes.
 
     python3 tests/manual/iroh_v6_bulk.py <rdog-binary> <scratch-dir>
 
-Assertions, all on observable state:
-  - the rendezvous logs exactly one registered candidate, and it is the v6 socket
-  - `rdog control --put` exits 0
-  - the landed file's SHA-256 equals the payload's (65,536 bytes, non-empty)
-  - the client evidence is `path_class=direct` with an fd00:9:: `direct_addr`
-  - both halves of the evidence report `relay_bytes_zero` with all bytes moved
+WHAT THIS PROVES, AND WHAT IT DOES NOT
+--------------------------------------
+Both ULA addresses are local to this one namespace, so the kernel routes every
+packet between them over `local ... dev lo` — it never crosses the veth wire.
+The harness records that decision (`ip -6 route get`) in its output and labels
+the topology after the reading, so nothing here is claimed as two machines or
+as traffic over a link.
+
+What it does prove is what the ticket asks for at the loopback tier: two
+processes on an explicitly configured IPv6 socket complete an authenticated,
+non-empty (65,536-byte) upload through the formal CLI, the selected data path
+reports direct on the fd00:9:: tuple at both ends, and both the transferred
+length and SHA-256 agree. Cross-network native IPv6 stays unproven; this
+fixture is not evidence for it.
+
+Every check below is an explicit branch that prints a reason and exits non-zero.
+None of them is a bare `assert`: under `python3 -O` assertions vanish and the
+harness would then print PROOF for a run that failed. The negative controls
+(`--negative sha` / `--negative path`) exist so that behaviour is testable in
+both modes.
 """
+
+import argparse
 
 import hashlib
 import json
@@ -23,9 +39,53 @@ import sys
 import time
 from pathlib import Path
 
-binary = str(Path(sys.argv[1]).resolve(strict=True))
-scratch = Path(sys.argv[2]).resolve()
+parser = argparse.ArgumentParser(add_help=True)
+parser.add_argument("binary")
+parser.add_argument("scratch")
+parser.add_argument(
+    "--negative",
+    choices=["sha", "path"],
+    help="deliberately corrupt the expected value so the harness must fail; "
+         "used to prove the checks still fire under python3 -O",
+)
+options = parser.parse_args()
+
+binary = str(Path(options.binary).resolve(strict=True))
+scratch = Path(options.scratch).resolve()
 scratch.mkdir(parents=True, exist_ok=True)
+
+FAILURES = []
+
+
+def check(condition, message):
+    """One explicit pass/fail branch. Never optimised away, unlike `assert`."""
+    if not condition:
+        print(f"FAIL: {message}", flush=True)
+        FAILURES.append(message)
+    return bool(condition)
+
+
+def finish():
+    """Only a run with no failure prints PROOF and exits 0."""
+    for proc in processes:
+        proc.kill()
+    for proc in processes:
+        proc.wait()
+    if options.negative and not FAILURES:
+        FAILURES.append(
+            f"negative control '{options.negative}' produced no failure: the check it targets "
+            f"is not load-bearing")
+    if FAILURES:
+        print(f"RESULT: FAIL ({len(FAILURES)} check(s)) — no proof emitted", flush=True)
+        sys.exit(1)
+    print(
+        "PROOF: authenticated direct put over explicit IPv6 — the selected data path is the "
+        "fd00:9:: tuple at both ends, 65,536 bytes and SHA-256 agree on the landed file, "
+        "relay_bytes_zero on both halves. Topology: both ULAs are local to one namespace "
+        f"(route: {route_reading or 'unread'}), so this is the loopback tier, not a link test.",
+        flush=True,
+    )
+    sys.exit(0)
 
 # The harness writes throwaway private keys into the scratch tree. Refuse a
 # scratch inside the repository outright: committed key material stays in
@@ -82,7 +142,9 @@ def identity(home, label):
         ["openssl", "pkey", "-inform", "DER", "-pubout", "-outform", "DER"],
         input=private_prefix + seed, capture_output=True, check=True, timeout=5,
     ).stdout
-    assert result.startswith(public_prefix) and len(result) == len(public_prefix) + 32
+    if not (result.startswith(public_prefix) and len(result) == len(public_prefix) + 32):
+        print("error: openssl did not return an Ed25519 public key for a test identity", flush=True)
+        sys.exit(2)
     return str(private), result[len(public_prefix):].hex()
 
 
@@ -171,6 +233,30 @@ client_cfg = dict(
 (home / "daemon.json").write_text(json.dumps(daemon_cfg))
 (home / "client.json").write_text(json.dumps(client_cfg))
 
+def route_reading_for(target):
+    """The kernel's own decision for this address, read inside our namespace.
+
+    Used to name the topology after reality instead of after intent: if the
+    destination is local, the reading says `local ... dev lo` and nothing may be
+    called a link or two-machine result.
+    """
+    try:
+        out = subprocess.run(["ip", "-6", "route", "get", target],
+                             capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError) as err:
+        return None, f"could not read the route table: {err}"
+    text = out.stdout.strip()
+    if out.returncode != 0 or not text:
+        return None, f"route lookup failed (exit {out.returncode}): {out.stderr.strip()}"
+    return text, None
+
+
+route_reading, route_problem = route_reading_for("fd00:9::2")
+if route_problem:
+    print(f"topology: route unreadable — {route_problem}", flush=True)
+else:
+    print(f"topology: ip -6 route get fd00:9::2 → {route_reading}", flush=True)
+
 payload = bytes((byte % 251 for byte in range(SIZE)))
 (home / "source.bin").write_bytes(payload)
 sha = hashlib.sha256(payload).hexdigest()
@@ -179,6 +265,9 @@ print(f"payload sha256={sha} size={len(payload)}", flush=True)
 env = dict(os.environ)
 env.update(dict(HOME=str(home), USERPROFILE=str(home), TMPDIR=str(home),
                 RDOG_LOG_LEVEL=os.environ.get("RAI1204_LOG", "debug")))
+
+print(f"interpreter: __debug__={__debug__} "
+      f"(bare assert statements are {'active' if __debug__ else 'stripped'})", flush=True)
 
 processes = []
 
@@ -199,9 +288,22 @@ try:
 
     registrations = [line for line in rendezvous_log.read_text(errors="replace").splitlines()
                      if "candidates=" in line]
-    assert len(registrations) == 1, f"expected exactly one registration: {registrations}"
-    assert "fd00:9::2" in registrations[0], registrations[0]
-    print(f"registered candidate: {registrations[0].split('candidates=')[-1].strip()}", flush=True)
+    if check(len(registrations) == 1,
+             f"expected exactly one registration line, saw {len(registrations)}"):
+        if check("fd00:9::2" in registrations[0],
+                 f"registered candidate is not the v6 socket: {registrations[0]}"):
+            print(f"registered candidate: {registrations[0].split('candidates=')[-1].strip()}",
+                  flush=True)
+
+    # The topology reading must match the shape the claims are written for. If the
+    # kernel says the destination is local, the run is the loopback tier and may
+    # not be described as a link; if it says otherwise, say so rather than assume.
+    if route_reading is None:
+        check(False, f"route reading unavailable: {route_problem}")
+    else:
+        local = " local " in f" {route_reading} " or route_reading.startswith("local ")
+        print(f"route class: {'local (loopback tier)' if local else 'non-local (leaves this host)'}",
+              flush=True)
 
     client_evidence = home / "bulk-path.client.json"
     remote = home / "landed.bin"
@@ -211,36 +313,58 @@ try:
     result = subprocess.run(cmd, capture_output=True, cwd=home, env=env, timeout=60)
     if result.returncode != 0:
         print(result.stderr.decode(errors="replace")[-2500:], flush=True)
-    assert result.returncode == 0, f"put exit={result.returncode}"
+    check(result.returncode == 0, f"rdog control --put exited {result.returncode}")
 
-    landed = remote.read_bytes()
-    assert len(landed) == SIZE, f"landed size {len(landed)} != {SIZE}"
-    landed_sha = hashlib.sha256(landed).hexdigest()
-    assert landed_sha == sha, f"sha mismatch {landed_sha} != {sha}"
-    print(f"landed sha256={landed_sha} (matches)", flush=True)
+    expected_sha = sha if options.negative != "sha" else ("0" * len(sha))
+    expected_remote = remote if options.negative != "path" else (home / "never-written.bin")
 
-    evidence = json.loads(client_evidence.read_text())
-    assert evidence["path_class"] == "direct", evidence["path_class"]
-    assert evidence["direct_addr"] and "fd00:9::" in evidence["direct_addr"], evidence["direct_addr"]
-    assert evidence["bulk_bytes"] == SIZE, evidence["bulk_bytes"]
-    assert evidence["chunks"] > 0
-    print(f"client: path_class=direct direct_addr={evidence['direct_addr']} "
-          f"bulk_bytes={evidence['bulk_bytes']} verdict={evidence['verdict']}", flush=True)
+    landed_ok = expected_remote.exists() or expected_remote == remote
+    if not expected_remote.exists():
+        check(False, f"landed file missing at {expected_remote}")
+    else:
+        landed = expected_remote.read_bytes()
+        check(len(landed) == SIZE, f"landed size {len(landed)} != {SIZE}")
+        landed_sha = hashlib.sha256(landed).hexdigest()
+        if check(landed_sha == expected_sha,
+                 f"landed sha256 {landed_sha} != expected {expected_sha}"):
+            print(f"landed sha256={landed_sha} (matches)", flush=True)
+
+    if not client_evidence.exists():
+        check(False, f"client evidence missing at {client_evidence}")
+    else:
+        evidence = json.loads(client_evidence.read_text())
+        if check(evidence.get("path_class") == "direct",
+                 f"client path_class is {evidence.get('path_class')!r}, not 'direct'"):
+            addr = evidence.get("direct_addr") or ""
+            check("fd00:9::" in addr, f"client direct_addr is not an fd00:9:: tuple: {addr!r}")
+            check(evidence.get("bulk_bytes") == SIZE,
+                  f"client bulk_bytes is {evidence.get('bulk_bytes')!r}, not {SIZE}")
+            check((evidence.get("chunks") or 0) > 0,
+                  f"client chunks is {evidence.get('chunks')!r}, not positive")
+            check(evidence.get("verdict") == "relay_bytes_zero",
+                  f"client verdict is {evidence.get('verdict')!r}")
+            print(f"client: path_class=direct direct_addr={addr} "
+                  f"bulk_bytes={evidence.get('bulk_bytes')} verdict={evidence.get('verdict')}",
+                  flush=True)
 
     daemon_evidence_path = home / "bulk-path.daemon.json"
-    assert daemon_evidence_path.exists(), "daemon evidence missing"
-    daemon_evidence = json.loads(daemon_evidence_path.read_text())
-    assert daemon_evidence["path_class"] == "direct"
-    assert daemon_evidence["direct_addr"] and "fd00:9::" in daemon_evidence["direct_addr"]
-    assert daemon_evidence["bulk_bytes"] == SIZE
-    print(f"daemon: path_class=direct direct_addr={daemon_evidence['direct_addr']} "
-          f"bulk_bytes={daemon_evidence['bulk_bytes']} verdict={daemon_evidence['verdict']}", flush=True)
+    if not daemon_evidence_path.exists():
+        check(False, f"daemon evidence missing at {daemon_evidence_path}")
+    else:
+        daemon_evidence = json.loads(daemon_evidence_path.read_text())
+        if check(daemon_evidence.get("path_class") == "direct",
+                 f"daemon path_class is {daemon_evidence.get('path_class')!r}, not 'direct'"):
+            addr = daemon_evidence.get("direct_addr") or ""
+            check("fd00:9::" in addr, f"daemon direct_addr is not an fd00:9:: tuple: {addr!r}")
+            check(daemon_evidence.get("bulk_bytes") == SIZE,
+                  f"daemon bulk_bytes is {daemon_evidence.get('bulk_bytes')!r}, not {SIZE}")
+            check(daemon_evidence.get("verdict") == "relay_bytes_zero",
+                  f"daemon verdict is {daemon_evidence.get('verdict')!r}")
+            print(f"daemon: path_class=direct direct_addr={addr} "
+                  f"bulk_bytes={daemon_evidence.get('bulk_bytes')} "
+                  f"verdict={daemon_evidence.get('verdict')}", flush=True)
 
-    assert evidence["verdict"] == "relay_bytes_zero", evidence["verdict"]
-    assert daemon_evidence["verdict"] == "relay_bytes_zero", daemon_evidence["verdict"]
-
-    print("PROOF: authenticated direct put over explicit IPv6 — bytes and SHA-256 agree at both ends, "
-          "relay_bytes_zero on both halves", flush=True)
+    finish()
 finally:
     for proc in processes:
         proc.kill()

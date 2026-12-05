@@ -1373,4 +1373,4 @@ join 证明的是"该次尝试两端 delta 都为 0", 正对照要证明的是"�
 
 ## 2026-12-05 rustdog#224 / RAI-1204 显式 IPv6 上传验证
 
-- 隔离 ULA 拓扑上正式 CLI `--put` 的 IPv6 直选 + 认证非空上传 + 双端 SHA 一致已证; 跨网原生 IPv6 未验 (无获准现场)。自动双栈不推进, 不改 daemon ALPN, 不另开上游单。两处观察仅记本夹具、根因未判 (v6 字面量 relay URL 的 TLS 现象 / 本夹具 reverse 协商)。详见 ledger/RAI-1204.md。
+- **本机回环层**的显式 IPv6 正例已证 (两端同在一个 netns, 内核 `route get` 读作 `local ... dev lo`, 数据不经 veth 也不经两台机器): 正式 CLI `--put` 在 fd00:9:: 元组上直选、认证非空 65,536 B 上传、双端 SHA 一致。跨网原生 IPv6 未验 (无获准现场)。自动双栈不推进, 不改 daemon ALPN, 不另开上游单。夹具校验不用 `assert`, 负对照在普通与 `-O` 两种模式下均非零退出且不打印 PROOF。详见 ledger/RAI-1204.md。
