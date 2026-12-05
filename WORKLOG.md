@@ -1369,4 +1369,8 @@ join 证明的是"该次尝试两端 delta 都为 0", 正对照要证明的是"�
 - 提交: fa291d7
 - 提交: 92e278d
 - 提交: 4d1f0a6
-- 提交: 见本提交 (账本)
+- 提交: 2da03f0
+
+## 2026-12-05 rustdog#224 / RAI-1204 显式 IPv6 上传验证
+
+- 隔离 ULA 拓扑上正式 CLI `--put` 的 IPv6 直选 + 认证非空上传 + 双端 SHA 一致已证; 跨网原生 IPv6 未验 (无获准现场)。自动双栈不推进。两个边界 (rustls v6 literal servername 上游缺口 / prewarm reverse ALPN error 120 既有缺口) 上报 Captain。详见 ledger/RAI-1204.md。

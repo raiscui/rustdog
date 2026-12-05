@@ -1,0 +1,58 @@
+#!/bin/bash
+# rustdog#224 (RAI-1204): prove the explicit IPv6 profile works through the
+# formal CLI — an authenticated, non-empty upload whose data path is selected
+# on an IPv6 socket, with byte-for-byte SHA-256 agreement at both ends.
+#
+# Topology inside one unprivileged user+network+mount namespace:
+#
+#   client fd00:9::1 <--- veth pair ---> fd00:9::2: rendezvous + relay + daemon
+#
+# Both ends live on the same ULA /64, so UDP between them is real IPv6 traffic
+# on a veth wire — no loopback, no relay. The daemon binds ONLY the fd00:9::2
+# socket, so a successful `path_class=direct` upload whose `direct_addr` is an
+# fd00:9:: tuple cannot have been carried by anything but IPv6.
+#
+# This is an isolated single-host ULA topology: it proves the transport and the
+# CLI handle explicit IPv6 end to end. It is NOT cross-network evidence: the
+# hotspot/native-IPv6 field site named in rustdog#224 is a separate checklist
+# item and stays unproven here (recorded as such, per the issue).
+#
+# Why `v6relay` is a hostname, not a literal: rustls' `ServerName::try_from`
+# refuses the bracketed form that `url.host_str()` returns for an IPv6 literal
+# (`[fd00:9::2]`), so iroh-relay's TLS dial fails with `Invalid TLS servername`
+# for ANY relay URL written as a bare v6 literal — independent of this task's
+# code. The harness therefore binds sockets on literals, names the relay by a
+# /etc/hosts entry mounted into the namespace, and pins the rendezvous'
+# `registry_relay` to that hostname so registration carries the matching URL.
+#
+# Usage: tests/manual/iroh_v6_bulk.sh <rdog-binary> <scratch-dir>
+#
+# <scratch-dir> must live OUTSIDE the tracked tree (e.g. $(mktemp -d)): the
+# harness writes throwaway Ed25519 identities and a relay private key into it,
+# so a scratch inside the repo is one careless `git add` away from committing
+# key material.
+set -euo pipefail
+
+BIN=$1
+SCRATCH=$2
+
+exec unshare --user --net --mount --map-root-user bash -c '
+set -euo pipefail
+BIN=$1; SCRATCH=$2
+
+cp /etc/hosts /tmp/hosts-v6bulk
+printf "fd00:9::2 v6relay\nfd00:9::1 v6client\n" >> /tmp/hosts-v6bulk
+mount --bind /tmp/hosts-v6bulk /etc/hosts
+
+ip link set lo up
+ip link add va type veth peer name vb
+ip addr add fd00:9::1/64 dev va nodad
+ip addr add fd00:9::2/64 dev vb nodad
+ip link set va up
+ip link set vb up
+
+echo "topology: client=fd00:9::1 relay+daemon=fd00:9::2 (ULA /64, single veth wire)"
+ping -6 -c1 -W2 fd00:9::2 >/dev/null || { echo "no IPv6 route across the veth pair"; exit 1; }
+
+python3 "$SCRATCH/iroh_v6_bulk.py" "$BIN" "$SCRATCH/scratch"
+' _ "$BIN" "$SCRATCH"
