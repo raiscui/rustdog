@@ -344,3 +344,105 @@ async fn a_return_arriving_after_the_old_window_is_held_until_ping_finishes() {
     with_probe_reverse(forward, returning).await;
     assert!(witness.upgrade().is_none());
 }
+
+/// 最小 client profile: 只提供 `reverse_probe_address` 读的两格 (帧预算与 routable)。
+fn reverse_client_config() -> ClientConfig {
+    let key_file = std::env::temp_dir().join(format!("rdog-probe-cfg-{}", uuid::Uuid::new_v4()));
+    std::fs::write(&key_file, [7u8; 32]).expect("identity bytes");
+    ClientConfig {
+        key_file,
+        directory: Directory {
+            id: SecretKey::generate().public(),
+            addr: None,
+            via_relay: false,
+            relay: None,
+        },
+        relay: Relay {
+            url: "https://relay.invalid:443".parse().expect("relay url"),
+            qad_port: 1,
+            root_cert: PathBuf::from("/dev/null"),
+        },
+        path: Some(Route::Direct),
+        probe_direct_via_relay: false,
+        bulk_prewarm: false,
+        direct_connect_timeout_ms: None,
+        routable: false,
+        bind: Some("127.0.0.1:0".parse().expect("bind")),
+        lease_ttl_ms: None,
+        frame_timeout_ms: Some(200),
+    }
+}
+
+/// 反向连接上的答案必须**对回本次请求**: 身份对、回执在, 但 id 不是这次的, 地址就不许被选中。
+#[tokio::test]
+async fn a_reverse_reply_for_another_request_id_is_not_selected() {
+    let fixture = Fixture::new(true).await;
+    let cfg = reverse_client_config();
+    let request_id = 718u64;
+    let lying_daemon = async {
+        let conn = timeout(
+            IO,
+            fixture
+                .daemon
+                .connect(fixture.client.addr(), DIRECT_PROBE_RETURN_ALPN),
+        )
+        .await
+        .expect("dial in time")
+        .expect("dial");
+        let (mut send, mut read) = timeout(IO, conn.accept_bi()).await.unwrap().unwrap();
+        // 客户端写完请求行不会关掉发送半边 (它接着等回执), 所以这里只读到一行而不是读到 EOF。
+        let mut ask = Vec::new();
+        while !ask.contains(&b'\n') {
+            let chunk = timeout(IO, read.read_chunk(256))
+                .await
+                .expect("line in time")
+                .expect("chunk")
+                .expect("line");
+            ask.extend_from_slice(&chunk);
+        }
+        assert_eq!(
+            String::from_utf8(ask).unwrap().trim_end(),
+            format!("@ping#{request_id}")
+        );
+        send.write_all(b"@response {\"id\":719,\"value\":{\"pong\":true}}\n")
+            .await
+            .unwrap();
+        send.finish().unwrap();
+        let _ = timeout(IO, conn.closed()).await;
+    };
+    let (probe, _) = tokio::join!(
+        reverse_probe_address(&fixture.client, fixture.daemon.id(), &cfg, IO, request_id),
+        lying_daemon,
+    );
+    assert_eq!(
+        probe.expect_err("错号回执被当成地址来源").to_string(),
+        "iroh ping response id mismatch"
+    );
+    fixture.close().await;
+}
+
+/// 身份对、连接在, 但没有任何回执: 同样不许选中 (fail-closed, 不是"就算可用")。
+#[tokio::test]
+async fn a_silent_reverse_connection_is_not_selected() {
+    let fixture = Fixture::new(true).await;
+    let cfg = reverse_client_config();
+    let silent_daemon = async {
+        let conn = timeout(
+            IO,
+            fixture
+                .daemon
+                .connect(fixture.client.addr(), DIRECT_PROBE_RETURN_ALPN),
+        )
+        .await
+        .expect("dial in time")
+        .expect("dial");
+        let (_send, _read) = timeout(IO, conn.accept_bi()).await.unwrap().unwrap();
+        let _ = timeout(IO, conn.closed()).await;
+    };
+    let (probe, _) = tokio::join!(
+        reverse_probe_address(&fixture.client, fixture.daemon.id(), &cfg, IO, 42),
+        silent_daemon,
+    );
+    assert!(probe.is_err(), "无回执也被当成了地址来源");
+    fixture.close().await;
+}
