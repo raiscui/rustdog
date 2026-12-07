@@ -20,11 +20,23 @@
 
 - 上传 profile 省略 `path` 或设 `path:"auto"` 时, 本次请求尝试协商 `auto`。原显式 `path:"direct"` 和本次 `direct_only` 使用独立的直连数据 endpoint。原显式 `path:"relay"` 保留严格上传门禁。
 - `auto` 按 [`connect_with_path`](../src/control_iroh.rs) 消耗一次直连预算, 然后可拨配置及目录共同准许的 relay。已准入的直连上传在 open 确认后遇到可恢复的传输错误时, [`run_iroh_bulk`](../src/transfer_cli.rs) 对同一签发方、接收端和 transfer ID 再准入一次, 只拨 relay。已收到的块按接收端 `written` 续传, 保持原 size/SHA-256。低于已确认 offset 就停止, 提交结果未知时终态为 `commit_unknown`。
-- `--upload-json` 在 stdout 输出单行 `rdog.iroh-upload.v1`。[`UploadReport`](../src/transfer_cli.rs) 提供 `transfer_id`、`upload_policy`、`state`、`confirmed_offset`、`initial_path`、`final_path` 和同一 ID 的 `route_events`（`from`、`to`、`offset`）。成功时回执包含接收端确认的 `bytes` 和 `sha256`, 失败时提供 `error`。默认终端输出继续给出原上传结果, 路径摘要走 stderr。
-- `--upload-json` 同时在 stderr 逐行刷新 `rdog.iroh-upload-event.v1`。按 `schema` 筛出事件, 用 `transfer_id` 关联终态。`event:"route"` 和 `event:"route_change"` 在新路径的首个有效分块回执后给出 `path` 与该块结尾的 `confirmed_offset`。`fallback_attempt` 表示准备重新准入, 其 offset 是此前确认的位置。终态 `route_events[].offset` 保持为换路区段的起始位置。
+- `--upload-json` 在 stdout 输出单行 `rdog.iroh-upload.v1`。[`UploadReport`](../src/transfer_cli.rs) 提供 `transfer_id`、`upload_policy`、`state`、`confirmed_offset`、`initial_path`、`final_path`、`address_source` 和同一 ID 的 `route_events`（`from`、`to`、`address_source`、`offset`）。成功时回执包含接收端确认的 `bytes` 和 `sha256`, 失败时提供 `error`。默认终端输出继续给出原上传结果, 路径摘要走 stderr。
+- `address_source` 回答"这条承载文件的连接, 它的**直连地址**是哪来的": `forward`（请求方按目录给出的候选拨出来的直连, 旧路径）、`reverse`（接收端回拨到原请求方, 原请求方在那条连接上核过身份、回执与直连之后才用它的地址）、`relay`（这次上传没有用到直连地址）。`null` 只表示**没读到**（连接没建立或路径读不出), 不是"测得 0"。`path` 与 `address_source` 是两件事: 前向直连与反向直连的 `path` 都是 `direct`。
+- `--upload-json` 同时在 stderr 逐行刷新 `rdog.iroh-upload-event.v1`。按 `schema` 筛出事件, 用 `transfer_id` 关联终态。`event:"route"` 和 `event:"route_change"` 在新路径的首个有效分块回执后给出 `path`、`address_source` 与该块结尾的 `confirmed_offset`。`fallback_attempt` 表示准备重新准入, 其 offset 是此前确认的位置, 此时还没有文件字节, 所以 `address_source` 为 `null`。终态 `route_events[].offset` 保持为换路区段的起始位置。
 - 文件路径取自该上传专用的数据连接和逐块回执。路径字段为 `direct`、`relay` 或 `unknown`。一旦有 relay 文件字节到达的回执, `relay_used` 固定为 `true`。证据仅有直连文件时为 `false`, 其余不完整读数为 `null`。目录、握手、续租、探针只走信令。`--bulk-path-json` 仍生成单次连接尝试的 `rdog.bulk-path.v1` 诊断快照, UDP 计数包含协议流量, 跨连接的上传回执从 `--upload-json` 获取。
 
-Ubuntu 和 macOS CI 运行 [`iroh_bulk_abort_resume`](../tests/iroh_bulk_abort_resume.rs) 的多进程回环拓扑。Windows CI 未运行该上传夹具。真实设备间的 macOS 上传、公网和家宽 NAT 仍待验证。
+### 0.2 反向已认证直连提供的地址 (RAI-1205)
+
+前向直连拿不到业务可用地址时, 请求方还可以请**接收端回拨**一次: 反向连接建立之后, 请求方在那条连接上确认预期身份、匹配本次请求的获准回应 (`@ping#<本次请求号>` 的 `pong`) 与直连, 才用它对端观察到的地址另开数据连接。文件字节**不经过**这条回拨连接, 它也**不授予**任何写权限 —— 数据连接仍要过原有的准入 lane 与租约, `direct_only` / 显式 `direct` 仍不允许由 relay 承载。
+
+- 入口是 [`connect_upload`](../src/control_iroh.rs): 先按目录候选拨直连 (旧路径, 不变), 失败后才走 [`reverse_direct_address`](../src/control_iroh.rs), 最后才是 `auto` 的 relay。下载与显式 `relay` 的续传不走这一段。
+- 反向这一半只有一条探测**有资格提供地址**。前向拨号 (请求方 → 接收端, 经 relay, `rdog/iroh-direct-ping/1`) 仍然要发, 但它的用途只是触发接收端回拨; 它自己观察到的地址不参与选路, 否则"这次到底用了哪条探测给的地址"会被一次巧合的直连收敛改写。
+- 前向拨号与回拨连接都必须活到数据连接建立为止: 关掉前向拨号, 接收端那边回答完一行的任务就结束, 回拨连接连同它撑开的映射一起没了; 回拨连接本身就是请求方复用的那条 NAT 映射的凭据。
+- 接收端必须显式开 `probe_direct_via_relay` (否则连 `rdog/iroh-direct-ping/1` 都不注册, 探针在握手被拒: `error 120: peer doesn't support any known protocol`)。回拨连接上只回答一行 `@ping`, 由 [`serve_probe_return`](../src/control_iroh.rs) 发出, 沿用同一份 allow/准入判定; 旧客户端不发这一行, 超时后连接照旧被持有到前向探针结束。
+- 错身份、错请求号、无回执、非直连都不许选中 (`reverse_probe_address` 逐条 fail-closed)。两边都不通时终态是带码的失败 (`iroh_upload_route_unavailable` / `iroh_direct_path_unavailable`), 文案里带上前向与反向各自的原因, `address_source` 为 `null`。
+- **已验证的边界**: 同一台机器上"目录给的直连候选不可用 + 接收端回拨为直连"的同轮对照 (`tests/iroh_reverse_upload.rs`, 三个真进程, 全部走真实 CLI)。**未验**: 家宽/公网 NAT 的实际可达率 —— 反向给出的地址只在接收端 NAT 允许同一来源再来时可用, 这台机器造不出那个方向性条件。
+
+Ubuntu 和 macOS CI 运行 [`iroh_bulk_abort_resume`](../tests/iroh_bulk_abort_resume.rs) 与 [`iroh_reverse_upload`](../tests/iroh_reverse_upload.rs) 的多进程拓扑。Windows CI 未运行这两个上传夹具。真实设备间的 macOS 上传、公网和家宽 NAT 仍待验证。
 
 ---
 

@@ -2264,16 +2264,33 @@ pub(crate) fn run_daemon(path: &Path) -> Result<()> {
                                 let target = EndpointAddr::from_parts(
                                     peer, [TransportAddr::Relay(probe_relay)],
                                 );
+                                // 回拨之后在那条连接上回答一行 `@ping` (RAI-1205): 原请求方靠
+                                // 这条回执确认"同一个身份为这次请求回了话"。旧客户端不发这行,
+                                // 超时后连接照旧被持有到前向探针结束, 打洞语义不变。
+                                let reverse = async {
+                                    let back = dial_direct_probe_reverse(
+                                        &conn,
+                                        RELAY_CONNECT,
+                                        data.connect(target, DIRECT_PROBE_RETURN_ALPN),
+                                    )
+                                    .await;
+                                    if let Some(back) = back.as_ref() {
+                                        if let Err(err) =
+                                            serve_probe_return(back, &probe_gate, frame_timeout).await
+                                        {
+                                            log::info!(
+                                                "iroh direct probe reverse serve skipped peer={peer}: {err}"
+                                            );
+                                        }
+                                    }
+                                    back
+                                };
                                 return serve_direct_probe(
                                     &conn,
                                     &probe_gate,
                                     routable,
                                     frame_timeout,
-                                    dial_direct_probe_reverse(
-                                        &conn,
-                                        RELAY_CONNECT,
-                                        data.connect(target, DIRECT_PROBE_RETURN_ALPN),
-                                    ),
+                                    reverse,
                                 ).await;
                             }
                             log::info!("iroh connection accepted peer={}", conn.remote_id());
@@ -3232,6 +3249,270 @@ async fn connect_with_path(
     Err(last.unwrap_or_else(|| "iroh has no reachable path".into()))
 }
 
+/// 上传的数据连接: 前向直连 → (直连不可得时) 反向探针给出的地址 → relay (`auto` 才允许)。
+///
+/// 前两步都只产出 `direct`; 反向给地址这件事**不**放宽任何授权 —— 数据连接仍要过对端的准入
+/// lane 与租约, `direct_only` / 显式 `direct` 也仍不允许由 relay 承载。
+/// 一次上传数据连接的拨号结果。`hold` 是必须活到 lane 结束的旁路连接 (反向探针那两条):
+/// 它们撑开的映射就是这次数据连接的凭据, 提前关掉等于把凭据收回去。
+struct UploadDial {
+    endpoint: Endpoint,
+    conn: Connection,
+    route: Route,
+    relay_lock: Option<RelayClientLock>,
+    source: AddressSource,
+    hold: Vec<Connection>,
+    /// 反向探针的 relay 独占锁: 与 `hold` 里那两条连接同寿, 关在 lane 收尾时。
+    probe_lock: Option<RelayClientLock>,
+}
+
+async fn connect_upload(
+    key: &SecretKey,
+    bind: Option<SocketAddr>,
+    addr: &EndpointAddr,
+    cfg: &ClientConfig,
+    direct_budget: Duration,
+    upload_auto: bool,
+) -> Result<UploadDial> {
+    let mut notes: Vec<String> = Vec::new();
+    let forward = candidate_endpoint(key, bind, Route::Direct, &cfg.relay, cfg.routable).await?;
+    match connect_once(
+        &forward,
+        addr,
+        Route::Direct,
+        &cfg.relay,
+        cfg.routable,
+        direct_budget,
+    )
+    .await
+    {
+        Ok((conn, Route::Direct)) => {
+            return Ok(UploadDial {
+                endpoint: forward,
+                conn,
+                route: Route::Direct,
+                relay_lock: None,
+                source: AddressSource::Forward,
+                hold: Vec::new(),
+                probe_lock: None,
+            })
+        }
+        Ok((_, actual)) => {
+            forward.close().await;
+            return Err(format!(
+                "iroh connection selected a prohibited route: {}",
+                actual.label()
+            )
+            .into());
+        }
+        Err(err) => {
+            log::info!("iroh_path=direct unavailable: {err}");
+            forward.close().await;
+            notes.push(format!("forward: {err}"));
+        }
+    }
+    match reverse_direct_address(key, bind, addr, cfg, CONNECT).await {
+        Ok(probe) => {
+            let target = EndpointAddr::from_parts(addr.id, [TransportAddr::Ip(probe.addr)]);
+            let dialed = connect_once(
+                &probe.endpoint,
+                &target,
+                Route::Direct,
+                &cfg.relay,
+                cfg.routable,
+                direct_budget,
+            )
+            .await;
+            match dialed {
+                Ok((conn, Route::Direct)) => {
+                    log::info!(
+                        "iroh_path=direct address_source={} addr={}",
+                        probe.source.as_str(),
+                        probe.addr
+                    );
+                    let ProbeDirectAddress {
+                        endpoint,
+                        hold,
+                        _probe_lock,
+                        source,
+                        ..
+                    } = probe;
+                    return Ok(UploadDial {
+                        endpoint,
+                        conn,
+                        route: Route::Direct,
+                        relay_lock: None,
+                        source,
+                        hold,
+                        probe_lock: Some(_probe_lock),
+                    });
+                }
+                Ok((_, actual)) => notes.push(format!(
+                    "{} address dialed {}",
+                    probe.source.as_str(),
+                    actual.label()
+                )),
+                Err(err) => {
+                    log::info!(
+                        "iroh_path=probe address unavailable source={}: {err}",
+                        probe.source.as_str()
+                    );
+                    notes.push(format!("{} address: {err}", probe.source.as_str()));
+                }
+            }
+            probe.close().await;
+        }
+        Err(err) => {
+            log::info!("iroh probe unavailable: {err}");
+            notes.push(format!("probe: {err}"));
+        }
+    }
+    if !upload_auto {
+        return Err(format!("iroh has no reachable path ({})", notes.join("; ")).into());
+    }
+    let relay_lock = Some(relay_client_lock(key, &cfg.relay.url, upload_auto)?);
+    let data = candidate_endpoint(key, bind, Route::Relay, &cfg.relay, cfg.routable).await?;
+    match connect_once(
+        &data,
+        addr,
+        Route::Relay,
+        &cfg.relay,
+        cfg.routable,
+        direct_budget,
+    )
+    .await
+    {
+        Ok((conn, Route::Relay)) => {
+            return Ok(UploadDial {
+                endpoint: data,
+                conn,
+                route: Route::Relay,
+                relay_lock,
+                source: AddressSource::Relay,
+                hold: Vec::new(),
+                probe_lock: None,
+            })
+        }
+        Ok((_, actual)) => {
+            data.close().await;
+            notes.push(format!("relay dialed {}", actual.label()));
+        }
+        Err(err) => {
+            data.close().await;
+            notes.push(format!("relay: {err}"));
+        }
+    }
+    Err(format!("iroh has no reachable path ({})", notes.join("; ")).into())
+}
+
+/// 一次探针给出的对端直连地址 (RAI-1205)。
+///
+/// `hold` 必须活到数据连接用完: 反向链路由接收端发起, 它撑开的那条 NAT 映射在连接断掉之后
+/// 就没了 —— 先关它再拨号, 等于把刚拿到的地址扔掉。数据连接也从**同一个 endpoint** 发出,
+/// 源端口因此和撑开映射的那条连接一致。
+struct ProbeDirectAddress {
+    endpoint: Endpoint,
+    /// 必须活到数据连接建立为止的连接: 反向那条撑开接收端的映射, 前向那条是回拨存在的前提。
+    hold: Vec<Connection>,
+    /// 探针 endpoint 挂在 relay 上收消息, 与一条数据 relay lane 是同一种接收端: 同 identity 会互相
+    /// 顶替, 所以锁必须跟着连接活到用完, 不能只锁拨号那一下 (评审: 与既有所有 relay 接收路径同口径)。
+    _probe_lock: RelayClientLock,
+    source: AddressSource,
+    addr: SocketAddr,
+}
+
+impl ProbeDirectAddress {
+    async fn close(self) {
+        for conn in &self.hold {
+            conn.close(0u32.into(), b"probe done");
+        }
+        self.endpoint.close().await;
+    }
+}
+
+/// 在**回拨连接上**确认三件事, 才交出对端地址:
+///
+/// 1. 预期身份 —— 由 `accept_direct_probe_reverse` 核 (endpoint id + `DIRECT_PROBE_RETURN_ALPN`);
+/// 2. 匹配本次请求的获准回应 —— `@ping#<本次请求号>` 的 `pong` 且 id 一致 (错号、无回执、被拒
+///    都不许选中);
+/// 3. 直连 —— 回执之后仍是直连, 地址取自那一刻。
+async fn reverse_probe_address(
+    data: &Endpoint,
+    peer: EndpointId,
+    cfg: &ClientConfig,
+    budget: Duration,
+    request_id: u64,
+) -> Result<(Connection, SocketAddr)> {
+    let conn = timeout(budget, accept_direct_probe_reverse(data, peer)).await??;
+    let line = format!("@ping#{request_id}");
+    exchange_ping(&conn, cfg, &line, Some(request_id)).await?;
+    await_direct(&conn, cfg.routable, budget).await?;
+    let (addr, _) = selected_direct_path(&conn, cfg.routable)
+        .ok_or("iroh reverse probe lost its direct path after the reply")?;
+    Ok((conn, addr))
+}
+
+/// 前向直连拿不到地址时, 请接收端回拨一次, 用**回拨连接上核过的那个地址**去拨数据连接
+/// (rustdog#225)。
+///
+/// 这里只有一条探测有资格提供地址 —— 反向那条。前向拨号 (请求方 → 接收端, 经 relay) 仍然要发,
+/// 但它的用途只是**触发接收端回拨**, 它自己观察到的地址不参与选路: 否则"这次用的到底是哪条探测
+/// 给的地址"就会被一次巧合的直连收敛改写, 回执里那一格也就不再承重。
+///
+/// 前向连接必须活到最后: 关掉它, 接收端那边"回答一行"的任务就结束, 回拨连接连同它撑开的映射
+/// 一起没了。两个方向都没有直连时如实失败, 不拿 relay 上的读数冒充直连。
+async fn reverse_direct_address(
+    key: &SecretKey,
+    bind: Option<SocketAddr>,
+    addr: &EndpointAddr,
+    cfg: &ClientConfig,
+    budget: Duration,
+) -> Result<ProbeDirectAddress> {
+    if !addr.relay_urls().any(|url| *url == cfg.relay.url) {
+        return Err("iroh directory has no configured relay candidate".into());
+    }
+    // 这条探针连接挂在 relay 上**收**消息: 它和一条数据 relay lane 是同一种接收端, 同 identity 会
+    // 互相顶替 —— 所以它与预热/数据 relay lane 一样, 从拨号前到 endpoint 关闭都持独占锁。两边都是
+    // 独占, 所以已经有同 identity 的 relay lane 在跑时, 这里按 `iroh_relay_identity_busy` 如实失败,
+    // 不会去把别人的 lane 顶掉。
+    let probe_lock = relay_client_lock(key, &cfg.relay.url, true)?;
+    let data = endpoint_with_network(
+        key.clone(),
+        bind,
+        DIRECT_PROBE_RETURN_ALPN,
+        Some(&cfg.relay),
+        cfg.routable,
+    )
+    .await?;
+    let request_id = next_probe_request_id();
+    let target = EndpointAddr::from_parts(addr.id, [TransportAddr::Relay(cfg.relay.url.clone())]);
+    let forward = match timeout(RELAY_CONNECT, data.connect(target, DIRECT_PROBE_ALPN)).await {
+        Ok(Ok(conn)) => conn,
+        Ok(Err(err)) => {
+            data.close().await;
+            return Err(format!("iroh reverse probe trigger failed: {err}").into());
+        }
+        Err(_) => {
+            data.close().await;
+            return Err("iroh reverse probe trigger timed out".into());
+        }
+    };
+    let reversed = reverse_probe_address(&data, addr.id, cfg, budget, request_id).await;
+    match reversed {
+        Ok((conn, addr)) => Ok(ProbeDirectAddress {
+            endpoint: data,
+            hold: vec![forward, conn],
+            _probe_lock: probe_lock,
+            source: AddressSource::Reverse,
+            addr,
+        }),
+        Err(err) => {
+            data.close().await;
+            Err(format!("iroh reverse probe unavailable: {err}").into())
+        }
+    }
+}
+
 fn selected_direct_path(
     conn: &Connection,
     routable: bool,
@@ -3377,6 +3658,70 @@ async fn accept_direct_probe_reverse(data: &Endpoint, peer: EndpointId) -> Resul
         }
         conn.close(DENIED_CODE.into(), DENIED.as_bytes());
     }
+}
+
+/// 反向探针的请求号: 只用来把回执对回**这一次**探针 (与 bulk 的 `transfer_id` 无关)。
+static PROBE_REQUEST_IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_probe_request_id() -> u64 {
+    PROBE_REQUEST_IDS.fetch_add(1, Ordering::Relaxed)
+}
+
+/// 这次上传的直连地址是哪条探测给的 (RAI-1205 / rustdog#225)。
+///
+/// 它回答的是**地址来源**, 不是路径类别: 前向直连与反向直连的 `path` 都是 `direct`,
+/// 两者的区别只有这一格能读出来。`relay` 表示这次上传没有用到任何直连地址。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AddressSource {
+    /// 前向: 请求方拨向接收端 (目录给出的候选, 或前向探针在直连上观察到的地址)。
+    Forward,
+    /// 反向: 接收端回拨到原请求方, 原请求方在**那条连接上**核过身份、回执与直连。
+    Reverse,
+    /// 没有直连地址可用, 由 relay 承载。
+    Relay,
+}
+
+impl AddressSource {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Forward => "forward",
+            Self::Reverse => "reverse",
+            Self::Relay => "relay",
+        }
+    }
+}
+
+/// 回拨连接上只回答一行 `@ping`: 它证明"这个身份回应了这次请求", 不承载 bulk, 也不授予任何
+/// 写权限 —— 文件仍走另一条走同一套准入与租约的数据连接。
+///
+/// 不回话 (旧客户端) 是正常路径: 这条连接的唯一原有用途是撑开接收端的 NAT 映射, 所以读不到
+/// 就只记一行, 连接照旧被调用方持有到前向探针结束。
+async fn serve_probe_return(
+    conn: &Connection,
+    gate: &Arc<DirectProbeGate>,
+    frame_timeout: Duration,
+) -> Result<()> {
+    let peer = conn.remote_id();
+    let (send, read) = timeout(IO, conn.accept_bi()).await??;
+    if !gate.allows(peer) {
+        conn.close(DENIED_CODE.into(), DENIED.as_bytes());
+        return Ok(());
+    }
+    let transport = ControlTransport::Iroh(IrohLineTransport::new(send, read, frame_timeout));
+    let check = conn.clone();
+    let gate = gate.clone();
+    tokio::task::spawn_blocking(move || {
+        serve_ping(transport, "direct-reverse", || {
+            if gate.allows(peer) {
+                Ok(())
+            } else {
+                check.close(DENIED_CODE.into(), DENIED.as_bytes());
+                Err(io::Error::new(io::ErrorKind::PermissionDenied, DENIED))
+            }
+        })
+    })
+    .await??;
+    Ok(())
 }
 
 async fn connect_direct_probe(
@@ -3912,6 +4257,13 @@ pub(crate) struct IrohBulkLane {
     conn: Connection,
     routable: bool,
     data_route: Route,
+    /// 这条数据连接的直连地址是哪条探测给的 (RAI-1205); 回执的 `address_source` 就抄这一格。
+    address_source: AddressSource,
+    /// 反向探针那两条连接: 它们撑开的映射是这次数据连接的凭据, 关在 lane 收尾时。
+    probe_hold: Vec<Connection>,
+    /// 反向探针的 relay 独占锁: 锁跟着连接活到收尾 —— 提前放了它, 同 identity 的 relay 接收端
+    /// 就可以顶替上来, 等于把这次探针与数据连接的凭据拆掉。
+    probe_lock: Option<RelayClientLock>,
     issuer: EndpointId,
     upload_auto: bool,
     /// 写失败/读超时之后这条流已经接不上了 (字节流可能停在半帧上): 后续请求一律返回同一条
@@ -3923,6 +4275,10 @@ pub(crate) struct IrohBulkLane {
 }
 
 impl IrohBulkLane {
+    pub(crate) fn address_source(&self) -> AddressSource {
+        self.address_source
+    }
+
     pub(crate) fn data_path(&self) -> PathClass {
         match self.data_route {
             Route::Direct => PathClass::Direct,
@@ -4069,6 +4425,10 @@ impl IrohBulkLane {
         if !abort {
             let _ = self.transport.close();
         }
+        for conn in &self.probe_hold {
+            conn.close(0u32.into(), b"upload done");
+        }
+        drop(self.probe_lock.take());
     }
 }
 
@@ -4231,7 +4591,15 @@ where
     runtime()?.block_on(async move {
         let target = addr.id;
         let upload_auto = upload == Some(UploadPolicy::Auto);
-        let (data, conn, actual, _relay_lock) = if cfg.bulk_prewarm {
+        let UploadDial {
+            endpoint: data,
+            conn,
+            route: actual,
+            relay_lock: _relay_lock,
+            source: address_source,
+            hold: probe_hold,
+            probe_lock,
+        } = if cfg.bulk_prewarm {
             let (_, tuple) =
                 direct_ping_probe(key.clone(), bind, &addr, &cfg, direct_budget, "@ping", None)
                     .await
@@ -4247,9 +4615,19 @@ where
             drop(prewarm_lock);
             let (data, conn, actual) =
                 dial_prewarmed_bulk(&key, &cfg, tuple, direct_budget).await?;
-            (data, conn, actual, None)
-        } else {
-            connect_with_path(&key, Some(bind), &addr, &cfg, direct_budget, upload_auto)
+            UploadDial {
+                endpoint: data,
+                conn,
+                route: actual,
+                relay_lock: None,
+                source: AddressSource::Forward,
+                hold: Vec::new(),
+                probe_lock: None,
+            }
+        } else if upload.is_some() && cfg.path.unwrap_or(Route::Auto) != Route::Relay {
+            // 上传: 前向直连 → 反向探针给的地址 → relay (`auto`)。下载与显式 relay 的续传
+            // 仍走原来的 `connect_with_path` —— 反向选路只服务于上传方向 (RAI-1205)。
+            connect_upload(&key, Some(bind), &addr, &cfg, direct_budget, upload_auto)
                 .await
                 .map_err(|err| {
                     let reason = if upload_auto {
@@ -4261,6 +4639,23 @@ where
                     };
                     format!("{reason}: {err}").into()
                 })?
+        } else {
+            let (data, conn, actual, lock) =
+                connect_with_path(&key, Some(bind), &addr, &cfg, direct_budget, upload_auto)
+                    .await?;
+            let source = match actual {
+                Route::Relay => AddressSource::Relay,
+                _ => AddressSource::Forward,
+            };
+            UploadDial {
+                endpoint: data,
+                conn,
+                route: actual,
+                relay_lock: lock,
+                source,
+                hold: Vec::new(),
+                probe_lock: None,
+            }
         };
         log::info!("iroh_path={}", actual.label());
         let (send, read) = timeout(IO, conn.open_bi()).await??;
@@ -4301,6 +4696,9 @@ where
                 conn,
                 routable,
                 data_route: actual,
+                address_source,
+                probe_hold,
+                probe_lock,
                 issuer: key.public(),
                 upload_auto,
                 poisoned: None,

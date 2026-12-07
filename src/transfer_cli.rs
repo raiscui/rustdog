@@ -46,7 +46,7 @@ use crate::{
     },
     control_file_transfer::chunk_payload_bytes,
     control_invocation::{send_control_lines_for_invocation, ControlInvocation},
-    control_iroh::{BulkDial, PathObservation, RelayBracket, RelayReading},
+    control_iroh::{AddressSource, BulkDial, PathObservation, RelayBracket, RelayReading},
 };
 
 /// 一行请求 → 一行结构化回执。
@@ -72,6 +72,14 @@ pub(crate) trait LineExchange {
     /// `None` = 这条链路上没有 relay 跳 (能力声明已经是 `path_aware=false`), 判定不适用;
     /// 有 relay 跳的传输**必须**给观测, 给不出就是 `unknown` 并 fail-closed —— 两者不能混。
     fn observe_path(&self) -> Option<PathObservation> {
+        None
+    }
+
+    /// 这条链路承载文件的那条连接, 它的直连地址是哪条探测给的 (`forward` / `reverse`)。
+    ///
+    /// `None` = 这条传输没有这个维度 (TCP / WebSocket / Zenoh) 或还没读到; 有 iroh 准入 lane 的
+    /// 出口必须给, 否则回执里的 `address_source` 会退化成"读不出"。 (RAI-1205)
+    fn address_source(&self) -> Option<AddressSource> {
         None
     }
 }
@@ -975,6 +983,10 @@ impl LineExchange for IrohExchange<'_> {
         Some(self.lane.borrow().observe())
     }
 
+    fn address_source(&self) -> Option<AddressSource> {
+        Some(self.lane.borrow().address_source())
+    }
+
     /// 上传方向的块大小: 单帧必须远小于流窗口 (见 `IROH_CHUNK_PAYLOAD_BYTES`)。
     ///
     /// 下载方向不吃这个值 —— `run_get_inner` 自己按响应预算切 (36 KiB)。
@@ -1026,6 +1038,8 @@ pub(crate) struct UploadReport {
     final_path: Option<PathClass>,
     route_events: Vec<Value>,
     pub(crate) live_events: bool,
+    /// 承载文件的那条连接, 它的直连地址是哪条探测给的。`None` = 没读到 (不是"没有")。
+    address_source: Option<AddressSource>,
     relay_used: bool,
     path_uncertain: bool,
     confirmed_offset: u64,
@@ -1047,12 +1061,14 @@ impl UploadReport {
                 "transfer_id": self.transfer_id,
                 "from": previous.as_str(),
                 "to": attempt.path.as_str(),
+                "address_source": attempt.address_source.as_str(),
                 "offset": attempt.offset - attempt.bytes,
             }));
         }
         self.final_path = Some(attempt.path);
         self.relay_used |= attempt.path == PathClass::Relay;
         self.path_uncertain |= attempt.path == PathClass::Unknown;
+        self.address_source = Some(attempt.address_source);
     }
 
     fn relay_used(&self) -> Option<bool> {
@@ -1083,6 +1099,7 @@ impl UploadReport {
                 "upload_policy": self.policy,
                 "initial_path": initial,
                 "final_path": final_path,
+                "address_source": self.address_source.map(AddressSource::as_str),
                 "route_events": self.route_events,
                 "relay_used": self.relay_used(),
                 "confirmed_offset": self.confirmed_offset,
@@ -1094,9 +1111,10 @@ impl UploadReport {
             .to_string();
         }
         format!(
-            "put {state} transfer_id={} upload_policy={} initial_path={initial} final_path={final_path} relay_used={}",
+            "put {state} transfer_id={} upload_policy={} initial_path={initial} final_path={final_path} address_source={} relay_used={}",
             self.transfer_id.as_deref().unwrap_or("unknown"),
             self.policy.map_or("unknown", UploadPolicy::as_str),
+            self.address_source.map_or("unknown", AddressSource::as_str),
             self.relay_used().map_or("unknown", |used| if used { "true" } else { "false" }),
         )
     }
@@ -1108,6 +1126,7 @@ struct UploadAttempt {
     source: Option<(u64, String)>,
     policy: UploadPolicy,
     path: PathClass,
+    address_source: AddressSource,
     offset: u64,
     bytes: u64,
     unconfirmed_chunk: bool,
@@ -1115,11 +1134,19 @@ struct UploadAttempt {
     can_fallback: bool,
 }
 
-fn upload_event(event: &str, transfer_id: &str, path: PathClass, confirmed_offset: u64) {
+fn upload_event(
+    event: &str,
+    transfer_id: &str,
+    path: PathClass,
+    address_source: Option<AddressSource>,
+    confirmed_offset: u64,
+) {
     use std::io::Write;
     let event = serde_json::json!({
         "schema": "rdog.iroh-upload-event.v1", "event": event, "transfer_id": transfer_id,
-        "path": path.as_str(), "confirmed_offset": confirmed_offset,
+        "path": path.as_str(),
+        "address_source": address_source.map(AddressSource::as_str),
+        "confirmed_offset": confirmed_offset,
     });
     let mut stderr = std::io::stderr().lock();
     let _ = writeln!(stderr, "{event}").and_then(|_| stderr.flush());
@@ -1243,10 +1270,12 @@ pub(crate) fn run_iroh_bulk(
                 *restart = false;
             }
             if report.live_events {
+                // 还没搬字节: 这一行只说"准备换路", 地址来源此刻读不出, 不许填成 relay。
                 upload_event(
                     "fallback_attempt",
                     report.transfer_id.as_deref().unwrap(),
                     PathClass::Relay,
+                    None,
                     report.confirmed_offset,
                 );
             }
@@ -1378,6 +1407,7 @@ fn run_iroh_bulk_once(
             UploadPolicy::DirectOnly
         };
         let data_path = lane.data_path();
+        let address_source = lane.address_source();
         let (issuer, peer) = lane.parties();
         let exchange_peer = IrohExchange::new(lane, chunk_ack_timeout_ms);
         let mut recorder = BulkPathRecorder::new(
@@ -1424,6 +1454,7 @@ fn run_iroh_bulk_once(
             source: recorder.upload_source.clone(),
             policy,
             path: data_path,
+            address_source,
             offset: recorder.confirmed_offset,
             bytes: recorder.bulk_bytes,
             unconfirmed_chunk: recorder.unconfirmed_chunk,
@@ -1812,7 +1843,13 @@ fn run_put_inner(
                 } else {
                     "route"
                 };
-                upload_event(event, &transfer_id, path, offset);
+                upload_event(
+                    event,
+                    &transfer_id,
+                    path,
+                    exchange_peer.address_source(),
+                    offset,
+                );
             }
         }
         if offset >= next_report || offset >= size {

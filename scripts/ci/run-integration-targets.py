@@ -45,6 +45,7 @@ ALL_OS = ("ubuntu-latest", "macos-latest", "windows-latest")
 CLASSIFICATION: dict[str, str] = {
     "connect_modes": "unix",
     "iroh_bulk_abort_resume": "unix",
+    "iroh_reverse_upload": "unix",
     "control_lanes": "unix",
     "control_mode": "unix",
     "control_pty": "unix",
