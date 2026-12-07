@@ -9,6 +9,7 @@
 //! isolation matrix exercises the same types.
 
 use super::{DENIED, DENIED_CODE};
+use crate::bulk_path::UploadPolicy;
 use iroh::{EndpointId, Signature};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -111,6 +112,8 @@ pub(crate) struct Policy {
     pub(crate) revoked: BTreeSet<EndpointId>,
     #[serde(default)]
     pub(crate) terminate: BTreeSet<EndpointId>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub(crate) bulk_relay: BTreeSet<EndpointId>,
     /// Who each admitted party is: a note and when it was registered. The
     /// admission decision itself only reads the three sets above.
     #[serde(default)]
@@ -357,6 +360,26 @@ impl Admission {
             return Err(Rejection::Denied);
         }
         Ok(())
+    }
+
+    pub(crate) fn upload_policy(
+        &self,
+        peer: EndpointId,
+        lease: &str,
+        now_ms: u64,
+        requested: UploadPolicy,
+    ) -> AdmissionResult<UploadPolicy> {
+        self.active(peer, lease, now_ms)?;
+        let policy = self.policy().map_err(|_| Rejection::Denied)?;
+        if self.durability_unconfirmed || policy.terminate.contains(&peer) {
+            return Err(Rejection::Denied);
+        }
+        let limit = if policy.allow.contains(&peer) && policy.bulk_relay.contains(&peer) {
+            UploadPolicy::Auto
+        } else {
+            UploadPolicy::DirectOnly
+        };
+        Ok(requested.narrow(limit))
     }
 
     pub(crate) fn renew(

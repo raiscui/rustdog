@@ -12,6 +12,9 @@ use std::{
 /// 成功或错误 response 绕过统一边界把巨型文本直接送进 agent context。
 pub(crate) const CONTROL_RESPONSE_MAX_BYTES: usize = 48 * 1024;
 pub(crate) const CONTROL_RESPONSE_MAX_LINES: usize = 2_000;
+/// 回执超出 [`CONTROL_RESPONSE_MAX_BYTES`] 时被换成的错误码。它是**替换**, 不是对端的判定:
+/// 读它的人只能得出"这份答案丢了", 不能得出"这条请求被拒了"。
+pub(crate) const OUTPUT_BUDGET_EXCEEDED: &str = "output_budget_exceeded";
 
 /// 控制面向外发送的统一 frame。
 ///
@@ -216,7 +219,7 @@ fn bound_response_line_with_limits(line: &str, max_bytes: usize, max_lines: usiz
     let artifact_id = format!("sha256:{digest:x}");
     let value = serde_json::json!({
         "ok": false,
-        "error_code": "output_budget_exceeded",
+        "error_code": OUTPUT_BUDGET_EXCEEDED,
         "error_message": "control response 超出统一 model-visible 输出预算",
         "output": {
             "preview": preview,

@@ -96,6 +96,50 @@ impl PathClass {
     }
 }
 
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize, clap::ValueEnum,
+)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum UploadPolicy {
+    Auto,
+    #[value(name = "direct_only")]
+    DirectOnly,
+}
+
+impl UploadPolicy {
+    pub(crate) fn narrow(self, limit: Self) -> Self {
+        match (self, limit) {
+            (Self::Auto, Self::Auto) => Self::Auto,
+            _ => Self::DirectOnly,
+        }
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::DirectOnly => "direct_only",
+        }
+    }
+}
+
+pub(crate) const IROH_UPLOAD_ROUTE_UNAVAILABLE: &str = "iroh_upload_route_unavailable";
+
+pub(crate) fn decide_upload(
+    capability: PathCapability,
+    path: PathClass,
+    established_direct: bool,
+    policy: UploadPolicy,
+) -> BulkDecision {
+    match (policy, path) {
+        (UploadPolicy::Auto, PathClass::Relay | PathClass::Unknown)
+            if capability.path_aware && capability.bulk_path_checked_per_chunk =>
+        {
+            BulkDecision::Allowed
+        }
+        _ => decide(capability, path, established_direct),
+    }
+}
+
 /// 门禁结论。`Refused` 带的是 §2.2 稳定码总表里登记过的码。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BulkDecision {

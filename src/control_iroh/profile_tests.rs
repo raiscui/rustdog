@@ -134,7 +134,7 @@ fn routable_profile_opens_directory_relay_and_bind() {
         ),
     );
     let parsed: ClientConfig = profile(&client).expect("routable client profile parses");
-    assert!(matches!(parsed.path, Route::Direct));
+    assert!(matches!(parsed.path, Some(Route::Direct)));
     assert_eq!(parsed.bind, Some("10.22.0.2:0".parse().unwrap()));
     let dial = parsed
         .directory
@@ -230,7 +230,7 @@ fn auto_path_is_available_for_interactive_fallback() {
     );
     let parsed: ClientConfig = profile(&client).expect("auto path profile parses");
     assert!(
-        matches!(parsed.path, Route::Auto),
+        matches!(parsed.path, Some(Route::Auto)),
         "an interactive session must be able to fall back to the relay"
     );
     println!("auto path profile parses for interactive relay fallback");
@@ -297,9 +297,14 @@ fn direct_probe_profile_cannot_reach_the_bulk_or_pty_dialer() {
         ),
     );
     assert_eq!(
-        with_bulk_lane(&path, "lab/daemon", true, |_| ())
-            .unwrap_err()
-            .to_string(),
+        with_bulk_lane(
+            &path,
+            "lab/daemon",
+            BulkDial::Upload(UploadPolicy::Auto),
+            |_| ()
+        )
+        .unwrap_err()
+        .to_string(),
         "iroh probe_direct_via_relay is only supported for @ping",
     );
     let err = run_pty_control(

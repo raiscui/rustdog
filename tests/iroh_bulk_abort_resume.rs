@@ -260,6 +260,475 @@ impl Drop for Harness {
     }
 }
 
+fn allow_auto_upload(harness: &Harness) {
+    let policy_path = harness.home.join("policy.json");
+    let mut policy = read_json(&policy_path);
+    policy["bulk_relay"] = policy["allow"].clone();
+    std::fs::write(&policy_path, policy.to_string()).unwrap();
+
+    let client_path = Path::new(&harness.client);
+    let mut profile = read_json(client_path);
+    profile.as_object_mut().unwrap().remove("path");
+    std::fs::write(client_path, profile.to_string()).unwrap();
+}
+
+#[test]
+fn negotiated_upload_prefers_direct() {
+    use sha2::{Digest, Sha256};
+    let harness = Harness::start("auto-direct", 65_536);
+    allow_auto_upload(&harness);
+    let output = harness
+        .put(&harness.source())
+        .arg("--upload-json")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let receipt: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(receipt["state"], "committed");
+    assert_eq!(receipt["upload_policy"], "auto");
+    assert_eq!(receipt["initial_path"], "direct");
+    assert_eq!(receipt["final_path"], "direct");
+    assert_eq!(receipt["relay_used"], false);
+    assert_eq!(receipt["route_events"], serde_json::json!([]));
+    assert_eq!(receipt["bytes"], harness.payload.len());
+    assert_eq!(
+        receipt["sha256"],
+        format!("{:x}", Sha256::digest(&harness.payload))
+    );
+    assert_eq!(std::fs::read(&harness.remote).unwrap(), harness.payload);
+}
+
+struct LookupFixture {
+    runtime: tokio::runtime::Runtime,
+    endpoint: iroh::Endpoint,
+}
+
+impl LookupFixture {
+    fn install(harness: &Harness, direct: SocketAddr, relay_available: bool) -> Self {
+        use iroh::{endpoint::presets, Endpoint, EndpointAddr, SecretKey, TransportAddr};
+
+        let path = Path::new(&harness.client);
+        let mut profile = read_json(path);
+        let client_key: [u8; 32] = std::fs::read(harness.home.join("client.key"))
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let daemon_key: [u8; 32] = std::fs::read(harness.home.join("daemon.key"))
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let mut candidates = vec![TransportAddr::Ip(direct)];
+        if relay_available {
+            candidates.push(TransportAddr::Relay(
+                profile["relay"]["url"].as_str().unwrap().parse().unwrap(),
+            ));
+        }
+        let target =
+            EndpointAddr::from_parts(SecretKey::from_bytes(&daemon_key).public(), candidates);
+        let client = SecretKey::from_bytes(&client_key).public();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let bind = SocketAddr::new(direct.ip(), 0);
+        if direct.is_ipv6() {
+            profile["routable"] = true.into();
+            profile["bind"] = bind.to_string().into();
+        }
+        let endpoint = runtime.block_on(async {
+            Endpoint::builder(presets::Minimal)
+                .secret_key(SecretKey::generate())
+                .clear_ip_transports()
+                .clear_address_lookup()
+                .relay_mode(iroh::RelayMode::Disabled)
+                .alpns(vec![b"rdog/iroh-directory/1".to_vec()])
+                .bind_addr(bind)
+                .unwrap()
+                .bind()
+                .await
+                .unwrap()
+        });
+        let directory = endpoint.clone();
+        runtime.spawn(async move {
+            while let Some(incoming) = directory.accept().await {
+                let conn = incoming.await.unwrap();
+                let (mut send, mut read) = conn.accept_bi().await.unwrap();
+                let lookup: serde_json::Value =
+                    serde_json::from_slice(&read.read_to_end(2048).await.unwrap()).unwrap();
+                assert_eq!(conn.remote_id(), client);
+                assert_eq!(lookup, serde_json::json!({"op": "lookup", "name": TARGET}));
+                send.write_all(
+                    &serde_json::to_vec(&serde_json::json!({"status": "found", "addr": target}))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+                send.finish().unwrap();
+                let _ = send.stopped().await;
+            }
+        });
+        profile["directory"] = serde_json::json!({
+            "id": endpoint.id(),
+            "addr": endpoint.addr().ip_addrs().next().unwrap(),
+        });
+        profile["direct_connect_timeout_ms"] = 1_000.into();
+        std::fs::write(path, profile.to_string()).unwrap();
+        Self { runtime, endpoint }
+    }
+}
+
+impl Drop for LookupFixture {
+    fn drop(&mut self) {
+        self.runtime.block_on(self.endpoint.close());
+    }
+}
+
+struct DirectProxy {
+    addr: SocketAddr,
+    forward: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl DirectProxy {
+    fn new(receiver: SocketAddr) -> Self {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+        let upstream = std::net::UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+        let downstream = std::net::UdpSocket::bind(("::1", 0)).unwrap();
+        upstream.set_nonblocking(true).unwrap();
+        downstream.set_nonblocking(true).unwrap();
+        let addr = downstream.local_addr().unwrap();
+        let forward = Arc::new(AtomicBool::new(true));
+        let active = forward.clone();
+        let thread = std::thread::spawn(move || {
+            let mut packet = vec![0; 65_536];
+            let mut client = None;
+            while active.load(Ordering::Relaxed) {
+                let mut busy = false;
+                if let Ok((size, from)) = downstream.recv_from(&mut packet) {
+                    client = Some(from);
+                    upstream.send_to(&packet[..size], receiver).unwrap();
+                    busy = true;
+                }
+                if let Ok((size, from)) = upstream.recv_from(&mut packet) {
+                    if let Some(to) = client.filter(|_| from == receiver) {
+                        downstream.send_to(&packet[..size], to).unwrap();
+                    }
+                    busy = true;
+                }
+                if !busy {
+                    std::thread::sleep(Duration::from_micros(200));
+                }
+            }
+        });
+        Self {
+            addr,
+            forward,
+            thread: Some(thread),
+        }
+    }
+
+    fn cut(&mut self) {
+        self.forward
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            thread.join().unwrap();
+        }
+    }
+}
+
+impl Drop for DirectProxy {
+    fn drop(&mut self) {
+        self.cut();
+    }
+}
+
+fn changed_policy(harness: &Harness, change: impl FnOnce(&mut serde_json::Value)) {
+    let path = harness.home.join("policy.json");
+    let mut policy = read_json(&path);
+    change(&mut policy);
+    let staged = path.with_extension("new");
+    std::fs::write(&staged, policy.to_string()).unwrap();
+    std::fs::rename(staged, path).unwrap();
+}
+
+fn observe_put(
+    mut command: Command,
+    mut on_event: impl FnMut(serde_json::Value),
+) -> (std::process::Output, Duration) {
+    use std::io::{BufRead, BufReader};
+    let started = Instant::now();
+    let mut child = command.spawn().unwrap();
+    let stderr = BufReader::new(child.stderr.take().unwrap());
+    let mut messages = String::new();
+    for line in stderr.lines() {
+        let line = line.unwrap();
+        messages.push_str(&line);
+        messages.push('\n');
+        if let Ok(event) = serde_json::from_str::<serde_json::Value>(&line) {
+            if event["schema"] == "rdog.iroh-upload-event.v1" {
+                on_event(event);
+            }
+        }
+    }
+    let mut output = child.wait_with_output().unwrap();
+    output.stderr = messages.into_bytes();
+    let duration = started.elapsed();
+    eprintln!("upload total {} ms", duration.as_millis());
+    (output, duration)
+}
+
+fn assert_upload_receipt(harness: &Harness, output: &std::process::Output) -> serde_json::Value {
+    use sha2::{Digest, Sha256};
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let receipt: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(receipt["state"], "committed");
+    assert_eq!(receipt["upload_policy"], "auto");
+    assert_eq!(receipt["confirmed_offset"], harness.payload.len());
+    assert_eq!(receipt["bytes"], harness.payload.len());
+    assert_eq!(
+        receipt["sha256"],
+        format!("{:x}", Sha256::digest(&harness.payload))
+    );
+    assert_eq!(std::fs::read(&harness.remote).unwrap(), harness.payload);
+    let transfer_id = receipt["transfer_id"].as_str().unwrap();
+    let log = std::fs::read_to_string(&harness.daemon_log).unwrap();
+    assert_eq!(
+        log.matches(&format!(
+            "iroh bulk ack verb=@file-end transfer_id={transfer_id} failed=false"
+        ))
+        .count(),
+        1
+    );
+    receipt
+}
+
+#[test]
+fn negotiated_upload_uses_relay_after_one_direct_budget() {
+    let harness = Harness::start("auto-relay", 65_536);
+    allow_auto_upload(&harness);
+    let unreachable = std::net::UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+    let _directory = LookupFixture::install(&harness, unreachable.local_addr().unwrap(), true);
+    let mut command = harness.put(&harness.source());
+    command.arg("--upload-json").env("RDOG_LOG_LEVEL", "info");
+    let (output, _) = observe_put(command, |_| {});
+    let receipt = assert_upload_receipt(&harness, &output);
+    assert_eq!(receipt["initial_path"], "relay");
+    assert_eq!(receipt["final_path"], "relay");
+    assert_eq!(receipt["relay_used"], true);
+    assert_eq!(receipt["route_events"], serde_json::json!([]));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        stderr.matches("iroh_path=direct unavailable").count(),
+        1,
+        "{stderr}"
+    );
+}
+
+#[test]
+fn negotiated_upload_switches_after_confirmed_bytes_and_rechecks_revocation() {
+    for mode in ["auto-switch", "auto-revoked", "direct-only-cut"] {
+        let revoke = mode == "auto-revoked";
+        let strict = mode == "direct-only-cut";
+        let harness = Harness::start(mode, 4 * 1024 * 1024);
+        allow_auto_upload(&harness);
+        std::fs::write(
+            harness.home.join("rdog.toml"),
+            "[file_transfer]\nchunk_ack_timeout_ms = 1500\n",
+        )
+        .unwrap();
+        let log = std::fs::read_to_string(harness.home.join("rendezvous.log")).unwrap();
+        let receiver = log
+            .lines()
+            .find_map(|line| {
+                line.split_once("candidates=")?
+                    .1
+                    .split(',')
+                    .next()?
+                    .trim()
+                    .parse::<SocketAddr>()
+                    .ok()
+            })
+            .unwrap();
+        let mut direct = DirectProxy::new(receiver);
+        let _directory = LookupFixture::install(&harness, direct.addr, true);
+        let mut command = harness.put(&harness.source());
+        command.arg("--upload-json").env("RDOG_LOG_LEVEL", "info");
+        if strict {
+            command.args(["--upload-policy", "direct_only"]);
+        }
+        let mut events = Vec::new();
+        let split = harness.payload.len() / 2;
+        let write_tail = |bytes: &[u8]| {
+            use std::io::{Seek, SeekFrom, Write};
+            let mut source = std::fs::OpenOptions::new()
+                .write(true)
+                .open(harness.source())
+                .unwrap();
+            source.seek(SeekFrom::Start(split as u64)).unwrap();
+            source.write_all(bytes).unwrap();
+        };
+        let (output, _) = observe_put(command, |event| {
+            match event["event"].as_str().unwrap() {
+                "route" => {
+                    assert_eq!(event["path"], "direct");
+                    assert!(
+                        (1..split as u64).contains(&event["confirmed_offset"].as_u64().unwrap())
+                    );
+                    if revoke {
+                        changed_policy(&harness, |policy| {
+                            policy["revoked"] = policy["allow"].clone();
+                            policy["terminate"] = policy["allow"].clone();
+                        });
+                    } else if !strict {
+                        write_tail(&vec![0; harness.payload.len() - split]);
+                    }
+                    direct.cut();
+                }
+                "route_change" => {
+                    assert!(!revoke && !strict);
+                    assert_eq!(event["path"], "relay");
+                    assert!(event["confirmed_offset"].as_u64().unwrap() < split as u64);
+                    write_tail(&harness.payload[split..]);
+                }
+                "fallback_attempt" => assert_eq!(event["path"], "relay"),
+                other => panic!("unexpected event {other}"),
+            }
+            events.push(event);
+        });
+        let confirmed = events[0]["confirmed_offset"].as_u64().unwrap();
+        if revoke || strict {
+            assert!(!output.status.success());
+            let receipt: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(receipt["state"], "failed");
+            assert_eq!(receipt["relay_used"], false);
+            assert_eq!(receipt["final_path"], "direct");
+            if revoke {
+                assert!(
+                    receipt["error"]
+                        .as_str()
+                        .unwrap()
+                        .contains("iroh_target_denied"),
+                    "{receipt}"
+                );
+            } else {
+                assert_eq!(receipt["upload_policy"], "direct_only");
+                assert!(!String::from_utf8_lossy(&output.stderr).contains("iroh_path=relay"));
+            }
+            assert!(!harness.remote.exists());
+            assert!(staged_bytes(&harness.home) >= confirmed);
+        } else {
+            let receipt = assert_upload_receipt(&harness, &output);
+            assert_eq!(receipt["initial_path"], "direct");
+            assert_eq!(receipt["final_path"], "relay");
+            assert_eq!(receipt["relay_used"], true);
+            assert_eq!(receipt["resume_honored"], true);
+            let kinds: Vec<_> = events
+                .iter()
+                .map(|e| e["event"].as_str().unwrap())
+                .collect();
+            assert_eq!(kinds, ["route", "fallback_attempt", "route_change"]);
+            assert!(events
+                .iter()
+                .all(|e| e["transfer_id"] == receipt["transfer_id"]));
+            assert!(
+                events[2]["confirmed_offset"].as_u64() > events[1]["confirmed_offset"].as_u64()
+            );
+            let [event] = receipt["route_events"].as_array().unwrap().as_slice() else {
+                panic!("{receipt}")
+            };
+            assert_eq!(event["transfer_id"], receipt["transfer_id"]);
+            assert_eq!(event["from"], "direct");
+            assert_eq!(event["to"], "relay");
+            assert!(event["offset"].as_u64().unwrap() >= confirmed);
+        }
+    }
+}
+
+#[test]
+fn strict_uploads_never_send_a_chunk_over_relay() {
+    for constraint in ["request", "legacy_profile", "receiver"] {
+        let harness = Harness::start(constraint, 65_536);
+        allow_auto_upload(&harness);
+        if constraint == "receiver" {
+            changed_policy(&harness, |policy| {
+                policy["bulk_relay"] = serde_json::json!([])
+            });
+        }
+        let unreachable = std::net::UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+        let _directory = LookupFixture::install(&harness, unreachable.local_addr().unwrap(), true);
+        if constraint == "legacy_profile" {
+            let path = Path::new(&harness.client);
+            let mut profile = read_json(path);
+            profile["path"] = "direct".into();
+            std::fs::write(path, profile.to_string()).unwrap();
+        }
+        let mut command = harness.put(&harness.source());
+        command.arg("--upload-json");
+        if constraint != "receiver" {
+            command.args([
+                "--upload-policy",
+                if constraint == "request" {
+                    "direct_only"
+                } else {
+                    "auto"
+                },
+            ]);
+        }
+        let output = command.output().unwrap();
+        assert!(!output.status.success());
+        let receipt: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(receipt["state"], "failed");
+        assert_eq!(receipt["relay_used"], serde_json::Value::Null);
+        assert_eq!(receipt["initial_path"], "unknown");
+        assert!(
+            receipt["error"]
+                .as_str()
+                .unwrap()
+                .contains("iroh_direct_path_unavailable"),
+            "{receipt}"
+        );
+        assert_no_output_files(&harness);
+        let log = std::fs::read_to_string(&harness.daemon_log).unwrap();
+        assert!(
+            wire_verbs(&log).iter().all(|verb| !verb.starts_with('@')),
+            "{log}"
+        );
+    }
+}
+
+#[test]
+fn auto_reports_when_neither_route_is_available() {
+    let harness = Harness::start("auto-unavailable", 65_536);
+    allow_auto_upload(&harness);
+    let unreachable = std::net::UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+    let _directory = LookupFixture::install(&harness, unreachable.local_addr().unwrap(), false);
+    let output = harness
+        .put(&harness.source())
+        .arg("--upload-json")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let receipt: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(receipt["state"], "failed");
+    assert_eq!(receipt["relay_used"], serde_json::Value::Null);
+    assert!(
+        receipt["error"]
+            .as_str()
+            .unwrap()
+            .contains("iroh_upload_route_unavailable"),
+        "{receipt}"
+    );
+    assert_no_output_files(&harness);
+}
+
 fn force_client_relay(harness: &Harness) {
     let mut profile = read_json(Path::new(&harness.client));
     profile["path"] = serde_json::json!("relay");

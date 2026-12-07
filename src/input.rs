@@ -191,6 +191,14 @@ pub enum Command {
         #[clap(long = "restart", requires = "put")]
         restart: bool,
 
+        /// Iroh 上传路径策略。`auto` 优先直连, 仅在双方协商和授权允许时使用 relay。
+        #[clap(long, value_enum, requires = "put")]
+        upload_policy: Option<crate::bulk_path::UploadPolicy>,
+
+        /// Iroh 上传在 stdout 输出一行 JSON 回执。
+        #[clap(long, requires = "put")]
+        upload_json: bool,
+
         /// 把本次尝试的本端 `rdog.bulk-path.v1` 证据快照写到这个文件
         /// (另一端有它自己的一半, 由验收工具 join)。
         ///

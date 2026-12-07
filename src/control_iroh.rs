@@ -30,7 +30,7 @@ use tokio::{
 };
 
 use crate::{
-    bulk_path::{BulkDecision, PathCapability, PathClass},
+    bulk_path::{BulkDecision, PathCapability, PathClass, UploadPolicy},
     control_core::execute_ping,
     control_protocol::{parse_control_line, ControlCommand, ControlParseResult, ControlRequest},
     control_session::ControlPeerSession,
@@ -301,7 +301,7 @@ struct ClientConfig {
     key_file: PathBuf,
     directory: Directory,
     relay: Relay,
-    path: Route,
+    path: Option<Route>,
     #[serde(default)]
     probe_direct_via_relay: bool,
     #[serde(default)]
@@ -329,6 +329,10 @@ impl DaemonConfig {
 }
 
 impl ClientConfig {
+    fn path(&self) -> Result<Route> {
+        self.path.ok_or_else(|| "iroh profile requires path".into())
+    }
+
     fn direct_connect_budget(&self) -> Result<Duration> {
         let budget = self
             .direct_connect_timeout_ms
@@ -780,9 +784,13 @@ impl PathObservation {
 
 impl PathSampler<'_> {
     fn sample(&self) -> PathClass {
+        self.sample_with_attempts(PATH_SAMPLE_ATTEMPTS)
+    }
+
+    fn sample_with_attempts(&self, attempts: usize) -> PathClass {
         match self {
             Self::Lane { conn, routable } => {
-                for attempt in 0..PATH_SAMPLE_ATTEMPTS {
+                for attempt in 0..attempts {
                     if let Ok(observed) = route(conn, *routable) {
                         match observed {
                             Route::Direct => return PathClass::Direct,
@@ -791,7 +799,7 @@ impl PathSampler<'_> {
                             Route::Auto => break,
                         }
                     }
-                    if attempt + 1 < PATH_SAMPLE_ATTEMPTS {
+                    if attempt + 1 < attempts {
                         std::thread::sleep(PATH_SAMPLE_STEP);
                     }
                 }
@@ -909,7 +917,23 @@ impl BulkPathGate {
     /// open **无条件**把这条传输复位: 同 id 的幂等重试是**新的一次尝试**, 继承上一次的
     /// "曾直连"会把 `unavailable` 误判成 `lost`。判定为拒时把条目移掉 —— 一次失败的尝试
     /// 不该留下可供下一次继承的状态。
-    fn admit(&mut self, step: BulkStep, attempt: Option<&str>, observed: PathClass) -> BulkDecision {
+    #[cfg(test)]
+    fn admit(
+        &mut self,
+        step: BulkStep,
+        attempt: Option<&str>,
+        observed: PathClass,
+    ) -> BulkDecision {
+        self.admit_with_policy(step, attempt, observed, UploadPolicy::DirectOnly)
+    }
+
+    fn admit_with_policy(
+        &mut self,
+        step: BulkStep,
+        attempt: Option<&str>,
+        observed: PathClass,
+        policy: UploadPolicy,
+    ) -> BulkDecision {
         let mut seen = match (step, attempt) {
             (BulkStep::Open, Some(id)) => {
                 self.attempts.insert(id.to_owned(), false);
@@ -926,7 +950,7 @@ impl BulkPathGate {
         if let Some(id) = attempt {
             self.attempts.insert(id.to_owned(), seen);
         }
-        let decision = crate::bulk_path::decide(self.capability, observed, seen);
+        let decision = crate::bulk_path::decide_upload(self.capability, observed, seen, policy);
         if decision != BulkDecision::Allowed {
             if let Some(id) = attempt {
                 self.attempts.remove(id);
@@ -947,25 +971,29 @@ impl BulkPathGate {
 fn gate_bulk(
     gate: &mut BulkPathGate,
     sampler: &PathSampler,
-    command: &ControlCommand,
+    verb: Option<&crate::control_core::FileTransferVerb<'_>>,
+    transfer_id: Option<&str>,
+    upload: Option<&UploadAdmission>,
 ) -> GateVerdict {
     use crate::control_core::FileTransferVerb;
 
-    let (step, transfer_id) = match crate::control_core::file_transfer_verb(command) {
-        Some(FileTransferVerb::PutFile(payload))
-        | Some(FileTransferVerb::GetFile(payload)) => {
-            (BulkStep::Open, payload_transfer_id(payload))
+    let step = match verb {
+        Some(FileTransferVerb::PutFile(_) | FileTransferVerb::GetFile(_)) => BulkStep::Open,
+        Some(FileTransferVerb::Chunk(_) | FileTransferVerb::End(_) | FileTransferVerb::Read(_)) => {
+            BulkStep::Continue
         }
-        Some(
-            FileTransferVerb::Chunk(payload)
-            | FileTransferVerb::End(payload)
-            | FileTransferVerb::Read(payload),
-        ) => (BulkStep::Continue, payload_transfer_id(payload)),
-        // 这两个动词不搬字节 (也不进括号), `None` 的动词同理由执行器兜。
         _ => return GateVerdict::Ungated,
     };
-    let observed = sampler.sample();
-    let decision = gate.admit(step, transfer_id.as_deref(), observed);
+    let policy = match upload {
+        Some(upload) if upload.allows(verb, transfer_id) => upload.policy,
+        _ => UploadPolicy::DirectOnly,
+    };
+    let observed = if policy == UploadPolicy::Auto {
+        sampler.sample_with_attempts(1)
+    } else {
+        sampler.sample()
+    };
+    let decision = gate.admit_with_policy(step, transfer_id, observed, policy);
     GateVerdict::Gated {
         observed,
         refusal: match decision {
@@ -1189,6 +1217,7 @@ fn serve_bulk_request(
     sampler: &PathSampler,
     gate: &mut BulkPathGate,
     evidence: &mut DaemonPathEvidence,
+    upload: Option<&mut UploadAdmission>,
 ) -> io::Result<()> {
     use crate::control_core::FileTransferVerb;
 
@@ -1212,7 +1241,13 @@ fn serve_bulk_request(
         }
     }
 
-    match gate_bulk(gate, sampler, command) {
+    match gate_bulk(
+        gate,
+        sampler,
+        verb.as_ref(),
+        transfer_id.as_deref(),
+        upload.as_deref(),
+    ) {
         GateVerdict::Gated {
             observed,
             refusal: None,
@@ -1257,6 +1292,16 @@ fn serve_bulk_request(
         .as_ref()
         .map(|value| value.get("error").is_some() || value.get("code").is_some())
         .unwrap_or(true);
+
+    if let Some(upload) =
+        upload.filter(|upload| Some(upload.transfer_id.as_str()) == transfer_id.as_deref())
+    {
+        match verb {
+            Some(FileTransferVerb::PutFile(_)) => upload.opened = !failed,
+            Some(FileTransferVerb::End(_) | FileTransferVerb::Cancel(_)) => upload.opened = false,
+            _ => {}
+        }
+    }
 
     let mut terminal: Option<serde_json::Value> = None;
     if let (Some(verb), Some(id)) = (verb.as_ref(), transfer_id.as_deref()) {
@@ -2343,7 +2388,8 @@ pub(crate) fn run_control(path: &Path, name: &str, line: &str) -> Result<()> {
     let cfg: ClientConfig = profile(path)?;
     cfg.check_frame_budget()?;
     let direct_budget = cfg.direct_connect_budget()?;
-    if cfg.probe_direct_via_relay && (!cfg.routable || cfg.path != Route::Direct) {
+    cfg.path()?;
+    if cfg.probe_direct_via_relay && (!cfg.routable || cfg.path()? != Route::Direct) {
         return Err("iroh probe_direct_via_relay requires routable mode and path=direct".into());
     }
     let key = identity(&cfg.key_file)?;
@@ -2365,7 +2411,7 @@ pub(crate) fn run_control(path: &Path, name: &str, line: &str) -> Result<()> {
             return Ok(());
         }
         let (data, conn, actual, _relay_lock) =
-            connect_with_path(&key, Some(bind), &addr, &cfg, direct_budget).await?;
+            connect_with_path(&key, Some(bind), &addr, &cfg, direct_budget, false).await?;
         log::info!("iroh_path={}", actual.label());
         let reply = exchange_ping(&conn, &cfg, line, request.request_id).await;
         publish_ping_and_close(data, reply, |reply| println!("{reply}"))
@@ -2464,8 +2510,47 @@ fn utc_ms() -> u64 {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Handshake {
-    Admit { grant: admission::SignedGrant },
-    Renew { grant: admission::SignedGrant },
+    Admit {
+        grant: admission::SignedGrant,
+    },
+    Renew {
+        grant: admission::SignedGrant,
+    },
+    BulkUploadV1 {
+        transfer_id: String,
+        policy: UploadPolicy,
+    },
+}
+
+#[derive(Deserialize, Serialize)]
+struct UploadAgreement {
+    kind: String,
+    transfer_id: String,
+    policy: UploadPolicy,
+}
+
+const BULK_UPLOAD_V1: &str = "rdog.bulk-upload.v1";
+
+struct UploadAdmission {
+    transfer_id: String,
+    policy: UploadPolicy,
+    opened: bool,
+}
+
+impl UploadAdmission {
+    fn allows(
+        &self,
+        verb: Option<&crate::control_core::FileTransferVerb<'_>>,
+        id: Option<&str>,
+    ) -> bool {
+        use crate::control_core::FileTransferVerb;
+        id == Some(self.transfer_id.as_str())
+            && match verb {
+                Some(FileTransferVerb::PutFile(_)) => !self.opened,
+                Some(FileTransferVerb::Chunk(_) | FileTransferVerb::End(_)) => self.opened,
+                _ => false,
+            }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -2714,6 +2799,7 @@ fn serve_lane(
     evidence: &mut DaemonPathEvidence,
 ) -> io::Result<()> {
     let subject = peer.to_string();
+    let mut upload: Option<UploadAdmission> = None;
     loop {
         let Some(line) = transport.read_message()? else {
             // 对端把写半边关了。debug 级: 正常收尾也会走到这里, 默认输出里不该多一行。
@@ -2741,6 +2827,35 @@ fn serve_lane(
                         Err(rejection) => {
                             let (code, reason) = rejection.code_reason();
                             log::info!("iroh lease renewal refused code={code} reason={reason}");
+                        }
+                    }
+                }
+                Ok(Handshake::BulkUploadV1 {
+                    transfer_id,
+                    policy,
+                }) if upload.is_none() && !transfer_id.is_empty() && transfer_id.len() <= 256 => {
+                    let effective = admission
+                        .lock()
+                        .map_err(|_| io::Error::other("admission lock poisoned"))?
+                        .upload_policy(peer, lease, utc_ms(), policy);
+                    match effective {
+                        Ok(policy) => {
+                            let reply = serde_json::to_string(&UploadAgreement {
+                                kind: BULK_UPLOAD_V1.to_owned(),
+                                transfer_id: transfer_id.clone(),
+                                policy,
+                            })
+                            .map_err(io::Error::other)?;
+                            upload = Some(UploadAdmission {
+                                transfer_id,
+                                policy,
+                                opened: false,
+                            });
+                            transport.write_message(&format!("@response {reply}"))?;
+                        }
+                        Err(rejection) => {
+                            let (code, reason) = rejection.code_reason();
+                            refuse_frame(transport, None, code as i32, reason)?;
                         }
                     }
                 }
@@ -2956,8 +3071,16 @@ fn serve_lane(
                 }
             }
             other if crate::control_core::is_file_transfer_command(&other) => {
-                // bulk 与 PTY 一样要过租约: 一条过期/被撤的会话不该还能搬字节。
-                if let Err(rejection) = require_active(admission, peer, lease) {
+                let active = if let Some(upload) = upload.as_mut() {
+                    admission
+                        .lock()
+                        .map_err(|_| io::Error::other("admission lock poisoned"))?
+                        .upload_policy(peer, lease, utc_ms(), upload.policy)
+                        .map(|policy| upload.policy = policy)
+                } else {
+                    require_active(admission, peer, lease)
+                };
+                if let Err(rejection) = active {
                     let (code, reason) = rejection.code_reason();
                     refuse_frame(transport, request.request_id, code as i32, reason)?;
                     continue;
@@ -2969,6 +3092,7 @@ fn serve_lane(
                     sampler,
                     gate,
                     evidence,
+                    upload.as_mut(),
                 )?;
             }
             _ => refuse_frame(transport, None, LANE_REFUSED_CODE, LANE_REFUSED)?,
@@ -3064,15 +3188,16 @@ async fn connect_with_path(
     addr: &EndpointAddr,
     cfg: &ClientConfig,
     direct_budget: Duration,
+    exclusive_relay: bool,
 ) -> Result<(Endpoint, Connection, Route, Option<RelayClientLock>)> {
-    let candidates = match cfg.path {
+    let candidates = match cfg.path()? {
         Route::Auto => vec![Route::Direct, Route::Relay],
         single => vec![single],
     };
     let mut last: Option<Box<dyn std::error::Error + Send + Sync>> = None;
     for candidate in candidates {
         let relay_lock = if candidate == Route::Relay {
-            Some(relay_client_lock(key, &cfg.relay.url, false)?)
+            Some(relay_client_lock(key, &cfg.relay.url, exclusive_relay)?)
         } else {
             None
         };
@@ -3694,6 +3819,7 @@ pub(crate) fn run_pty_control(path: &Path, name: &str, request: IrohPtyRequest) 
     let cfg: ClientConfig = profile(path)?;
     cfg.check_frame_budget()?;
     let direct_budget = cfg.direct_connect_budget()?;
+    cfg.path()?;
     if cfg.probe_direct_via_relay {
         return Err("iroh probe_direct_via_relay is only supported for @ping".into());
     }
@@ -3707,7 +3833,7 @@ pub(crate) fn run_pty_control(path: &Path, name: &str, request: IrohPtyRequest) 
         let addr = lookup_peer(&cfg, &key, bind, name, None).await?;
         let target = addr.id;
         let (data, conn, actual, _relay_lock) =
-            connect_with_path(&key, Some(bind), &addr, &cfg, direct_budget).await?;
+            connect_with_path(&key, Some(bind), &addr, &cfg, direct_budget, false).await?;
         log::info!("iroh_path={}", actual.label());
         let (send, read) = timeout(IO, conn.open_bi()).await??;
         let transport =
@@ -3785,6 +3911,9 @@ pub(crate) struct IrohBulkLane {
     transport: ControlTransport,
     conn: Connection,
     routable: bool,
+    data_route: Route,
+    issuer: EndpointId,
+    upload_auto: bool,
     /// 写失败/读超时之后这条流已经接不上了 (字节流可能停在半帧上): 后续请求一律返回同一条
     /// 错误, 不假装还能发第二条。
     poisoned: Option<LaneError>,
@@ -3794,6 +3923,44 @@ pub(crate) struct IrohBulkLane {
 }
 
 impl IrohBulkLane {
+    pub(crate) fn data_path(&self) -> PathClass {
+        match self.data_route {
+            Route::Direct => PathClass::Direct,
+            Route::Relay => PathClass::Relay,
+            Route::Auto => PathClass::Unknown,
+        }
+    }
+
+    pub(crate) fn parties(&self) -> (EndpointId, EndpointId) {
+        (self.issuer, self.conn.remote_id())
+    }
+
+    pub(crate) fn negotiate_upload(&mut self, transfer_id: &str) -> Result<UploadPolicy> {
+        if !self.upload_auto {
+            return Ok(UploadPolicy::DirectOnly);
+        }
+        let line = serde_json::to_string(&Handshake::BulkUploadV1 {
+            transfer_id: transfer_id.to_owned(),
+            policy: UploadPolicy::Auto,
+        })?;
+        let response = self.request(&line, IO).map_err(|err| err.message)?;
+        let body = response
+            .strip_prefix("@response ")
+            .ok_or("invalid upload negotiation reply")?;
+        let value: serde_json::Value = serde_json::from_str(body)?;
+        if value["code"] == LANE_REFUSED_CODE && value["error"] == LANE_REFUSED {
+            return Ok(UploadPolicy::DirectOnly);
+        }
+        if let Some(reason) = value["error"].as_str() {
+            return Err(reason.to_owned().into());
+        }
+        let reply: UploadAgreement = serde_json::from_value(value)?;
+        if reply.kind != BULK_UPLOAD_V1 || reply.transfer_id != transfer_id {
+            return Err("invalid upload negotiation reply".into());
+        }
+        Ok(reply.policy)
+    }
+
     /// 一条请求 → 一条回执。失败即把这条流标记为不可再用。
     pub(crate) fn request(
         &mut self,
@@ -3892,14 +4059,14 @@ impl IrohBulkLane {
     /// 这是这条 lane 唯一的出口 (`with_bulk_lane` 在 body 返回后无条件调用)。
     fn shutdown(mut self) {
         self.renewal_stop.store(true, Ordering::Relaxed);
-        if self.probe_attempted {
-            // 取证已是最终失败路径。关连接唤醒已在写的续期线程, 不再等常规 graceful close。
-            self.conn.close(0u32.into(), b"zero-load probe finished");
+        let abort = self.probe_attempted || self.poisoned.is_some();
+        if abort {
+            self.conn.close(0u32.into(), b"bulk lane stopped");
         }
         if let Some(renewal) = self.renewal.take() {
             let _ = renewal.join();
         }
-        if !self.probe_attempted {
+        if !abort {
             let _ = self.transport.close();
         }
     }
@@ -3909,10 +4076,20 @@ impl IrohBulkLane {
 ///
 /// `body` 在阻塞线程上跑 (行协议是阻塞读写), 整个调用收在一个 tokio runtime 里 ——
 /// `IrohLineTransport` 的每次读写都要 `block_on`, runtime 必须活到连接关掉为止。
+#[derive(Clone, Copy)]
+pub(crate) enum BulkDial {
+    Download,
+    Upload(UploadPolicy),
+    ResumeViaRelay {
+        issuer: EndpointId,
+        peer: EndpointId,
+    },
+}
+
 pub(crate) fn with_bulk_lane<T>(
     path: &Path,
     name: &str,
-    upload: bool,
+    dial: BulkDial,
     body: impl FnOnce(&mut IrohBulkLane) -> T + Send + 'static,
 ) -> Result<T>
 where
@@ -3922,9 +4099,28 @@ where
         return Err("iroh target must be NAMESPACE/NAME".into());
     }
     let mut cfg: ClientConfig = profile(path)?;
-    cfg.bulk_prewarm &= upload;
-    // 配置校验必须**早于任何网络动作**: 坏配置先表现成"目录查不到 / 连不上", 归因就跑偏了。
+    cfg.bulk_prewarm &= !matches!(dial, BulkDial::Download);
+    if !matches!(dial, BulkDial::Download) && cfg.path.is_none() {
+        cfg.path = Some(Route::Auto);
+    }
+    let profile_path = cfg.path()?;
+    // 配置校验在拨号之前, 使用 profile 原本的预热约束。
     check_client_config(&cfg)?;
+    let upload_auto = match (dial, profile_path) {
+        (BulkDial::Upload(UploadPolicy::Auto) | BulkDial::ResumeViaRelay { .. }, Route::Auto) => {
+            true
+        }
+        (BulkDial::ResumeViaRelay { .. }, _)
+        | (BulkDial::Upload(UploadPolicy::DirectOnly), Route::Relay) => {
+            return Err(crate::bulk_path::IROH_DIRECT_PATH_UNAVAILABLE.into());
+        }
+        _ => false,
+    };
+    match dial {
+        BulkDial::Upload(UploadPolicy::DirectOnly) => cfg.path = Some(Route::Direct),
+        BulkDial::ResumeViaRelay { .. } => cfg.path = Some(Route::Relay),
+        _ => {}
+    }
     let key = identity(&cfg.key_file)?;
     let lock = cfg
         .bulk_prewarm
@@ -3932,7 +4128,17 @@ where
         .transpose()?;
     let bind = bind_addr(cfg.bind, cfg.routable)?;
     let addr = runtime()?.block_on(lookup_peer(&cfg, &key, bind, name, lock.as_ref()))?;
-    with_bulk_lane_at_locked(cfg, addr, key, lock, body)
+    if let BulkDial::ResumeViaRelay { issuer, peer } = dial {
+        if addr.id != peer || key.public() != issuer {
+            return Err("iroh upload identity changed before resume".into());
+        }
+    }
+    let upload = match dial {
+        BulkDial::Download => None,
+        _ if upload_auto => Some(UploadPolicy::Auto),
+        _ => Some(UploadPolicy::DirectOnly),
+    };
+    with_bulk_lane_at_locked(cfg, addr, key, lock, upload, body)
 }
 
 /// profile 里那些与网络无关的约束: 帧预算与租约 TTL 范围。
@@ -3944,7 +4150,7 @@ fn check_client_config(cfg: &ClientConfig) -> Result<()> {
     if cfg.probe_direct_via_relay {
         return Err("iroh probe_direct_via_relay is only supported for @ping".into());
     }
-    if cfg.bulk_prewarm && (!cfg.routable || cfg.path != Route::Direct) {
+    if cfg.bulk_prewarm && (!cfg.routable || cfg.path()? != Route::Direct) {
         return Err("iroh bulk_prewarm requires routable mode and path=direct".into());
     }
     let ttl = Duration::from_millis(cfg.lease_ttl_ms.unwrap_or(DEFAULT_LEASE_TTL_MS));
@@ -4005,7 +4211,7 @@ where
         .bulk_prewarm
         .then(|| relay_client_lock(&key, &cfg.relay.url, true))
         .transpose()?;
-    with_bulk_lane_at_locked(cfg, addr, key, lock, body)
+    with_bulk_lane_at_locked(cfg, addr, key, lock, None, body)
 }
 
 fn with_bulk_lane_at_locked<T>(
@@ -4013,6 +4219,7 @@ fn with_bulk_lane_at_locked<T>(
     addr: EndpointAddr,
     key: SecretKey,
     prewarm_lock: Option<RelayClientLock>,
+    upload: Option<UploadPolicy>,
     body: impl FnOnce(&mut IrohBulkLane) -> T + Send + 'static,
 ) -> Result<T>
 where
@@ -4023,6 +4230,7 @@ where
     let bind = bind_addr(cfg.bind, cfg.routable)?;
     runtime()?.block_on(async move {
         let target = addr.id;
+        let upload_auto = upload == Some(UploadPolicy::Auto);
         let (data, conn, actual, _relay_lock) = if cfg.bulk_prewarm {
             let (_, tuple) =
                 direct_ping_probe(key.clone(), bind, &addr, &cfg, direct_budget, "@ping", None)
@@ -4041,7 +4249,18 @@ where
                 dial_prewarmed_bulk(&key, &cfg, tuple, direct_budget).await?;
             (data, conn, actual, None)
         } else {
-            connect_with_path(&key, Some(bind), &addr, &cfg, direct_budget).await?
+            connect_with_path(&key, Some(bind), &addr, &cfg, direct_budget, upload_auto)
+                .await
+                .map_err(|err| {
+                    let reason = if upload_auto {
+                        crate::bulk_path::IROH_UPLOAD_ROUTE_UNAVAILABLE
+                    } else if upload.is_some() && cfg.path == Some(Route::Direct) {
+                        crate::bulk_path::IROH_DIRECT_PATH_UNAVAILABLE
+                    } else {
+                        return err;
+                    };
+                    format!("{reason}: {err}").into()
+                })?
         };
         log::info!("iroh_path={}", actual.label());
         let (send, read) = timeout(IO, conn.open_bi()).await??;
@@ -4081,6 +4300,9 @@ where
                 transport,
                 conn,
                 routable,
+                data_route: actual,
+                issuer: key.public(),
+                upload_auto,
                 poisoned: None,
                 renewal_stop,
                 renewal: Some(renewal),
