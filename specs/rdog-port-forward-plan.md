@@ -109,6 +109,9 @@ sequenceDiagram
 | `forward_session_limit_reached` | 同一 daemon 上并发的 forward 会话太多 | 报资源上限 |
 | `forward_requires_streaming_session` | 请求走的是 one-shot query, 不是流式会话 | 客户端改走会话入口 |
 | `forward_ttl_out_of_range` | `ttl_ms` 超出 `[10s, 24h]` | 报参数错误 |
+| `local_port_in_use` | 客户端 bind 时端口已被占用 | 换端口 |
+| `local_listen_failed` | 客户端 bind 失败但不是占用 (权限 / 地址不存在) | 检查地址与特权端口 |
+| `unsupported_by_target` | 老 daemon 不认识 `@forward` | 升级被控端 |
 
 `@forward` 是**长会话**入口: 在 TCP / WebSocket 上它就是连接上的第一条帧, 在 Zenoh 上走
 `__rdog_session_open__` 建好的 session bridge。**老 daemon 不认识 `@forward`**, 会把它当未知
@@ -133,8 +136,15 @@ sequenceDiagram
 - stream 级: `peer_closed`、`local_closed`、`remote_reset`、`local_reset`、`dial_timeout`
 - forward 级 (`@forward-closed`): `client_close`、`ttl_expired`、`control_disconnect`、`daemon_shutdown`
 
-**半关闭要真的传**: HTTP/1.0 客户端 `shutdown(SHUT_WR)` 后仍要能读到完整响应 —— 收到
-`@forward-eof` 的一方只关自己 socket 的写半, 读到对端 EOF 才回 `@forward-stream-closed`。
+**半关闭要真的传, 而且是两段**: HTTP/1.0 客户端 `shutdown(SHUT_WR)` 后仍要能读到完整响应,
+反向也一样 —— 远端先 FIN 时客户端可能还在上传。规则:
+
+- 读到一端 EOF → 只关自己 socket 的写半, 发 `@forward-eof`。
+- `@forward-stream-closed` 只在这条流的**两个方向都 EOF** (或任一侧显式 close / 出错) 之后才发。
+- 收尾时 `Close` 排在写队列**尾部**, 由写线程排空后再 `shutdown(Both)`; 就地 shutdown 会丢掉
+  队列里已收到的字节 (半关闭时正好是响应尾段)。
+- 回归用例: `forward_should_not_tear_down_when_the_remote_half_closes_first`
+  (回退该逻辑会红)。
 
 ### 拨号失败的错误码
 
@@ -206,7 +216,9 @@ max_ttl_ms = 86400000
 
 生命周期:
 
-- **TTL**: 到期客户端发 `@forward-close`, 收 `@forward-closed` 后退出。
+- **TTL**: 到期客户端发 `@forward-close`, 收 `@forward-closed` 后退出。daemon 侧同样守在期限上:
+  TCP 会话的读循环以 250ms 为轮询粒度检查期限 (WebSocket 帧读取没有半帧状态, 不加读超时 —
+  该链路靠客户端自己的 TTL 收尾, 已登记为已知缺口)。
 - **会话断** (daemon 退出 / 网络断): session reader 读 EOF → 关闭本地监听 + 所有 stream →
   进程以非零退出码退出并写明原因。
 - **SIGINT**: 关闭监听、发 `@forward-close`、等 `@forward-closed` (最多 2s)、退出。

@@ -42,6 +42,7 @@ pub(crate) const ERROR_SESSION_LIMIT: &str = "forward_session_limit_reached";
 pub(crate) const ERROR_STREAMING_REQUIRED: &str = "forward_requires_streaming_session";
 pub(crate) const ERROR_TTL_OUT_OF_RANGE: &str = "forward_ttl_out_of_range";
 pub(crate) const ERROR_LOCAL_PORT_IN_USE: &str = "local_port_in_use";
+pub(crate) const ERROR_LOCAL_LISTEN_FAILED: &str = "local_listen_failed";
 
 /// stream 级拨号失败码 (`@forward-connect-failed.code`)。
 pub(crate) const STREAM_REFUSED: &str = "remote_connect_refused";

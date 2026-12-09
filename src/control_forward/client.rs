@@ -25,8 +25,8 @@ use crate::control_frames::{
 use crate::control_protocol::ForwardOpenRequest;
 
 use super::{
-    ForwardEndpoint, ERROR_LOCAL_PORT_IN_USE, FORWARD_CHUNK_BYTES, FORWARD_STREAM_QUEUE_CHUNKS,
-    READY_TIMEOUT,
+    ForwardEndpoint, ERROR_LOCAL_LISTEN_FAILED, ERROR_LOCAL_PORT_IN_USE, FORWARD_CHUNK_BYTES,
+    FORWARD_STREAM_QUEUE_CHUNKS, READY_TIMEOUT,
 };
 
 /// 一次 forward 客户端运行的输入。
@@ -108,7 +108,13 @@ pub(crate) fn run_forward_client(
     let listen_addr = resolve_listen_addr(&options.listen)?;
     // 先 bind 再拨号: 本地端口占用与「远端拒绝」是两类完全不同的失败, 不许混成一句。
     let listener = TcpListener::bind(listen_addr).map_err(|err| {
-        let code = ERROR_LOCAL_PORT_IN_USE;
+        // 只有 Address in use 才是「换端口」问题; 权限 (EACCES) 与地址不存在
+        // (EADDRNOTAVAIL) 换成同一句提示只会把人引到错误的方向。
+        let code = if err.kind() == io::ErrorKind::AddrInUse {
+            ERROR_LOCAL_PORT_IN_USE
+        } else {
+            ERROR_LOCAL_LISTEN_FAILED
+        };
         io::Error::new(
             err.kind(),
             format!(
@@ -134,18 +140,13 @@ pub(crate) fn run_forward_client(
         mut close,
     } = io;
 
-    (write)(&open_line)?;
-    let ready = match wait_for_ready(read.as_mut())? {
-        ReadyOutcome::Ready(ready) => ready,
-        ReadyOutcome::Rejected { code, message } => {
-            let _ = &mut close;
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!(
-                    "{{\"error_code\":\"{code}\",\"error\":\"{}\"}}",
-                    json_escape(&message)
-                ),
-            ));
+    // 建立失败必须先收掉会话 (Zenoh 上是显式 `@session-close`, 否则 daemon 侧
+    // 的 bridge 线程与 subscriber 会挂到重启为止)。
+    let ready = match open_forward_session(&write, read.as_mut(), &open_line) {
+        Ok(ready) => ready,
+        Err(err) => {
+            let _ = close();
+            return Err(err);
         }
     };
 
@@ -320,6 +321,24 @@ pub(crate) fn run_forward_client(
     Ok(end)
 }
 
+fn open_forward_session(
+    write: &Arc<dyn Fn(&str) -> io::Result<()> + Send + Sync>,
+    read: &mut (dyn FnMut() -> io::Result<Option<String>> + Send),
+    open_line: &str,
+) -> io::Result<ForwardReadyFrame> {
+    (write)(open_line)?;
+    match wait_for_ready(read)? {
+        ReadyOutcome::Ready(ready) => Ok(ready),
+        ReadyOutcome::Rejected { code, message } => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "{{\"error_code\":\"{code}\",\"error\":\"{}\"}}",
+                json_escape(&message)
+            ),
+        )),
+    }
+}
+
 fn resolve_listen_addr(listen: &str) -> io::Result<SocketAddr> {
     let mut addrs = listen.to_socket_addrs()?;
     addrs.next().ok_or_else(|| {
@@ -359,6 +378,12 @@ fn accept_stream(
     frame_tx: &SyncSender<ControlFrame>,
     counters: &Arc<ForwardCounters>,
 ) {
+    // 监听 socket 是 nonblocking 的; BSD/macOS 会把 O_NONBLOCK 继承给 accept 出来的
+    // socket (Linux 不会)。不显式清掉, 本机连接第一次读不到字节就会以 `local_reset`
+    // 直接关流 —— 那条判据只在 Linux 上成立。
+    if socket.set_nonblocking(false).is_err() {
+        return;
+    }
     let _ = socket.set_nodelay(true);
     let Ok(read_socket) = socket.try_clone() else {
         return;

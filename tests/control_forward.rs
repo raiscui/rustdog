@@ -375,6 +375,12 @@ fn spawn_forward(
         }
     }
     // 回执之后仍要能读 stderr 诊断; 用独立线程把剩余输出吸走, 避免管道写满。
+    if let Some(mut stderr) = child.stderr.take() {
+        thread::spawn(move || {
+            let mut sink = String::new();
+            let _ = stderr.read_to_string(&mut sink);
+        });
+    }
     thread::spawn(move || {
         let mut sink = String::new();
         let _ = reader.read_to_string(&mut sink);
@@ -620,6 +626,88 @@ fn forward_should_propagate_half_close() {
     assert!(
         text.ends_with("{\"path\":\"/half\",\"ok\":true}"),
         "body must be complete after half close: {text}"
+    );
+
+    forward.stop();
+    let _ = daemon.kill();
+}
+
+/// ④b 反向半关闭: 服务端先 FIN, 客户端还在上传 —— 响应不能丢, 上传也不能被提前掐断。
+#[test]
+fn forward_should_not_tear_down_when_the_remote_half_closes_first() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("server bind");
+    let server_port = listener.local_addr().expect("addr").port();
+    let received = Arc::new(Mutex::new(0_usize));
+    let received_handle = Arc::clone(&received);
+    thread::spawn(move || {
+        // 循环 accept: `wait_listening` 的探活连接也会被转发进来 (它一进来就关),
+        // 那种连接读到 0 字节, 直接跳过。
+        for socket in listener.incoming() {
+            let Ok(mut socket) = socket else { return };
+            let total = Arc::clone(&received_handle);
+            thread::spawn(move || {
+                let mut first = [0_u8; 1024];
+                let got = socket.read(&mut first).unwrap_or(0);
+                if got == 0 {
+                    return;
+                }
+                let _ = socket.write_all(b"EARLY-RESPONSE");
+                let _ = socket.shutdown(Shutdown::Write);
+                // 继续吃客户端还在上传的字节, 直到它自己 EOF。
+                let mut buffer = [0_u8; 4096];
+                loop {
+                    match socket.read(&mut buffer) {
+                        Ok(0) | Err(_) => break,
+                        Ok(len) => {
+                            if let Ok(mut value) = total.lock() {
+                                *value += len;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    let daemon_port = allocate_tcp_port();
+    let mut daemon = ChildGuard::new(spawn_control_daemon(daemon_port));
+    assert!(wait_listening(daemon_port, Duration::from_secs(5)));
+
+    let listen_port = allocate_tcp_port();
+    let (mut forward, receipt) =
+        spawn_forward(daemon_port, &format!("127.0.0.1:{server_port}"), listen_port, &[]);
+    assert!(!forward.forward_id.is_empty(), "receipt: {receipt}");
+    assert!(wait_listening(listen_port, Duration::from_secs(5)));
+
+    let mut socket = TcpStream::connect(("127.0.0.1", listen_port)).expect("connect");
+    socket
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("read timeout");
+
+    // 服务端要读到 1024 字节才回应; 先上传第一段。
+    socket
+        .write_all(&vec![b'a'; 1024])
+        .expect("first upload chunk");
+
+    let mut response = vec![0_u8; 32];
+    let read = socket.read(&mut response).expect("early response");
+    let text = String::from_utf8_lossy(&response[..read]).to_string();
+    assert!(
+        text.contains("EARLY-RESPONSE"),
+        "response sent before the remote FIN must arrive: {text}"
+    );
+
+    // 远端已经半关闭, 但这条流还没结束: 客户端继续上传必须仍被接受。
+    let chunk = vec![b'x'; 16 * 1024];
+    for _ in 0..4 {
+        socket
+            .write_all(&chunk)
+            .expect("upload must still work after the remote half-closed");
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        *received.lock().expect("received lock") >= 1024,
+        "the server must have read the client's bytes"
     );
 
     forward.stop();

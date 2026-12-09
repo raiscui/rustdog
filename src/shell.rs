@@ -534,6 +534,13 @@ fn run_forward_receiver_with_transport<E: ControlActionExecutor>(
     use std::sync::{mpsc::sync_channel, Arc};
 
     let mut writer = transport.try_clone_writer()?;
+    // TCP 读侧 250ms 轮询: 让 `@forward` 的 TTL 在客户端静默挂住时也能到期
+    // (spec: 「到期 daemon 主动关」)。行读取状态跨调用保留, 超时不会丢半行;
+    // WebSocket 帧读取没有半帧状态, 不加超时 (该链路靠客户端自己的 TTL 收尾)。
+    let poll_deadline = matches!(transport, ControlTransport::Tcp(_));
+    if poll_deadline {
+        transport.set_read_timeout(Some(std::time::Duration::from_millis(250)))?;
+    }
     let (frame_tx, frame_rx) = sync_channel::<ControlFrame>(256);
     let writer_thread = std::thread::Builder::new()
         .name("rdog-forward-frames".to_owned())
@@ -558,9 +565,24 @@ fn run_forward_receiver_with_transport<E: ControlActionExecutor>(
         &crate::control_forward::policy(),
         crate::control_forward::active_sessions(),
         Arc::clone(&sink),
-        || transport.read_message(),
+        || match transport.read_message() {
+            Ok(message) => Ok(message),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                Ok(Some(String::new()))
+            }
+            Err(err) => Err(err),
+        },
         |line| crate::control_forward::daemon::reply_for_non_forward_line(line, shell, executor),
     );
+    if poll_deadline {
+        // 这条连接还要继续服务别的控制指令: 轮询只是前向会话的需要。
+        let _ = transport.set_read_timeout(None);
+    }
 
     // 写线程靠「发送端全部消失」退出: 本地 sink 还握着 frame_tx 的一个克隆,
     // 不 drop 它, join 会永远等下去 (策略拒绝时就是这条路径)。

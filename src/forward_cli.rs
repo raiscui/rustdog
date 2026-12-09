@@ -231,6 +231,9 @@ fn hint_for_code(code: &str) -> Option<&'static str> {
             "目标 daemon 不认识 @forward: 升级被控端的 rdog (需要 >= 本版本)",
         ),
         "local_port_in_use" => Some("换一个本端端口: `--listen 127.0.0.1:<other-port>`"),
+        "local_listen_failed" => Some(
+            "检查 `--listen` 的地址是否属于本机、端口是否低于 1024 (需要特权)",
+        ),
         "forward_remote_policy_denied" => Some(
             "加 --allow-remote-host, 并在 daemon 打开 [forward].allow_non_loopback_dial",
         ),
@@ -326,7 +329,8 @@ fn parse_ttl(input: Option<&str>) -> Result<Duration, String> {
         .trim()
         .parse::<u64>()
         .map_err(|_| format!("--ttl 需要形如 30m / 2h / 90s 的时长: {input}"))?;
-    let ttl = unit.saturating_mul(value as u32);
+    // u32 截断会让 `--ttl 4294967306` 变成 10s 通过检查; 溢出必须落到上限之外。
+    let ttl = unit.saturating_mul(u32::try_from(value).unwrap_or(u32::MAX));
     if ttl < MIN_TTL || ttl > MAX_TTL {
         return Err(format!(
             "--ttl 必须在 {}s..={}s 之间",

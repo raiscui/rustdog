@@ -370,8 +370,8 @@ Then `curl http://127.0.0.1:9222/json/version` or a CDP client just works from t
 - v1 不做: UDP / SOCKS / HTTP CONNECT / 反向方向 / 第三方中继 / TLS 终结 / 端口段。
 
 拒绝与错误码直接写在回执里: `forward_remote_policy_denied`、`forward_remote_host_invalid`、
-`forward_session_limit_reached`、`forward_ttl_out_of_range`、`local_port_in_use`,
-以及对老 daemon 的 `unsupported_by_target`。
+`forward_session_limit_reached`、`forward_ttl_out_of_range`、`local_port_in_use`、
+`local_listen_failed` (权限 / 地址问题, 与端口占用分开), 以及对老 daemon 的 `unsupported_by_target`。
 
 协议帧、准入策略与验证矩阵见 [`specs/rdog-port-forward-plan.md`](./specs/rdog-port-forward-plan.md)。
 
