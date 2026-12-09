@@ -13,6 +13,8 @@
 | RAI-559 | `ledger/RAI-559.md` |
 | RAI-581 | `ledger/RAI-581.md` |
 | RAI-1052 | `ledger/RAI-1052.md` |
+| RAI-1497 | `ledger/RAI-1497.md` |
+| RAI-1521 | `ledger/RAI-1521.md` |
 | RAI-397 / RAI-429 | 见下文归档 (WORKLOG.md 内) |
 
 ---
