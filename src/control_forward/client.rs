@@ -525,9 +525,16 @@ fn stream_writer(
                     break;
                 }
             }
-            StreamCommand::Close => break,
+            StreamCommand::Close => {
+                log::debug!("forward stream 写线程收到 Close: stream_id={stream_id}");
+                break;
+            }
         }
     }
+    log::debug!(
+        "forward stream 写线程退出: forward_id={forward_id}, stream_id={stream_id}, remote_eof={}",
+        slot.remote_eof.load(Ordering::SeqCst)
+    );
     // 队列已排空 (Close/Eof 都是队列里的最后一件事), 这时才关 socket:
     // 先 shutdown 会把还没写给本机应用的字节一起丢掉。
     let _ = socket.shutdown(Shutdown::Both);
@@ -548,6 +555,9 @@ fn stream_reader(
     loop {
         match socket.read(&mut buffer) {
             Ok(0) => {
+                log::debug!(
+                    "forward 本机应用半关闭: forward_id={forward_id}, stream_id={stream_id}"
+                );
                 let _ = frame_tx.send(ControlFrame::ForwardEof(ForwardEofFrame {
                     forward_id: forward_id.to_owned(),
                     stream_id,
@@ -791,6 +801,11 @@ fn handle_downstream_frame(
     if let Some(payload) = line.strip_prefix("@forward-stream-closed ") {
         let frame = ForwardStreamClosedFrame::parse_object_payload(payload)?;
         if frame.forward_id == forward_id {
+            log::info!(
+                "forward stream 由 daemon 结束: stream_id={}, reason={}",
+                frame.stream_id,
+                frame.reason
+            );
             finish_stream(streams, counters, frame.stream_id);
         }
         return Ok(());

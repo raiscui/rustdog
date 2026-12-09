@@ -71,7 +71,11 @@ fn spawn_control_daemon(port: u16) -> Child {
         .env("RDOG_INBOUND__MODE", "control")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(if std::env::var_os("RDOG_TEST_DAEMON_STDERR").is_some() {
+            Stdio::inherit()
+        } else {
+            Stdio::null()
+        })
         .spawn()
         .expect("daemon should start")
 }
@@ -145,6 +149,7 @@ impl Drop for HttpServer {
 }
 
 fn serve_http(socket: &mut TcpStream, body: &[u8]) {
+    let trace = http_trace();
     let mut reader = BufReader::new(match socket.try_clone() {
         Ok(clone) => clone,
         Err(_) => return,
@@ -175,10 +180,32 @@ fn serve_http(socket: &mut TcpStream, body: &[u8]) {
             "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nX-Smoke: yes\r\nContent-Length: {}\r\n\r\n",
             payload.len()
         );
-        if socket.write_all(response.as_bytes()).is_err() || socket.write_all(&payload).is_err() {
+        if let Err(err) = socket.write_all(response.as_bytes()) {
+            push_trace(&trace, format!("server head write failed: {err}"));
+            return;
+        }
+        if let Err(err) = socket.write_all(&payload) {
+            push_trace(
+                &trace,
+                format!("server body write failed after {} bytes: {err}", payload.len()),
+            );
             return;
         }
         let _ = socket.flush();
+    }
+    push_trace(&trace, "server loop ended (peer EOF or error)".to_owned());
+}
+
+fn http_trace() -> Arc<Mutex<String>> {
+    use std::sync::OnceLock;
+    static TRACE: OnceLock<Arc<Mutex<String>>> = OnceLock::new();
+    Arc::clone(TRACE.get_or_init(|| Arc::new(Mutex::new(String::new()))))
+}
+
+fn push_trace(trace: &Arc<Mutex<String>>, line: String) {
+    if let Ok(mut text) = trace.lock() {
+        text.push_str(&line);
+        text.push('\n');
     }
 }
 
@@ -324,6 +351,17 @@ fn websocket_accept_key(key: &str) -> String {
 struct ForwardProcess {
     child: Child,
     forward_id: String,
+    /// 客户端 stderr 的实时抄本: 断流类断言失败时要能说出 daemon / 客户端给的原因。
+    diagnostics: Arc<Mutex<String>>,
+}
+
+impl ForwardProcess {
+    fn diagnostics(&self) -> String {
+        self.diagnostics
+            .lock()
+            .map(|text| text.clone())
+            .unwrap_or_default()
+    }
 }
 
 impl ForwardProcess {
@@ -374,11 +412,21 @@ fn spawn_forward(
             Err(_) => break,
         }
     }
-    // 回执之后仍要能读 stderr 诊断; 用独立线程把剩余输出吸走, 避免管道写满。
+    // 回执之后仍要能读 stderr 诊断; 用独立线程把剩余输出吸走 (避免管道写满),
+    // 同时留一份抄本给失败断言用。
+    let diagnostics = Arc::new(Mutex::new(String::new()));
     if let Some(mut stderr) = child.stderr.take() {
+        let collected = Arc::clone(&diagnostics);
         thread::spawn(move || {
-            let mut sink = String::new();
-            let _ = stderr.read_to_string(&mut sink);
+            let mut buffer = [0_u8; 1024];
+            while let Ok(len) = stderr.read(&mut buffer) {
+                if len == 0 {
+                    return;
+                }
+                if let Ok(mut text) = collected.lock() {
+                    text.push_str(&String::from_utf8_lossy(&buffer[..len]));
+                }
+            }
         });
     }
     thread::spawn(move || {
@@ -389,6 +437,7 @@ fn spawn_forward(
     let process = ForwardProcess {
         child,
         forward_id: forward_id.clone(),
+        diagnostics,
     };
     (process, receipt)
 }
@@ -407,7 +456,10 @@ fn read_http_response(socket: &mut TcpStream) -> (String, Vec<u8>) {
     let mut chunk = [0_u8; 8192];
     loop {
         match socket.read(&mut chunk) {
-            Ok(0) => break,
+            Ok(0) => {
+                push_trace(&http_trace(), format!("app read EOF after {} bytes", buffer.len()));
+                break;
+            }
             Ok(len) => {
                 buffer.extend_from_slice(&chunk[..len]);
                 if let Some(index) = find_headers_end(&buffer) {
@@ -419,7 +471,10 @@ fn read_http_response(socket: &mut TcpStream) -> (String, Vec<u8>) {
                     }
                 }
             }
-            Err(_) => break,
+            Err(err) => {
+                push_trace(&http_trace(), format!("app read error after {} bytes: {err}", buffer.len()));
+                break;
+            }
         }
     }
     let index = find_headers_end(&buffer).unwrap_or(buffer.len());
@@ -502,7 +557,13 @@ fn forward_should_carry_http_both_ways() {
         .write_all(b"GET /big HTTP/1.1\r\nHost: x\r\n\r\n")
         .expect("write request");
     let (_, payload) = read_http_response(&mut socket);
-    assert_eq!(payload.len(), body.len(), "1 MiB body must arrive whole");
+    assert_eq!(
+        payload.len(),
+        body.len(),
+        "1 MiB body must arrive whole; forward stderr:\n{}\nserver trace:\n{}",
+        forward.diagnostics(),
+        http_trace().lock().map(|text| text.clone()).unwrap_or_default()
+    );
     assert!(payload == body, "1 MiB body must be byte-identical");
 
     // keep-alive: 同一连接上的第二个请求也必须通。
@@ -513,7 +574,8 @@ fn forward_should_carry_http_both_ways() {
     assert_eq!(
         String::from_utf8_lossy(&payload),
         "{\"path\":\"/second\",\"ok\":true}",
-        "keep-alive connection must stay usable"
+        "keep-alive connection must stay usable; forward stderr:\n{}",
+        forward.diagnostics()
     );
 
     forward.stop();
@@ -562,7 +624,8 @@ fn forward_should_carry_websocket_frames() {
     );
 
     write_client_frame(&mut socket, b"{\"id\":1,\"method\":\"Runtime.evaluate\"}");
-    let (opcode, payload) = read_client_frame(&mut socket).expect("echo frame");
+    let (opcode, payload) = read_client_frame(&mut socket)
+        .unwrap_or_else(|| panic!("echo frame; forward stderr:\n{}", forward.diagnostics()));
     assert_eq!(opcode, 0x1);
     assert_eq!(
         String::from_utf8_lossy(&payload),
