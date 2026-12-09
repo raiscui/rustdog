@@ -29,6 +29,68 @@ use crate::{
 /// - Zenoh FIFO `recv_timeout()` 的 `Ok(None)` 是一次等待超时 tick,不是 subscriber closed。
 const LINE_CONTROL_RESPONSE_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// Zenoh 侧的 `rdog forward` 客户端入口。
+///
+/// 与 PTY 共用同一条 session bridge; 差别只在帧语义 (多流 + 半关闭)。
+pub(super) fn run_client_forward_over_session_bridge(
+    session_bridge: ZenohClientSessionBridge,
+    options: crate::control_forward::client::ForwardClientOptions,
+) -> io::Result<crate::control_forward::client::ForwardRunEnd> {
+    let ZenohClientSessionBridge {
+        session_id,
+        publisher,
+        subscriber,
+        session,
+        to_daemon_key,
+    } = session_bridge;
+    drop(publisher);
+    // daemon bridge 就绪在 `build_client_session_bridge` 里已经确认过, 这里只负责收发。
+    let write_session = session.clone();
+    let write_key = to_daemon_key.clone();
+    let write: std::sync::Arc<dyn Fn(&str) -> io::Result<()> + Send + Sync> =
+        std::sync::Arc::new(move |line: &str| {
+            write_session
+                .put(write_key.as_str(), line.to_owned())
+                .wait()
+                .map(|_| ())
+                .map_err(to_io_error)
+        });
+
+    let mut subscriber = subscriber;
+    let read: Box<dyn FnMut() -> io::Result<Option<String>> + Send> = Box::new(move || {
+        match subscriber.recv_timeout(Duration::from_millis(250)) {
+            Ok(Some(sample)) => match sample.payload().try_to_string() {
+                Ok(payload) => Ok(Some(payload.to_string())),
+                Err(err) => {
+                    log::debug!("forward: zenoh payload 不是字符串: {err}");
+                    Ok(Some(String::new()))
+                }
+            },
+            // FIFO 的 Ok(None) 是一次等待超时, 不是 channel 关闭。
+            Ok(None) => Ok(Some(String::new())),
+            Err(err) => {
+                log::debug!("forward: zenoh subscriber 已关闭: {err}");
+                Ok(None)
+            }
+        }
+    });
+
+    let close_session = session;
+    let close_key = to_daemon_key;
+    let close: Box<dyn FnMut() -> io::Result<()> + Send> = Box::new(move || {
+        close_session
+            .put(close_key.as_str(), render_session_close_payload(&session_id))
+            .wait()
+            .map(|_| ())
+            .map_err(to_io_error)
+    });
+
+    crate::control_forward::client::run_forward_client(
+        crate::control_forward::client::ForwardClientIo { write, read, close },
+        options,
+    )
+}
+
 pub(super) struct ZenohClientSessionBridge {
     session_id: String,
     publisher: zenoh::pubsub::Publisher<'static>,

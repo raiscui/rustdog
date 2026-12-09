@@ -1,0 +1,473 @@
+//! `rdog forward` 的 CLI 层 (specs/rdog-port-forward-plan.md)。
+//!
+//! 只做三件事: 解析地址/TTL 参数、按既有 target 解析选传输、把三条链路接到
+//! `control_forward::client` 的多路复用核心上。协议语义不在这里。
+
+use std::{
+    io,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use crate::{
+    control_forward::{
+        client::{
+            read_snapshots, request_close, ForwardClientIo, ForwardClientOptions, ForwardRunEnd,
+        },
+        ForwardEndpoint, DEFAULT_TTL, MAX_TTL, MIN_TTL,
+    },
+    control_invocation::ControlInvocation,
+    control_transport::ControlTransport,
+};
+
+/// TCP 读侧的轮询间隔 (见 `run_over_tcp` 的说明)。
+const FORWARD_READ_POLL: Duration = Duration::from_millis(250);
+
+pub(crate) struct ForwardArgs {
+    pub(crate) transport: Option<crate::input::Transport>,
+    pub(crate) url: Option<String>,
+    pub(crate) namespace: Option<String>,
+    pub(crate) target_name: Option<String>,
+    pub(crate) entry_point: Vec<String>,
+    pub(crate) listen: Option<String>,
+    pub(crate) ttl: Option<String>,
+    pub(crate) allow_remote_host: bool,
+    pub(crate) json: bool,
+    pub(crate) list: bool,
+    pub(crate) close: Option<String>,
+    /// `TARGET [LOCAL] [REMOTE]`
+    pub(crate) positional: Vec<String>,
+}
+
+pub(crate) fn run(args: ForwardArgs) -> Result<(), String> {
+    if args.list {
+        if !args.positional.is_empty() || args.close.is_some() {
+            return Err("`--list` 不接受目标或其它参数".to_owned());
+        }
+        return list_forwards(args.json);
+    }
+
+    if let Some(forward_id) = args.close.as_deref() {
+        if !args.positional.is_empty() {
+            return Err("`--close` 不接受目标或其它参数".to_owned());
+        }
+        return close_forward(forward_id, args.json);
+    }
+
+    let ttl = parse_ttl(args.ttl.as_deref())?;
+    let (target, local, remote) = split_positional(&args.positional)?;
+    let local = match args.listen.as_deref() {
+        Some(listen) => {
+            let mut endpoint = ForwardEndpoint::parse(listen).map_err(|err| err.to_string())?;
+            if endpoint.port == 0 {
+                endpoint.port = local.port;
+            }
+            endpoint
+        }
+        None => local,
+    };
+
+    let invocation = crate::control_invocation::resolve_control_invocation(
+        args.transport,
+        args.url,
+        args.namespace,
+        args.target_name,
+        args.entry_point,
+        split_target_for_invocation(&target),
+    )?;
+    let invocation = match args.transport {
+        Some(_) => invocation,
+        None => crate::control_invocation::promote_loopback_tcp(invocation),
+    };
+
+    let options = ForwardClientOptions {
+        target_label: target,
+        listen: local.display(),
+        remote: remote.clone(),
+        ttl,
+        allow_non_loopback_dial: args.allow_remote_host,
+        json: args.json,
+    };
+
+    let result = match invocation {
+        ControlInvocation::Tcp { host, port } => run_over_tcp(&host, &port, options),
+        ControlInvocation::WebSocket { url } => run_over_websocket(&url, options),
+        ControlInvocation::Zenoh {
+            namespace,
+            target_name,
+            entry_point,
+        } => run_over_zenoh(namespace, target_name, entry_point, options),
+        ControlInvocation::ZenohLocal { namespace } => {
+            run_over_zenoh(namespace, None, Vec::new(), options)
+        }
+    }?;
+
+    if result.is_error() {
+        return Err(format!("forward 结束: {}", result.describe()));
+    }
+    if !args.json {
+        println!("forward 结束: {}", result.describe());
+    }
+    Ok(())
+}
+
+fn run_over_tcp(
+    host: &str,
+    port: &str,
+    options: ForwardClientOptions,
+) -> Result<ForwardRunEnd, String> {
+    let port = crate::control_invocation::parse_port(port).map_err(|err| err.to_string())?;
+    let mut transport =
+        ControlTransport::connect_tcp_with_retry(host, port).map_err(|err| err.to_string())?;
+    // 读侧 250ms 轮询: 收尾时主线程要能把阻塞在 read 上的线程叫醒, 同时让
+    // `@forward-ready` 的等待有可判的超时。行读取状态跨调用保留
+    // (src/control_line_read.rs), 所以中途超时不会丢半行。
+    transport
+        .set_read_timeout(Some(FORWARD_READ_POLL))
+        .map_err(|err| err.to_string())?;
+    let writer = transport
+        .try_clone_writer()
+        .map_err(|err| err.to_string())?;
+    let writer = Arc::new(Mutex::new(writer));
+    let write_writer = Arc::clone(&writer);
+    let close_writer = Arc::clone(&writer);
+    let io = ForwardClientIo {
+        write: Arc::new(move |line: &str| {
+            write_writer
+                .lock()
+                .map_err(|_| io::Error::other("control writer lock poisoned"))?
+                .write_message(line)
+        }),
+        read: Box::new(move || transport.read_message()),
+        close: Box::new(move || {
+            close_writer
+                .lock()
+                .map_err(|_| io::Error::other("control writer lock poisoned"))?
+                .shutdown()
+        }),
+    };
+    crate::control_forward::client::run_forward_client(io, options)
+        .map_err(|err| render_client_error(&err))
+}
+
+fn run_over_websocket(
+    url: &str,
+    options: ForwardClientOptions,
+) -> Result<ForwardRunEnd, String> {
+    // WebSocket 帧读取没有跨调用的半帧状态, 加读超时会在超时处错帧 —— 这里不设,
+    // 收尾靠写侧 shutdown 打断阻塞读。
+    let mut transport = ControlTransport::connect_websocket(url).map_err(|err| err.to_string())?;
+    let writer = transport
+        .try_clone_writer()
+        .map_err(|err| err.to_string())?;
+    let writer = Arc::new(Mutex::new(writer));
+    let write_writer = Arc::clone(&writer);
+    let close_writer = Arc::clone(&writer);
+    let io = ForwardClientIo {
+        write: Arc::new(move |line: &str| {
+            write_writer
+                .lock()
+                .map_err(|_| io::Error::other("control writer lock poisoned"))?
+                .write_message(line)
+        }),
+        read: Box::new(move || transport.read_message()),
+        close: Box::new(move || {
+            close_writer
+                .lock()
+                .map_err(|_| io::Error::other("control writer lock poisoned"))?
+                .shutdown()
+        }),
+    };
+    crate::control_forward::client::run_forward_client(io, options)
+        .map_err(|err| render_client_error(&err))
+}
+
+fn run_over_zenoh(
+    namespace: Option<String>,
+    target_name: Option<String>,
+    entry_point: Vec<String>,
+    options: ForwardClientOptions,
+) -> Result<ForwardRunEnd, String> {
+    let namespace =
+        crate::zenoh_identity::resolve_namespace(namespace.as_deref(), target_name.as_deref())
+            .map_err(|err| err.to_string())?;
+    if let Some(target_name) = target_name.as_deref() {
+        crate::zenoh_identity::validate_daemon_name(target_name)
+            .map_err(|err| err.to_string())?;
+    }
+    crate::zenoh_control::run_client_forward(namespace.to_owned(), target_name, entry_point, 3_000, options)
+        .map_err(|err| render_client_error(&err))
+}
+
+/// 客户端错误统一成一行可读回执: 结构化字段 (error_code) 原样保留。
+fn render_client_error(err: &io::Error) -> String {
+    let text = err.to_string();
+    if text.trim_start().starts_with('{') {
+        return pretty_error_object(&text).unwrap_or(text);
+    }
+    text
+}
+
+fn pretty_error_object(text: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(text).ok()?;
+    let code = value
+        .get("error_code")
+        .and_then(|value| value.as_str())
+        .unwrap_or("forward_failed");
+    let message = value
+        .get("error")
+        .and_then(|value| value.as_str())
+        .unwrap_or("");
+    let hint = hint_for_code(code);
+    Some(match hint {
+        Some(hint) => format!("{code}: {message}\n  hint: {hint}"),
+        None => format!("{code}: {message}"),
+    })
+}
+
+fn hint_for_code(code: &str) -> Option<&'static str> {
+    match code {
+        "unsupported_by_target" => Some(
+            "目标 daemon 不认识 @forward: 升级被控端的 rdog (需要 >= 本版本)",
+        ),
+        "local_port_in_use" => Some("换一个本端端口: `--listen 127.0.0.1:<other-port>`"),
+        "forward_remote_policy_denied" => Some(
+            "加 --allow-remote-host, 并在 daemon 打开 [forward].allow_non_loopback_dial",
+        ),
+        _ => None,
+    }
+}
+
+/// `TARGET` 允许写成 `host:port`。
+///
+/// `resolve_control_invocation` 把单个带冒号的位置参数当 Zenoh daemon 名 (名字里本来
+/// 不许有冒号, 所以那里不歧义), 但 `rdog forward 127.0.0.1:9222 ...` 是自然写法 ——
+/// 这里先把它拆成 `host port`, 让 TCP 推断照常生效。
+fn split_target_for_invocation(target: &str) -> Vec<String> {
+    let Some((host, port)) = target.rsplit_once(':') else {
+        return vec![target.to_owned()];
+    };
+    if host.is_empty() || port.parse::<u16>().is_err() || host.contains(':') {
+        return vec![target.to_owned()];
+    }
+    vec![host.to_owned(), port.to_owned()]
+}
+
+/// `TARGET [SPEC]` / `TARGET [LOCAL] [REMOTE]` → (target, local, remote)。
+fn split_positional(
+    positional: &[String],
+) -> Result<(String, ForwardEndpoint, ForwardEndpoint), String> {
+    let Some((target, specs)) = positional.split_first() else {
+        return Err(
+            "用法: rdog forward <TARGET> <REMOTE> | <TARGET> <LOCAL> <REMOTE> | <TARGET> <LOCAL_PORT>:<REMOTE_PORT>"
+                .to_owned(),
+        );
+    };
+
+    match specs.len() {
+        0 => Err(format!(
+            "缺少转发端点: rdog forward {target} 9222 或 rdog forward {target} 3000:3000"
+        )),
+        1 => {
+            let spec = specs[0].trim();
+            if let Some((local_port, remote_port)) = split_port_pair(spec) {
+                return Ok((
+                    target.clone(),
+                    ForwardEndpoint::parse(&format!("127.0.0.1:{local_port}"))
+                        .map_err(|err| err.to_string())?,
+                    ForwardEndpoint::parse(&format!("127.0.0.1:{remote_port}"))
+                        .map_err(|err| err.to_string())?,
+                ));
+            }
+            let remote = ForwardEndpoint::parse(spec).map_err(|err| err.to_string())?;
+            let local = ForwardEndpoint::parse(&format!("127.0.0.1:{}", remote.port))
+                .map_err(|err| err.to_string())?;
+            Ok((target.clone(), local, remote))
+        }
+        2 => {
+            let local = ForwardEndpoint::parse(specs[0].trim()).map_err(|err| err.to_string())?;
+            let remote = ForwardEndpoint::parse(specs[1].trim()).map_err(|err| err.to_string())?;
+            Ok((target.clone(), local, remote))
+        }
+        _ => Err("转发端点最多两个 (LOCAL REMOTE)".to_owned()),
+    }
+}
+
+/// `3000:3000` 这种两端同号的简写。
+fn split_port_pair(spec: &str) -> Option<(u32, u32)> {
+    let (left, right) = spec.split_once(':')?;
+    if left.is_empty() || right.is_empty() {
+        return None;
+    }
+    if !left.chars().all(|ch| ch.is_ascii_digit()) || !right.chars().all(|ch| ch.is_ascii_digit()) {
+        return None;
+    }
+    Some((left.parse().ok()?, right.parse().ok()?))
+}
+
+/// `30m` / `2h` / `90s` / 裸数字 (秒)。
+fn parse_ttl(input: Option<&str>) -> Result<Duration, String> {
+    let Some(input) = input else {
+        return Ok(DEFAULT_TTL);
+    };
+    let trimmed = input.trim();
+    let (digits, unit) = if let Some(rest) = trimmed.strip_suffix("ms") {
+        (rest, Duration::from_millis(1))
+    } else if let Some(rest) = trimmed.strip_suffix('s') {
+        (rest, Duration::from_secs(1))
+    } else if let Some(rest) = trimmed.strip_suffix('m') {
+        (rest, Duration::from_secs(60))
+    } else if let Some(rest) = trimmed.strip_suffix('h') {
+        (rest, Duration::from_secs(3600))
+    } else {
+        (trimmed, Duration::from_secs(1))
+    };
+    let value = digits
+        .trim()
+        .parse::<u64>()
+        .map_err(|_| format!("--ttl 需要形如 30m / 2h / 90s 的时长: {input}"))?;
+    let ttl = unit.saturating_mul(value as u32);
+    if ttl < MIN_TTL || ttl > MAX_TTL {
+        return Err(format!(
+            "--ttl 必须在 {}s..={}s 之间",
+            MIN_TTL.as_secs(),
+            MAX_TTL.as_secs()
+        ));
+    }
+    Ok(ttl)
+}
+
+fn list_forwards(json: bool) -> Result<(), String> {
+    let snapshots = read_snapshots().map_err(|err| err.to_string())?;
+    if json {
+        let rendered: Vec<String> = snapshots
+            .iter()
+            .map(|snapshot| {
+                format!(
+                    "{{\"id\":\"{}\",\"listen\":\"{}\",\"remote\":\"{}\",\"target\":\"{}\",\"status\":\"{}\",\"exposed\":{},\"bytes_up\":{},\"bytes_down\":{},\"streams_open\":{},\"streams_total\":{},\"created_at\":\"{}\",\"sampled_at_unix_ms\":{}}}",
+                    snapshot.id,
+                    crate::control_forward::client::json_escape(&snapshot.listen),
+                    crate::control_forward::client::json_escape(&snapshot.remote),
+                    crate::control_forward::client::json_escape(&snapshot.target),
+                    snapshot.status,
+                    snapshot.exposed,
+                    snapshot.bytes_up,
+                    snapshot.bytes_down,
+                    snapshot.streams_open,
+                    snapshot.streams_total,
+                    snapshot.created_at,
+                    snapshot.sampled_at_unix_ms
+                )
+            })
+            .collect();
+        println!("{{\"ok\":true,\"forwards\":[{}]}}", rendered.join(","));
+        return Ok(());
+    }
+
+    if snapshots.is_empty() {
+        println!("没有进行中的转发");
+        return Ok(());
+    }
+
+    println!(
+        "{:<38} {:<22} {:<22} {:<9} {:>10} {:>10} {:>6} {:<20}",
+        "ID", "LOCAL", "REMOTE", "STATUS", "UP", "DOWN", "CONNS", "CREATED"
+    );
+    for snapshot in &snapshots {
+        let local = if snapshot.exposed {
+            format!("{} *exposed*", snapshot.listen)
+        } else {
+            snapshot.listen.clone()
+        };
+        println!(
+            "{:<38} {:<22} {:<22} {:<9} {:>10} {:>10} {:>6} {:<20}",
+            snapshot.id,
+            local,
+            snapshot.remote,
+            snapshot.status,
+            snapshot.bytes_up,
+            snapshot.bytes_down,
+            snapshot.streams_open,
+            snapshot.created_at
+        );
+    }
+    println!(
+        "\n*exposed* = 监听在非 loopback 地址; 字节数为最近一次采样 (<=500ms 前)"
+    );
+    Ok(())
+}
+
+fn close_forward(forward_id: &str, json: bool) -> Result<(), String> {
+    match request_close(forward_id).map_err(|err| err.to_string())? {
+        Some(snapshot) => {
+            if json {
+                println!(
+                    "{{\"ok\":true,\"closed\":\"{}\",\"listen\":\"{}\",\"remote\":\"{}\"}}",
+                    snapshot.id, snapshot.listen, snapshot.remote
+                );
+            } else {
+                println!(
+                    "已请求结束 {} -> {} ({})",
+                    snapshot.listen, snapshot.remote, snapshot.id
+                );
+            }
+            Ok(())
+        }
+        None => Err(format!("没有找到转发 {forward_id} (用 `rdog forward --list` 看)")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|item| item.to_string()).collect()
+    }
+
+    #[test]
+    fn single_spec_defaults_the_local_host_to_loopback() {
+        let (target, local, remote) = split_positional(&args(&["lab", "127.0.0.1:9222"])).unwrap();
+        assert_eq!(target, "lab");
+        assert_eq!(local.display(), "127.0.0.1:9222");
+        assert_eq!(remote.display(), "127.0.0.1:9222");
+
+        let (_, local, remote) = split_positional(&args(&["lab", "9222"])).unwrap();
+        assert_eq!(local.display(), "127.0.0.1:9222");
+        assert_eq!(remote.display(), "127.0.0.1:9222");
+    }
+
+    #[test]
+    fn port_pair_shorthand_splits_both_sides() {
+        let (_, local, remote) = split_positional(&args(&["lab", "3000:3001"])).unwrap();
+        assert_eq!(local.display(), "127.0.0.1:3000");
+        assert_eq!(remote.display(), "127.0.0.1:3001");
+    }
+
+    #[test]
+    fn two_specs_use_the_first_as_local() {
+        let (_, local, remote) =
+            split_positional(&args(&["lab", "127.0.0.1:9223", "10.0.0.5:9222"])).unwrap();
+        assert_eq!(local.display(), "127.0.0.1:9223");
+        assert_eq!(remote.display(), "10.0.0.5:9222");
+    }
+
+    #[test]
+    fn missing_spec_is_rejected_with_usage() {
+        assert!(split_positional(&args(&["lab"])).is_err());
+        assert!(split_positional(&[]).is_err());
+        assert!(split_positional(&args(&["lab", "a", "b", "c"])).is_err());
+    }
+
+    #[test]
+    fn ttl_accepts_documented_units() {
+        assert_eq!(parse_ttl(None).unwrap(), DEFAULT_TTL);
+        assert_eq!(parse_ttl(Some("90s")).unwrap(), Duration::from_secs(90));
+        assert_eq!(parse_ttl(Some("30m")).unwrap(), Duration::from_secs(1800));
+        assert_eq!(parse_ttl(Some("2h")).unwrap(), Duration::from_secs(7200));
+        assert_eq!(parse_ttl(Some("120")).unwrap(), Duration::from_secs(120));
+        assert!(parse_ttl(Some("1s")).is_err());
+        assert!(parse_ttl(Some("99h")).is_err());
+        assert!(parse_ttl(Some("abc")).is_err());
+    }
+}

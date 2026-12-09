@@ -289,6 +289,17 @@ impl ControlActionExecutor for SystemControlActionExecutor {
                 )
             }
             ControlCommand::Cancel(request) => execute_cancel(request, &self.cancel_registry),
+            // 端口转发只能在流式会话上认领 (specs/rdog-port-forward-plan.md):
+            // 走到通用 executor 说明请求是从 one-shot query 来的, 那里没有回程数据通道。
+            ControlCommand::ForwardOpen(_) | ControlCommand::ForwardClose(_) => Err(
+                io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    format!(
+                        "{{\"error_code\":\"{}\",\"error\":\"@forward 需要流式控制会话 (TCP/WebSocket 长连接或 Zenoh session bridge), one-shot 请求没有回程数据通道\"}}",
+                        crate::control_forward::ERROR_STREAMING_REQUIRED
+                    ),
+                ),
+            ),
             ControlCommand::ComputerAct(request) => crate::control_computer_act::execute_computer_act(request, cancel),
             ControlCommand::Paste(request) => execute_paste(request),
             ControlCommand::Ping => Ok(ActionExecutionResult {

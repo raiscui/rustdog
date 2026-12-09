@@ -238,6 +238,10 @@ Issues 和 Wayfinder maps 使用 GitHub Issues。详见 `docs/agents/issue-track
   - 用途: 说明哪些旧支线六文件已完成检索总结并迁入 `archive/branch_contexts/`
   - 何时阅读: 需要追溯旧支线文件为什么被归档、或想快速定位归档后的支线目录时
 
+- `specs/rdog-port-forward-plan.md`
+  - 主题: `rdog forward` —— 远端 loopback 服务映射到本机 loopback (CDP / HTTP API / MCP 调试)
+  - 用途: 固定监听在客户端进程、`@forward-*` 帧族 (多流 + 半关闭)、loopback-only 拨号准入、`--ttl`/`--list`/`--close` 生命周期与「数据不饿死控制面」的分道契约
+  - 何时阅读: 修改 `src/control_forward.rs` / `src/control_forward/` / `src/forward_cli.rs` / `@forward-*` 帧 / `[forward]` 配置, 或排查「本地端口没起来 / 半关闭丢尾段 / 转发时 ping 变慢 / 非 loopback 目标被拒」前
 - `specs/rdog-task-spawn-control-plan.md`
   - 主题: daemon 任务执行模型从"在线阻塞"演进为"提交即返回 + 可查询后台任务"的四阶段方案
   - 用途: 固定 `@spawn` / `@task-status` / `@task-output` / `@task-cancel` 四原语、Task registry 确定性状态机、进度帧走 session channel、伴生 agent(`rdog agent`)托管与 A2A 语义层衔接边界

@@ -1,7 +1,7 @@
 ---
 name: rdog-control
-version: "2.31-local-run"
-description: "Use for rdog control on a local or named machine: health, shell, GUI, browser, window, AX, PTY, flow, background tasks, companion agents, verification, and safety."
+version: "2.32-local-run"
+description: "Use for rdog control on a local or named machine: health, shell, GUI, browser, window, AX, PTY, port forward, flow, background tasks, companion agents, verification, and safety."
 ---
 
 # Rdog Control
@@ -388,6 +388,7 @@ lane - see `references/agent-messaging.md` for the full loop.
 | One shell command | `@cmd` or `@script` |
 | Finite workflow | `@flow` |
 | Stateful terminal | `rdog control TARGET --pty -- COMMAND` |
+| 远端 loopback 服务 (CDP/HTTP/MCP) 搬到本地 | `rdog forward TARGET PORT:PORT` (见下节) |
 | Long command (non-blocking) | `@spawn` then `@task-status` / `@task-output` / `@task-cancel` |
 | 跑裸 exe/安装器要退出码 (免 shell 引号) | `@run:{...}` (结构化 path+args, 见 @run 一节) |
 | Electron/Chromium DOM 级驱动 (AX 不可用/需读 JS 状态) | CDP Lane (见上; rdog 拉起 + ssh 隧道 + 裸 CDP) |
@@ -403,6 +404,30 @@ do not reset or restart a shared daemon to clear the snapshot.
 本节和上面的具体 lane 合同已经覆盖常规评测路径。若当前 cwd 没有额外参考文件,
 直接依据本 skill 和 daemon 的结构化响应继续;禁止执行 `find /`、`locate` 或其他
 无界搜索来寻找文档。只有用户明确提供了可读的绝对路径时才读取额外资料。
+
+## Port Forward (remote loopback -> local loopback)
+
+远端绑在 loopback 上的调试面 (Chrome CDP、dev HTTP API、本地 MCP) 用一条转发搬到本机:
+
+```bash
+rdog forward lab 9222:9222                    # 远端 127.0.0.1:9222 -> 本机 127.0.0.1:9222
+rdog forward lab 127.0.0.1:9222 127.0.0.1:9223  # 显式两端
+rdog forward --list                           # id / 两端地址 / 上下行字节 / 活连接数
+rdog forward --close <forward_id>
+```
+
+建立成功后本机 `curl http://127.0.0.1:<port>/...` 或 CDP 客户端直接可用。
+一条会话承载多条并发 TCP 连接 (HTTP keep-alive、多个 websocket), FIN 逐流传递。
+
+- 本端默认只绑 `127.0.0.1`; 只有 `--listen 0.0.0.0:PORT` 才对外, 回执 `exposed:true`。
+- 远端默认只能拨 loopback; 非 loopback 需 `--allow-remote-host` **且** daemon
+  `[forward].allow_non_loopback_dial = true`。
+- 寿命 `--ttl 30m` 到期自动关; 会话断 → 本地监听立即关。
+- 饱和转发期间, 用**另一条连接**发 `@ping` 仍会即答; 同一条转发会话上的其他控制指令
+  会被回 `会话正在转发端口`, 这是有意的, 不要把它当故障。
+- 错误码当结论读: `forward_remote_policy_denied` / `local_port_in_use` /
+  `forward_session_limit_reached` / `unsupported_by_target` (老 daemon)。
+- v1 不做 UDP / SOCKS / HTTP CONNECT / 反向方向 / TLS 终结。
 
 ## Failure Handling
 🔴 **For `@computer-act` responses, read `ok` first.** When `ok:false`, use

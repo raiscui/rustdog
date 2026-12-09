@@ -364,6 +364,60 @@ pub(super) fn open_daemon_session_bridge(
                         }
                     }
 
+                    // 端口转发 (specs/rdog-port-forward-plan.md): 这条 session bridge 被
+                    // `@forward` 认领后, 转发数据与生命周期帧都在 run_forward_session 里处理,
+                    // 直到客户端 `@forward-close` / TTL 到期 / 会话断。
+                    match crate::control_forward::parse_forward_open_request(line.as_ref()) {
+                        Ok(Some((request_id, request))) => {
+                            let sink_publisher = Arc::clone(&publisher);
+                            let sink: crate::control_forward::daemon::FrameSink =
+                                Arc::new(move |frame: &ControlFrame| {
+                                    publish_zenoh_text(&sink_publisher, &frame.to_wire_message())
+                                });
+                            let result = crate::control_forward::daemon::run_forward_session(
+                                request,
+                                &crate::control_forward::policy(),
+                                crate::control_forward::active_sessions(),
+                                Arc::clone(&sink),
+                                || match subscriber.recv_timeout(Duration::from_millis(250)) {
+                                    Ok(Some(sample)) => {
+                                        let sample = sample.dequeue();
+                                        match sample.payload().try_to_string() {
+                                            Ok(payload) => Ok(Some(payload.to_string())),
+                                            Err(err) => {
+                                                log::debug!(
+                                                    "forward: zenoh 入站 payload 不是字符串: {err}"
+                                                );
+                                                Ok(Some(String::new()))
+                                            }
+                                        }
+                                    }
+                                    // FIFO 的 Ok(None) 是一次等待超时, 不是 channel 关闭。
+                                    Ok(None) => Ok(Some(String::new())),
+                                    Err(_) => Ok(None),
+                                },
+                                |inbound| {
+                                    crate::control_forward::daemon::reply_for_non_forward_line(
+                                        inbound, &shell, &executor,
+                                    )
+                                },
+                            );
+                            if let Err(err) = result {
+                                let response =
+                                    crate::control_forward::render_open_error(request_id, &err);
+                                let _ = publish_zenoh_text(&publisher, &response);
+                            }
+                            continue;
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            let response =
+                                render_protocol_error_response(None, 64, &err.to_string());
+                            let _ = publish_zenoh_text(&publisher, &response);
+                            continue;
+                        }
+                    }
+
                     // Phase F-3 (ticket 03 fix): session bridge dispatcher 必须跟 executor 共享
                     // 同一 CancelRegistry, 否则 `@cancel#seq` signal 找不到 in-flight seq。
                     // 跟 zenoh_control.rs:240 一样的修法, 这是 ticket 03 跨实例 bug 的第二个 instance。
@@ -440,6 +494,14 @@ fn describe_pty_bridge_frame(frame: &ControlFrame) -> (&'static str, usize) {
         ControlFrame::PtyClosed(_) => ("pty-closed", 0),
         ControlFrame::PtyDetached(_) => ("pty-detached", 0),
         ControlFrame::PtyAttached(_) => ("pty-attached", 0),
+        ControlFrame::ForwardConnect(_) => ("forward-connect", 0),
+        ControlFrame::ForwardReady(_) => ("forward-ready", 0),
+        ControlFrame::ForwardConnected(_) => ("forward-connected", 0),
+        ControlFrame::ForwardConnectFailed(_) => ("forward-connect-failed", 0),
+        ControlFrame::ForwardData(frame) => ("forward-data", frame.data.len()),
+        ControlFrame::ForwardEof(_) => ("forward-eof", 0),
+        ControlFrame::ForwardStreamClosed(_) => ("forward-stream-closed", 0),
+        ControlFrame::ForwardClosed(_) => ("forward-closed", 0),
         ControlFrame::ResponseLine(line) => ("response-line", line.len()),
         ControlFrame::SaveFile(frame) => ("savefile", frame.data.len()),
         ControlFrame::TaskStarted(_) => ("task-started", 0),

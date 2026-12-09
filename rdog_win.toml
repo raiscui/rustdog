@@ -55,6 +55,16 @@ shell = "powershell.exe"
 # - "control": 显式 `@key` / `@paste` / `@script` 控制协议接收端
 mode = "interactive"
 
+[forward]
+# 端口转发 (`rdog forward`): 把本机 loopback 端口映射到本 daemon 所在主机的 loopback 服务。
+# 默认只允许拨 loopback 目标 —— 打开下面这项等于允许别人把本机当跳板连它所在网段的别处。
+allow_non_loopback_dial = false
+# 同一 daemon 上并发的 forward 会话上限。
+max_sessions = 8
+# 会话寿命: 客户端未指定时用 default, 请求超过 max 直接拒绝。
+default_ttl_ms = 1800000
+max_ttl_ms = 86400000
+
 [inbound]
 # 被动监听模式。
 # 这里默认开启,用于长期接收显式 control 请求。

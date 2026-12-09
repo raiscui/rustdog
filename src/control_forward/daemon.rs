@@ -1,0 +1,681 @@
+//! daemon 侧: 认领一条 `@forward` 会话, 为每条 `@forward-connect` 拨一条远端连接。
+//!
+//! 数据面与控制面在**同一条会话帧流**上, 所以这里的读循环必须便宜:
+//! - `@ping` 就地回 pong, 不进任何队列;
+//! - `@forward-data` 只把字节塞进目标 stream 的有界队列, 真正写 socket 在每 stream 的
+//!   独立线程里做。队列满 = 读循环阻塞 = TCP 背压传回对端, 不丢字节、不涨内存。
+
+use std::{
+    collections::HashMap,
+    io::{self, Read, Write},
+    net::{Shutdown, TcpStream},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc::{sync_channel, Receiver, SyncSender},
+        Arc, Mutex,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+use crate::control_frames::{
+    ControlFrame, ForwardClosedFrame, ForwardConnectFailedFrame, ForwardConnectFrame,
+    ForwardConnectedFrame, ForwardDataFrame, ForwardEofFrame, ForwardReadyFrame,
+    ForwardStreamClosedFrame,
+};
+use crate::control_protocol::ForwardOpenRequest;
+
+use super::{
+    dial_error_code, now_rfc3339, ForwardEndpoint, ForwardPolicy, DIAL_TIMEOUT,
+    FORWARD_CHUNK_BYTES, FORWARD_STREAM_QUEUE_CHUNKS,
+};
+
+/// 会话出站帧的发送口。
+pub(crate) type FrameSink = Arc<dyn Fn(&ControlFrame) -> io::Result<()> + Send + Sync>;
+
+/// 一条带 `forward_id` 的流命令。
+enum StreamCommand {
+    Data(Vec<u8>),
+    Eof,
+    Close,
+}
+
+struct StreamSlot {
+    forward_id: String,
+    tx: SyncSender<StreamCommand>,
+    /// 拨号完成后填入, 让读循环能跨线程 `shutdown` (写侧被慢读者顶住时也解得开)。
+    socket: Mutex<Option<TcpStream>>,
+    closed: AtomicBool,
+}
+
+/// 会话级计数 (供日志与后续 `@forward-status` 复用)。
+#[derive(Debug, Default)]
+struct ForwardCounters {
+    bytes_up: AtomicU64,
+    bytes_down: AtomicU64,
+    streams_total: AtomicU64,
+    streams_open: AtomicU64,
+}
+
+/// 一次 `@forward` 会话的 daemon 侧状态。
+pub(crate) struct DaemonForward {
+    forward_id: String,
+    remote: ForwardEndpoint,
+    sink: FrameSink,
+    streams: Mutex<HashMap<u32, Arc<StreamSlot>>>,
+    counters: ForwardCounters,
+    shutting_down: AtomicBool,
+}
+
+impl DaemonForward {
+    fn emit(&self, frame: &ControlFrame) -> io::Result<()> {
+        (self.sink)(frame)
+    }
+
+    fn new(forward_id: String, remote: ForwardEndpoint, sink: FrameSink) -> Self {
+        Self {
+            forward_id,
+            remote,
+            sink,
+            streams: Mutex::new(HashMap::new()),
+            counters: ForwardCounters::default(),
+            shutting_down: AtomicBool::new(false),
+        }
+    }
+}
+
+/// 会话结束的原因 (供上层决定是否继续沿用这条控制连接)。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ForwardSessionEnd {
+    /// 客户端 `@forward-close` / TTL 到期, 连接可继续用于其他控制请求。
+    Closed { reason: &'static str },
+    /// 控制连接读结束 (对端断开), 调用方应结束本连接。
+    ControlClosed,
+}
+
+/// 把一次 `@forward` 请求变成一条会话。
+///
+/// - `read_line`: 阻塞读一条控制会话帧; `Ok(None)` = 对端关闭。
+/// - `on_other_line`: 非 forward 帧 (例如 `@ping`) 的处理口, 返回 `Some(wire)` 时原样回写。
+pub(crate) fn run_forward_session<R, H>(
+    request: ForwardOpenRequest,
+    policy: &ForwardPolicy,
+    active_sessions: &AtomicU64,
+    sink: FrameSink,
+    mut read_line: R,
+    mut on_other_line: H,
+) -> io::Result<ForwardSessionEnd>
+where
+    R: FnMut() -> io::Result<Option<String>>,
+    H: FnMut(&str) -> io::Result<Option<String>>,
+{
+    let remote = ForwardEndpoint::parse(&request.remote).map_err(|err| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "{{\"error_code\":\"{}\",\"error\":\"{}\"}}",
+                super::ERROR_REMOTE_HOST_INVALID,
+                err
+            ),
+        )
+    })?;
+
+    let dial_policy = policy
+        .admit_dial(&remote, request.allow_non_loopback_dial)
+        .map_err(|message| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "{{\"error_code\":\"{}\",\"error\":\"{}\"}}",
+                    super::ERROR_REMOTE_POLICY_DENIED,
+                    json_escape(&message)
+                ),
+            )
+        })?;
+
+    let ttl = policy.resolve_ttl(request.ttl_ms).map_err(|message| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "{{\"error_code\":\"{}\",\"error\":\"{}\"}}",
+                super::ERROR_TTL_OUT_OF_RANGE,
+                json_escape(&message)
+            ),
+        )
+    })?;
+
+    if active_sessions.load(Ordering::SeqCst) >= policy.max_sessions as u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            format!(
+                "{{\"error_code\":\"{}\",\"error\":\"并发 forward 会话已达上限 {}\"}}",
+                super::ERROR_SESSION_LIMIT,
+                policy.max_sessions
+            ),
+        ));
+    }
+
+    let forward_id = uuid::Uuid::new_v4().to_string();
+    let forward = Arc::new(DaemonForward::new(forward_id.clone(), remote.clone(), sink));
+
+    let listen = request
+        .listen
+        .clone()
+        .unwrap_or_else(|| format!("127.0.0.1:{}", remote.port));
+    let exposed = listen
+        .parse::<std::net::SocketAddr>()
+        .map(|addr| !addr.ip().is_loopback())
+        .unwrap_or(false);
+
+    active_sessions.fetch_add(1, Ordering::SeqCst);
+    let _session_guard = SessionGuard {
+        active: active_sessions,
+        forward: Arc::clone(&forward),
+    };
+
+    forward.emit(&ControlFrame::ForwardReady(ForwardReadyFrame {
+        forward_id: forward_id.clone(),
+        listen,
+        remote: remote.display(),
+        ttl_ms: ttl.as_millis() as u64,
+        dial_policy: dial_policy.to_owned(),
+        exposed,
+        expires_at: now_rfc3339_after(ttl),
+    }))?;
+    log::info!(
+        "forward session ready: forward_id={}, remote={}, ttl_ms={}, dial_policy={}",
+        forward_id,
+        remote.display(),
+        ttl.as_millis(),
+        dial_policy
+    );
+
+    let deadline = Instant::now() + ttl;
+    let end: ForwardSessionEnd;
+
+    loop {
+        if Instant::now() >= deadline {
+            end = ForwardSessionEnd::Closed {
+                reason: "ttl_expired",
+            };
+            break;
+        }
+
+        let Some(line) = read_line()? else {
+            end = ForwardSessionEnd::ControlClosed;
+            break;
+        };
+        // Zenoh session bridge 的读超时用空行表示「这一轮没消息」, 不是帧。
+        if line.trim().is_empty() {
+            continue;
+        }
+
+        match handle_session_line(&forward, &line)? {
+            LineAction::Close => {
+                end = ForwardSessionEnd::Closed {
+                    reason: "client_close",
+                };
+                break;
+            }
+            LineAction::Handled => {}
+            LineAction::Other => {
+                if let Some(wire) = on_other_line(&line)? {
+                    forward.emit(&ControlFrame::ResponseLine(wire))?;
+                }
+            }
+        }
+    }
+
+    let reason = match end {
+        ForwardSessionEnd::Closed { reason } => reason,
+        ForwardSessionEnd::ControlClosed => "control_disconnect",
+    };
+    shutdown_all(&forward);
+    forward.emit(&ControlFrame::ForwardClosed(ForwardClosedFrame {
+        forward_id: forward_id.clone(),
+        reason: reason.to_owned(),
+        ended_at: now_rfc3339(),
+    }))?;
+    log::info!(
+        "forward session ended: forward_id={}, reason={reason}, streams_open={}, bytes_up={}, bytes_down={}",
+        forward_id,
+        forward.counters.streams_open.load(Ordering::SeqCst),
+        forward.counters.bytes_up.load(Ordering::SeqCst),
+        forward.counters.bytes_down.load(Ordering::SeqCst)
+    );
+
+    Ok(end)
+}
+
+struct SessionGuard<'a> {
+    active: &'a AtomicU64,
+    forward: Arc<DaemonForward>,
+}
+
+impl Drop for SessionGuard<'_> {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::SeqCst);
+        // 兜底: 任何提前 return 都不许把 stream 线程留在半开状态。
+        shutdown_all(&self.forward);
+    }
+}
+
+/// 一条会话帧的分类。
+enum LineAction {
+    Handled,
+    /// 整条转发被客户端关掉。
+    Close,
+    /// 不是 forward 帧 (例如 `@ping`), 交给调用方处理。
+    Other,
+}
+
+fn handle_session_line(forward: &Arc<DaemonForward>, line: &str) -> io::Result<LineAction> {
+    let trimmed = line.trim_end_matches(['\r', '\n']);
+
+    if trimmed.trim() == "@forward-close" || trimmed.starts_with("@forward-close:") {
+        return Ok(LineAction::Close);
+    }
+
+    if let Some(frame) = ForwardConnectFrame::parse_wire_message(trimmed)? {
+        if frame.forward_id == forward.forward_id {
+            open_stream(forward, frame.stream_id);
+        }
+        return Ok(LineAction::Handled);
+    }
+
+    if let Some(payload) = trimmed.strip_prefix("@forward-data ") {
+        let frame = ForwardDataFrame::parse_object_payload(payload)?;
+        if frame.forward_id != forward.forward_id || frame.data.is_empty() {
+            return Ok(LineAction::Handled);
+        }
+        let Ok(bytes) = base64_decode(&frame.data) else {
+            log::warn!(
+                "forward data frame 的 base64 无法解码, 丢弃: forward_id={}, stream_id={}",
+                frame.forward_id,
+                frame.stream_id
+            );
+            return Ok(LineAction::Handled);
+        };
+        forward
+            .counters
+            .bytes_up
+            .fetch_add(bytes.len() as u64, Ordering::SeqCst);
+        push_stream_command(forward, frame.stream_id, StreamCommand::Data(bytes));
+        return Ok(LineAction::Handled);
+    }
+
+    if let Some(payload) = trimmed.strip_prefix("@forward-eof ") {
+        let frame = ForwardEofFrame::parse_object_payload(payload)?;
+        if frame.forward_id == forward.forward_id {
+            push_stream_command(forward, frame.stream_id, StreamCommand::Eof);
+        }
+        return Ok(LineAction::Handled);
+    }
+
+    if let Some(payload) = trimmed.strip_prefix("@forward-stream-closed ") {
+        let frame = ForwardStreamClosedFrame::parse_object_payload(payload)?;
+        if frame.forward_id == forward.forward_id {
+            close_stream(forward, frame.stream_id, &frame.reason);
+        }
+        return Ok(LineAction::Handled);
+    }
+
+    Ok(LineAction::Other)
+}
+
+/// 转发会话期间非 forward 帧的处理口。
+///
+/// `@ping` / `@capabilities` 就地回答 (控制面不许被转发流量饿死); 其它控制指令一律
+/// 回「这条会话在转发」而不是执行 —— 执行会占住这条读循环, 把数据面一起停住。
+pub(crate) fn reply_for_non_forward_line<E: crate::control_actions::ControlActionExecutor>(
+    line: &str,
+    shell: &str,
+    executor: &E,
+) -> io::Result<Option<String>> {
+    use crate::control_protocol::{parse_control_line, ControlCommand, ControlParseResult};
+
+    let request = match parse_control_line(line) {
+        Ok(ControlParseResult::Control(request)) => request,
+        Ok(ControlParseResult::LiteralShellLine(_)) => {
+            return Ok(Some(crate::control_core::render_protocol_error_response(
+                None,
+                69,
+                "转发会话上只接受 @forward-* 帧与 @ping; shell 行请另开一条连接",
+            )))
+        }
+        Err(err) => {
+            return Ok(Some(crate::control_core::render_protocol_error_response(
+                None,
+                64,
+                &err.to_string(),
+            )))
+        }
+    };
+
+    match request.command {
+        ControlCommand::Ping | ControlCommand::Capabilities => {
+            let outcome = crate::control_core::execute_explicit_control_request(
+                &request,
+                shell,
+                executor,
+                &crate::cancellation::CancelRegistry::new(),
+            );
+            Ok(outcome
+                .outbound_frames
+                .into_iter()
+                .find_map(|frame| match frame {
+                    ControlFrame::ResponseLine(line) => Some(line),
+                    _ => None,
+                }))
+        }
+        _ => Ok(Some(crate::control_core::render_protocol_error_response(
+            request.request_id,
+            69,
+            "这条控制会话正在转发端口; 其它控制指令请在另一条连接上发",
+        ))),
+    }
+}
+
+fn push_stream_command(forward: &Arc<DaemonForward>, stream_id: u32, command: StreamCommand) {
+    let slot = forward
+        .streams
+        .lock()
+        .ok()
+        .and_then(|streams| streams.get(&stream_id).cloned());
+    let Some(slot) = slot else {
+        return;
+    };
+    // 满队列就阻塞: 背压要真的传回对端, 而不是把字节丢进内存。
+    let _ = slot.tx.send(command);
+}
+
+fn open_stream(forward: &Arc<DaemonForward>, stream_id: u32) {
+    let mut streams = match forward.streams.lock() {
+        Ok(streams) => streams,
+        Err(_) => return,
+    };
+    if streams.contains_key(&stream_id) {
+        return;
+    }
+
+    let (tx, rx) = sync_channel(FORWARD_STREAM_QUEUE_CHUNKS);
+    let slot = Arc::new(StreamSlot {
+        forward_id: forward.forward_id.clone(),
+        tx,
+        socket: Mutex::new(None),
+        closed: AtomicBool::new(false),
+    });
+    streams.insert(stream_id, Arc::clone(&slot));
+    forward.counters.streams_total.fetch_add(1, Ordering::SeqCst);
+    forward.counters.streams_open.fetch_add(1, Ordering::SeqCst);
+    drop(streams);
+
+    let forward = Arc::clone(forward);
+    let thread_name = format!("rdog-forward-{}-{stream_id}", forward.forward_id);
+    let spawned = thread::Builder::new().name(thread_name).spawn({
+        let forward = Arc::clone(&forward);
+        let slot = Arc::clone(&slot);
+        move || run_stream(forward, slot, stream_id, rx)
+    });
+    if let Err(err) = spawned {
+        log::warn!(
+            "forward stream thread 起不来: forward_id={}, stream_id={stream_id}, error={err}",
+            forward.forward_id
+        );
+        close_stream(&forward, stream_id, "local_reset");
+    }
+}
+
+/// 一条 stream 的完整生命周期: 拨号 → (读线程 ‖ 写线程) → 收口。
+fn run_stream(
+    forward: Arc<DaemonForward>,
+    slot: Arc<StreamSlot>,
+    stream_id: u32,
+    rx: Receiver<StreamCommand>,
+) {
+    let socket = match dial(&forward.remote) {
+        Ok(socket) => socket,
+        Err(err) => {
+            let code = dial_error_code(&err);
+            log::info!(
+                "forward dial failed: forward_id={}, stream_id={stream_id}, code={code}, error={err}",
+                forward.forward_id
+            );
+            let _ = forward.emit(&ControlFrame::ForwardConnectFailed(
+                ForwardConnectFailedFrame {
+                    forward_id: forward.forward_id.clone(),
+                    stream_id,
+                    code: code.to_owned(),
+                    message: err.to_string(),
+                },
+            ));
+            close_stream(&forward, stream_id, "dial_failed");
+            return;
+        }
+    };
+
+    let _ = socket.set_nodelay(true);
+    if let Ok(mut guard) = slot.socket.lock() {
+        *guard = socket.try_clone().ok();
+    }
+    let _ = forward.emit(&ControlFrame::ForwardConnected(ForwardConnectedFrame {
+        forward_id: forward.forward_id.clone(),
+        stream_id,
+        remote_addr: socket.peer_addr().ok().map(|addr| addr.to_string()),
+    }));
+
+    let read_socket = match socket.try_clone() {
+        Ok(socket) => socket,
+        Err(err) => {
+            log::warn!(
+                "forward stream 读侧复制 socket 失败: forward_id={}, stream_id={stream_id}, error={err}",
+                forward.forward_id
+            );
+            close_stream(&forward, stream_id, "local_reset");
+            return;
+        }
+    };
+
+    let reader = {
+        let forward = Arc::clone(&forward);
+        let slot = Arc::clone(&slot);
+        thread::Builder::new().spawn(move || read_remote(forward, slot, stream_id, read_socket))
+    };
+    let reader = match reader {
+        Ok(handle) => handle,
+        Err(err) => {
+            log::warn!(
+                "forward stream 读线程起不来: forward_id={}, stream_id={stream_id}, error={err}",
+                forward.forward_id
+            );
+            let _ = socket.shutdown(Shutdown::Both);
+            close_stream(&forward, stream_id, "local_reset");
+            return;
+        }
+    };
+
+    let mut socket = socket;
+    let mut wrote_eof = false;
+    while let Ok(command) = rx.recv() {
+        match command {
+            StreamCommand::Data(bytes) => {
+                if let Err(err) = socket.write_all(&bytes) {
+                    log::debug!(
+                        "forward stream 写远端失败: forward_id={}, stream_id={stream_id}, error={err}",
+                        forward.forward_id
+                    );
+                    let _ = socket.shutdown(Shutdown::Both);
+                    close_stream(&forward, stream_id, "remote_reset");
+                    let _ = reader.join();
+                    return;
+                }
+            }
+            StreamCommand::Eof => {
+                if !wrote_eof {
+                    wrote_eof = true;
+                    let _ = socket.shutdown(Shutdown::Write);
+                }
+            }
+            StreamCommand::Close => {
+                // 队列已空: 这时才关 socket, 队列里的字节不会丢。
+                let _ = socket.shutdown(Shutdown::Both);
+                let _ = reader.join();
+                return;
+            }
+        }
+    }
+}
+
+fn read_remote(
+    forward: Arc<DaemonForward>,
+    slot: Arc<StreamSlot>,
+    stream_id: u32,
+    mut socket: TcpStream,
+) {
+    let mut buffer = vec![0_u8; FORWARD_CHUNK_BYTES];
+    loop {
+        match socket.read(&mut buffer) {
+            Ok(0) => {
+                let _ = forward.emit(&ControlFrame::ForwardEof(ForwardEofFrame {
+                    forward_id: forward.forward_id.clone(),
+                    stream_id,
+                }));
+                close_stream(&forward, stream_id, "peer_closed");
+                return;
+            }
+            Ok(len) => {
+                forward
+                    .counters
+                    .bytes_down
+                    .fetch_add(len as u64, Ordering::SeqCst);
+                let frame = ControlFrame::ForwardData(ForwardDataFrame {
+                    forward_id: forward.forward_id.clone(),
+                    stream_id,
+                    data: base64_encode(&buffer[..len]),
+                });
+                if forward.emit(&frame).is_err() {
+                    close_stream(&forward, stream_id, "control_disconnect");
+                    return;
+                }
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                if slot.closed.load(Ordering::SeqCst) {
+                    return;
+                }
+                continue;
+            }
+            Err(err) => {
+                log::debug!(
+                    "forward stream 读远端失败: forward_id={}, stream_id={stream_id}, error={err}",
+                    forward.forward_id
+                );
+                close_stream(&forward, stream_id, "remote_reset");
+                return;
+            }
+        }
+    }
+}
+
+/// 关闭一条 stream (幂等): 只第一次真正发 `@forward-stream-closed` 并收线程。
+///
+/// `Close` 排到写队列**尾部**而不是就地 shutdown —— 远端刚读到的数据可能还在
+/// 队列里, 就地关 socket 会把它们丢掉 (半关闭时正好是响应的尾段)。
+fn close_stream(forward: &Arc<DaemonForward>, stream_id: u32, reason: &str) {
+    let slot = forward
+        .streams
+        .lock()
+        .ok()
+        .and_then(|mut streams| streams.remove(&stream_id));
+    let Some(slot) = slot else {
+        return;
+    };
+    if slot.closed.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    forward.counters.streams_open.fetch_sub(1, Ordering::SeqCst);
+    let _ = slot.tx.send(StreamCommand::Close);
+    let _ = forward.emit(&ControlFrame::ForwardStreamClosed(
+        ForwardStreamClosedFrame {
+            forward_id: slot.forward_id.clone(),
+            stream_id,
+            reason: reason.to_owned(),
+        },
+    ));
+}
+
+/// 兜底收口 (会话结束 / 线程起不来): 立刻断, 不再等队列。
+fn abort_stream(forward: &Arc<DaemonForward>, stream_id: u32) {
+    if let Ok(mut streams) = forward.streams.lock() {
+        if let Some(slot) = streams.remove(&stream_id) {
+            if !slot.closed.swap(true, Ordering::SeqCst) {
+                forward.counters.streams_open.fetch_sub(1, Ordering::SeqCst);
+            }
+            let locked = slot.socket.lock();
+            if let Ok(mut guard) = locked {
+                if let Some(socket) = guard.take() {
+                    let _ = socket.shutdown(Shutdown::Both);
+                }
+            }
+            let _ = slot.tx.send(StreamCommand::Close);
+        }
+    }
+}
+
+fn shutdown_all(forward: &Arc<DaemonForward>) {
+    if forward.shutting_down.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let stream_ids = forward
+        .streams
+        .lock()
+        .map(|streams| streams.keys().copied().collect::<Vec<_>>())
+        .unwrap_or_default();
+    for stream_id in stream_ids {
+        abort_stream(forward, stream_id);
+    }
+}
+
+fn dial(remote: &ForwardEndpoint) -> io::Result<TcpStream> {
+    let addr = remote.resolve()?;
+    TcpStream::connect_timeout(&addr, DIAL_TIMEOUT)
+}
+
+fn json_escape(input: &str) -> String {
+    let mut escaped = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '"' => escaped.push_str("\\\""),
+            '\\' => escaped.push_str("\\\\"),
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            '\t' => escaped.push_str("\\t"),
+            ch if ch.is_control() => escaped.push_str(&format!("\\u{:04x}", ch as u32)),
+            ch => escaped.push(ch),
+        }
+    }
+    escaped
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
+    BASE64_STANDARD.encode(bytes)
+}
+
+fn base64_decode(text: &str) -> Result<Vec<u8>, base64::DecodeError> {
+    use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
+    BASE64_STANDARD.decode(text.as_bytes())
+}
+
+fn now_rfc3339_after(ttl: Duration) -> String {
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|value| value.as_millis())
+        .unwrap_or_default()
+        + ttl.as_millis();
+    super::format_unix_millis(millis)
+}

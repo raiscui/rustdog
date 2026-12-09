@@ -47,6 +47,7 @@ CLASSIFICATION: dict[str, str] = {
     "iroh_bulk_abort_resume": "unix",
     "iroh_reverse_upload": "unix",
     "control_lanes": "unix",
+    "control_forward": "unix",
     "control_mode": "unix",
     "control_pty": "unix",
     "control_tty": "unix",

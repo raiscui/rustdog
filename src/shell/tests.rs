@@ -35,6 +35,12 @@ impl ControlActionExecutor for FakeExecutor {
             ControlCommand::Cdp(_)
             | ControlCommand::CdpTargets(_)
             | ControlCommand::CdpEval(_) => b"CDP:mock\n".to_vec(),
+            ControlCommand::ForwardOpen(request) => {
+                format!("FORWARD:{}\n", request.remote).into_bytes()
+            }
+            ControlCommand::ForwardClose(request) => {
+                format!("FORWARD_CLOSE:{}\n", request.forward_id).into_bytes()
+            }
             ControlCommand::FilePutFile(_)
             | ControlCommand::FileGetFile(_)
             | ControlCommand::FileChunk(_)

@@ -15,6 +15,7 @@ It still supports the original port listener and reverse shell workflows, but th
 - `rdog control` for explicit line-control commands over TCP, WebSocket, or Zenoh
 - Zenoh target-name discovery for LAN and reachable remote networks
 - real remote PTY sessions for TUI programs such as `codex`, `vim`, shells, and REPLs
+- `rdog forward`: map a remote loopback service (CDP, HTTP API, MCP) onto a local loopback port
 - GUI-oriented actions such as `@key`, `@paste`, `@screenshot`, `@click`, `@drag`, and `@wheel`
 - structured responses that are easy for a code agent to parse
 - background task primitives (`@spawn` / `@task-status` / `@task-output` / `@task-cancel`) so long commands never block a control session
@@ -54,6 +55,7 @@ New deployments should use `rdog_*` config files, `RDOG_` environment variables,
 | Daemon | `rdog daemon ...` | You want long-running config-driven behavior. |
 | Hidden daemon | `rdog hidden-daemon ...` | You want a Windows-only hidden resident daemon process. |
 | Control client | `rdog control ...` | You want line-control, PTY, screenshot, key/paste, or Zenoh target-name control. |
+| Port forward | `rdog forward ...` | A remote loopback service (CDP, HTTP API, MCP) should answer on this machine's loopback. |
 
 ## Install
 
@@ -292,6 +294,8 @@ The usual shape is:
 | PTY detach | `@pty-detach:{session_id:"..."}` | `@pty-detached ...` | Keep remote PTY running |
 | PTY attach | `@pty-attach:{session_id:"..."}` | `@pty-attached ...` | Reclaim remote PTY |
 | PTY close | `@pty-close:{session_id:"..."}` | `@pty-closed ...` | Terminate remote PTY |
+| Forward | `@forward:{remote:"127.0.0.1:9222",listen:"127.0.0.1:9222"}` | `@forward-ready`, `@forward-data`, `@forward-closed` | Map a remote loopback service onto local loopback |
+| Forward close | `@forward-close:{forward_id:"..."}` | `@forward-closed ...` | End one forward session |
 | Background spawn | `@spawn#1:cargo build --release` | `@response {"id":1,"task":"t-a1b2c3d4","state":"running"}` | Long commands without blocking the session |
 | Task status / output / cancel | `@task-status:t-...` / `@task-output:t-...` / `@task-cancel:t-...` | structured `@response` (state machine + tail output) | Manage background tasks |
 | Agent mailbox | `@agent-register:NAME` / `@agent-inbox:NAME` / `@agent-ack:NAME:MSG_ID` | structured `@response` | Companion-agent message loop (at-least-once) |
@@ -333,6 +337,43 @@ Important behavior:
 For the formal protocol, see [`specs/control-line-protocol.md`](./specs/control-line-protocol.md).
 
 For the PTY lifecycle, detach / attach, and resize rules, see [`specs/pty-control-plan.md`](./specs/pty-control-plan.md).
+
+### Remote loopback port forward
+
+A remote debug surface (Chrome CDP on `127.0.0.1:9222`, a dev HTTP API, a local MCP server) is
+bound to the remote host's loopback and cannot be reached directly. `rdog forward` re-publishes it
+on **this** machine's loopback over one control session:
+
+```sh
+rdog forward lab 127.0.0.1:9222 127.0.0.1:9222   # 远端 Chrome 的 CDP
+rdog forward lab 3000:3000                       # 简写: 两端同号, 默认 127.0.0.1
+rdog forward lab 127.0.0.1:9222                  # 省略后一段 = 本地同号
+rdog forward --list                              # local addr / remote addr / bytes / conns
+rdog forward --close <forward_id>                # 结束一条转发
+```
+
+Then `curl http://127.0.0.1:9222/json/version` or a CDP client just works from this machine.
+
+| Option | Meaning |
+| --- | --- |
+| `--listen 0.0.0.0:9222` | 只在显式指定时才对外监听; 回执里 `exposed:true` 且 `--list` 标 `*exposed*` |
+| `--ttl 30m` | 会话寿命 (默认 30m, 上限 24h); 到期 daemon 主动关 |
+| `--allow-remote-host` | 允许拨非 loopback 目标; daemon 侧还需 `[forward].allow_non_loopback_dial` |
+| `--json` | 回执与 `--list` 用 JSON 输出 |
+
+行为边界:
+
+- 本端监听默认只绑 `127.0.0.1`; 远端拨号默认只允许 loopback (`127.0.0.1` / `::1` / `localhost`)。
+- 一条会话承载多条并发 TCP 连接 (HTTP keep-alive、CDP 的多个 websocket), 半关闭 (FIN) 逐流传递。
+- 转发流量与 `@ping` 分道: 饱和时另一条连接上的 `@ping` 仍在既有预算内回 `pong`。
+- 会话断 → 本地监听立即关闭; `--ttl` 到期、SIGINT、`--close` 都会清理本地端口。
+- v1 不做: UDP / SOCKS / HTTP CONNECT / 反向方向 / 第三方中继 / TLS 终结 / 端口段。
+
+拒绝与错误码直接写在回执里: `forward_remote_policy_denied`、`forward_remote_host_invalid`、
+`forward_session_limit_reached`、`forward_ttl_out_of_range`、`local_port_in_use`,
+以及对老 daemon 的 `unsupported_by_target`。
+
+协议帧、准入策略与验证矩阵见 [`specs/rdog-port-forward-plan.md`](./specs/rdog-port-forward-plan.md)。
 
 For background tasks, task progress frames, companion agents, and the mailbox contract, see [`specs/rdog-task-spawn-control-plan.md`](./specs/rdog-task-spawn-control-plan.md) and [`specs/rdog-agent-messaging-plan.md`](./specs/rdog-agent-messaging-plan.md).
 

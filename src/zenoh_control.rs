@@ -30,7 +30,8 @@ mod target_resolve;
 
 use self::client_pty::{
     build_client_session_bridge, close_client_session_bridge, execute_remote_request,
-    run_client_pty_attach_over_session_bridge_owned, run_client_pty_over_session_bridge_owned,
+    run_client_forward_over_session_bridge, run_client_pty_attach_over_session_bridge_owned,
+    run_client_pty_over_session_bridge_owned,
     run_client_pty_over_session_bridge_tty, ZenohClientSessionBridge,
 };
 use self::daemon_bridge::open_daemon_session_bridge;
@@ -919,6 +920,44 @@ pub fn run_client_pty_control(
     )?;
 
     run_client_pty_over_session_bridge_owned(session_bridge, open_line, true)
+}
+
+/// `rdog forward` 的 Zenoh 客户端入口 (specs/rdog-port-forward-plan.md)。
+pub fn run_client_forward(
+    namespace: String,
+    target_name: Option<String>,
+    router_entrypoints: Vec<String>,
+    request_timeout_ms: u64,
+    options: crate::control_forward::client::ForwardClientOptions,
+) -> io::Result<crate::control_forward::client::ForwardRunEnd> {
+    let router_entrypoints = zenoh_runtime::resolve_client_connect_endpoints(
+        &router_entrypoints,
+        Duration::from_millis(request_timeout_ms),
+        zenoh_runtime::UnixpipeClientProbe::new(Some(&namespace), target_name.as_deref()),
+    )?;
+    let session = zenoh_runtime::open_client_session(&router_entrypoints)?;
+    let current_target = resolve_target(
+        &session,
+        &namespace,
+        target_name.as_deref(),
+        Duration::from_millis(request_timeout_ms),
+    )?;
+    log::info!(
+        "zenoh client forward target selected: service_name(daemon_name)={}, member_id={}, control_key={}, entrypoints={:?}",
+        current_target.daemon_name,
+        crate::zenoh_identity::member_id_from_daemon_name(&current_target.daemon_name),
+        current_target.control_key,
+        router_entrypoints
+    );
+    let session_bridge = build_client_session_bridge(
+        &session,
+        &current_target.keyexpr_root,
+        &namespace,
+        &current_target.control_key,
+        Duration::from_millis(request_timeout_ms),
+    )?;
+
+    run_client_forward_over_session_bridge(session_bridge, options)
 }
 
 pub fn run_client_pty_attach(
