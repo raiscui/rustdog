@@ -358,12 +358,17 @@ Then `curl http://127.0.0.1:9222/json/version` or a CDP client just works from t
 | --- | --- |
 | `--listen 0.0.0.0:9222` | 只在显式指定时才对外监听; 回执里 `exposed:true` 且 `--list` 标 `*exposed*` |
 | `--ttl 30m` | 会话寿命 (默认 30m, 上限 24h); 到期 daemon 主动关 |
-| `--allow-remote-host` | 允许拨非 loopback 目标; daemon 侧还需 `[forward].allow_non_loopback_dial` |
+| `--allow-remote-host` | 可选: 在 loopback-only 的 daemon 上提前声明意图 (真正放行的是 daemon 的 `[forward].dial_policy`) |
 | `--json` | 回执与 `--list` 用 JSON 输出 |
 
 行为边界:
 
 - 本端监听默认只绑 `127.0.0.1`; 远端拨号默认只允许 loopback (`127.0.0.1` / `::1` / `localhost`)。
+- 放开到哪里由**被控机自己的配置**决定: `[forward].dial_policy = "loopback_only" | "any" | "allow_hosts"`
+  (+ `allow_hosts = ["10.0.0.0/8", "192.168.5.7"]`)。策略放开后 agent 不必再逐次加开关、也不必逐端口预配置;
+  旧开关 `allow_non_loopback_dial = true` 仍等价于 `"any"`。回执里 `dial_policy` 写明依据
+  (`loopback_only` / `daemon_any` / `daemon_allow_hosts`), `--list` 给非 loopback 拨号标 `*remote*`。
+- `@capabilities.port_forward` 直接读出那台 daemon 的 `dial_policy` 与 `allow_hosts`, 先读一次再决定, 不必被拒试错。
 - 一条会话承载多条并发 TCP 连接 (HTTP keep-alive、CDP 的多个 websocket), 半关闭 (FIN) 两个方向逐流传递。
 - 单会话并发流上限 128, 超限回 `forward_stream_limit_reached`; `--list` 的 `REJ` 列显示被拒连接数。
 - 单条流积压超过 2 MiB 时关掉该流 (`stream_overloaded`), 控制面与其它流继续服务 —— 慢读者不会拖垮整条会话。
@@ -371,7 +376,7 @@ Then `curl http://127.0.0.1:9222/json/version` or a CDP client just works from t
 - 会话断 → 本地监听立即关闭; `--ttl` 到期、SIGINT、`--close` 都会清理本地端口。
 - v1 不做: UDP / SOCKS / HTTP CONNECT / 反向方向 / 第三方中继 / TLS 终结 / 端口段。
 
-拒绝与错误码直接写在回执里: `forward_remote_policy_denied`、`forward_non_loopback_dial_disabled`、`forward_remote_host_invalid`、
+拒绝与错误码直接写在回执里: `forward_remote_policy_denied`、`forward_non_loopback_dial_disabled`、`forward_remote_host_not_allowed`、`forward_remote_host_invalid`、
 `forward_session_limit_reached`、`forward_ttl_out_of_range`、`local_port_in_use`、
 `local_listen_failed` (权限 / 地址问题, 与端口占用分开), 以及对老 daemon 的 `unsupported_by_target`。
 

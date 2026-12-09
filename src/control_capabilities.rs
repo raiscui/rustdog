@@ -62,8 +62,9 @@ struct CapabilitySet {
     /// 非 platform probe — disabled 是安全默认而非"平台不支持"。
     cdp: CapabilityEntry,
     /// 端口转发 (specs/rdog-port-forward-plan.md): 老 daemon 没有这一项,
-    /// 客户端据此在发起前就能报清楚「目标不支持」而不是挂住。
-    port_forward: CapabilityEntry,
+    /// 客户端据此在发起前就能报清楚「目标不支持」而不是挂住。比普通能力多两项
+    /// 策略读数, 让 agent 先读一次就知道能不能拨非 loopback 目标。
+    port_forward: PortForwardCapability,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -78,6 +79,19 @@ struct CapabilityEntry {
     failure_hints: Vec<&'static str>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     notes: Vec<&'static str>,
+}
+
+/// `port_forward` 能力 + 那台 daemon 的 `[forward]` 拨号策略。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct PortForwardCapability {
+    status: CapabilityStatus,
+    backend: &'static str,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    notes: Vec<&'static str>,
+    /// `loopback_only` / `any` / `allow_hosts` —— 与真正放行的那份策略同源。
+    dial_policy: &'static str,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    allow_hosts: Vec<String>,
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize)]
@@ -169,10 +183,7 @@ fn build_capabilities_report(snapshot: CapabilityProbeSnapshot) -> CapabilitiesR
         window_control: window_control_capability(&snapshot),
         type_text: type_text_capability(&snapshot),
         cdp: cdp_capability(),
-        port_forward: available(
-            "session-bridge",
-            vec!["loopback_only_dial_default", "@forward-* frames on a streaming session"],
-        ),
+        port_forward: port_forward_capability(),
     };
 
     let status = if report_has_permission_denied(&capabilities) {
@@ -410,6 +421,28 @@ fn available(backend: &'static str, notes: Vec<&'static str>) -> CapabilityEntry
         permissions: Vec::new(),
         failure_hints: Vec::new(),
         notes,
+    }
+}
+
+/// `port_forward` 的读数来自 daemon 启动时装入的 `[forward]` 策略 —— `@capabilities`
+/// 与真正放行的那份策略是同一个来源, 不会出现「读数说能拨、实际被拒」。
+fn port_forward_capability() -> PortForwardCapability {
+    let policy = crate::control_forward::policy();
+    let dial_policy = policy.dial_policy_name();
+    let mut notes = vec!["@forward-* frames on a streaming session"];
+    if dial_policy == "loopback_only" {
+        notes.push("loopback_only_dial_default");
+    }
+    PortForwardCapability {
+        status: CapabilityStatus::Available,
+        backend: "session-bridge",
+        notes,
+        dial_policy,
+        allow_hosts: if dial_policy == "allow_hosts" {
+            policy.allow_hosts.clone()
+        } else {
+            Vec::new()
+        },
     }
 }
 

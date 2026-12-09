@@ -49,7 +49,7 @@ sequenceDiagram
 
     F->>F: bind 127.0.0.1:9222
     F->>D: @forward:{remote:"127.0.0.1:9222",...}
-    D-->>F: @forward-ready {"forward_id":"...","dial_policy":"loopback_only"}
+    D-->>F: @forward-ready {"forward_id":"...","dial_policy":"loopback_only|daemon_any|daemon_allow_hosts"}
     App->>F: TCP connect 127.0.0.1:9222
     F->>D: @forward-connect {"stream_id":1}
     D->>S: TCP connect 127.0.0.1:9222
@@ -79,7 +79,7 @@ sequenceDiagram
 
 ```text
 @forward:{remote:"127.0.0.1:9222",listen:"127.0.0.1:9222",ttl_ms:1800000}
-@forward:{remote:"127.0.0.1:9222",listen:"0.0.0.0:9222",ttl_ms:1800000,allow_non_loopback_dial:false}
+@forward:{remote:"10.0.0.5:80",listen:"127.0.0.1:8080",ttl_ms:1800000,allow_non_loopback_dial:false}
 ```
 
 字段:
@@ -87,25 +87,38 @@ sequenceDiagram
 - `remote`: 被控端要拨的目标 (`host:port`; 省略 host 时按 `127.0.0.1`)。
 - `listen`: 本端监听地址, **只用于回执与 `--list` 显示**, daemon 不 bind 它。
 - `ttl_ms`: 会话寿命上限, 到期 daemon 主动 `@forward-closed {reason:"ttl_expired"}`。
-- `allow_non_loopback_dial`: 客户端开关; 为 true 时请求 daemon 允许拨非 loopback 目标,
-  最终仍由 daemon 侧策略判定 (见「准入策略」)。
+- `allow_non_loopback_dial`: 客户端的**意图声明** (`--allow-remote-host`)。它不再能单独
+  放行任何东西: 非 loopback 目标能不能拨, 只由 daemon 的 `[forward].dial_policy` 决定
+  (见「准入策略」)。保留这个字段是为了让拒绝原因码分得开。
 
 `listen` 缺省为 `127.0.0.1:<remote port>`; `remote` 缺省 host 为 `127.0.0.1`。
 
 ### 回执: 建 / 拒
 
 ```text
-@forward-ready {"forward_id":"...","listen":"127.0.0.1:9222","remote":"127.0.0.1:9222","ttl_ms":1800000,"dial_policy":"loopback_only","exposed":false,"expires_at":"2026-12-09T13:01:48Z"}
+@forward-ready {"forward_id":"...","listen":"127.0.0.1:9222","remote":"10.0.0.5:80","ttl_ms":1800000,"dial_policy":"daemon_allow_hosts","exposed":false,"expires_at":"2026-12-09T13:01:48Z"}
 ```
 
 `@forward-ready` 是**唯一的建立成功信号**。客户端在收到它之前不许把「已就绪」写进 `--list`。
+
+`dial_policy` 报的是**这次放行的依据**, 不是配置里的字面值:
+
+| `dial_policy` | 含义 |
+| --- | --- |
+| `loopback_only` | 目标是 loopback (解析后仍全部是 loopback) |
+| `daemon_any` | daemon 配置 `dial_policy = "any"` 放行了非 loopback 目标 |
+| `daemon_allow_hosts` | daemon 配置 `dial_policy = "allow_hosts"` 且解析出的每个地址都在白名单内 |
+
+客户端回执 (`rdog forward --json`) 另带 `client_declared: bool` = 客户端是否带了
+`--allow-remote-host`。它只是声明, 不是放行依据。
 
 拒绝走普通 `@response` 错误对象, 带稳定 `error_code`:
 
 | error_code | 含义 | 客户端处置 |
 | --- | --- | --- |
-| `forward_remote_policy_denied` | 目标不是 loopback, 且客户端没带 `--allow-remote-host` | 报策略拒绝 + 原因码, 不重试 |
-| `forward_non_loopback_dial_disabled` | 客户端允许了, 但 daemon `[forward].allow_non_loopback_dial` 仍是 false | 报 daemon 策略 + 原因码 |
+| `forward_remote_policy_denied` | 目标不是 loopback, daemon 是 `loopback_only`, 且客户端没带 `--allow-remote-host` | 报策略拒绝 + 原因码, 不重试; 提示指向 daemon 的 `[forward].dial_policy` |
+| `forward_non_loopback_dial_disabled` | 同上, 但客户端带了 `--allow-remote-host` (声明了意图) | 报 daemon 策略 + 原因码: 开关在 daemon 侧, 不在客户端 |
+| `forward_remote_host_not_allowed` | daemon 是 `allow_hosts`, 解析出的**某个**地址不在白名单内 | 报原因码 + 点名白名单与被拒地址; 改 daemon 配置才能放行 |
 | `forward_remote_host_invalid` | 目标地址无法解析 / 端口为 0 | 报地址非法 |
 | `forward_session_limit_reached` | 同一 daemon 上并发的 forward 会话太多 | 报资源上限 |
 | `forward_requires_streaming_session` | 请求走的是 one-shot query, 不是流式会话 | 客户端改走会话入口 |
@@ -161,32 +174,86 @@ sequenceDiagram
 
 ## 准入策略 (daemon 侧)
 
-两条独立规则, 都 fail closed:
+三条独立规则, 都 fail closed:
 
 1. **本端监听默认只绑 `127.0.0.1`**。只有显式 `--listen 0.0.0.0:PORT` 才对外, 且回执里
    `exposed: true` + 人读文案写明"本机对外暴露", `--list` 同样标出来。
-2. **远端拨号默认只允许 loopback** (`127.0.0.1` / `::1` / `localhost`)。指向别处时:
-   - 客户端未带 `--allow-remote-host` → daemon 直接拒, `forward_remote_policy_denied`;
-   - 客户端带了, 但 daemon 配置 `[forward].allow_non_loopback_dial = false` (默认) →
-     `forward_remote_policy_denied` (同样码, `message` 点明是 daemon 策略);
-   - 两边都允许 → 放行, 回执里 `dial_policy:"explicit_allow"`。
+2. **远端拨号默认只允许 loopback**。放开到哪一步由**被控机自己的配置**决定 (`[forward].dial_policy`),
+   客户端不能单独放行任何东西。
+3. **目标地址只解析一次**: 会话建立时解析, 用这一份结果判策略, 并把地址钉进会话; 每条流的拨号
+   只用钉住的那几个地址。
 
-解析目标地址时按**字面 IP / 主机名**判: `127.0.0.0/8`、`::1`、`localhost` 视为 loopback;
-其余一律非 loopback。不解析 DNS 后再判 loopback (域名解析结果可随环境变化, 判据不稳定)。
+### `[forward].dial_policy`
 
-`localhost` 是唯一「按名字放行」的端点, 所以拨号时补一道:**解析出来的地址必须仍是 loopback**
-才允许连 (hosts/DNS 把 `localhost` 指到别处时就地拒绝, 而不是连到解析器指的地方)。拨号按解析
-结果逐个尝试, 不只看第一个 (服务只听 v4 而 `::1` 排在前时不该连不上)。
+| 取值 | 允许拨到 |
+| --- | --- |
+| `"loopback_only"` (默认) | `127.0.0.0/8`、`::1`、`localhost` —— 与放开前等价 |
+| `"any"` | 任意目标地址、任意端口, 由这台机器的配置明确写下 |
+| `"allow_hosts"` | 只拨 `[forward].allow_hosts` 里的网段/主机; **不按端口配** |
 
-daemon 配置 (三份平台模板文件同步):
+`allow_hosts` 接受单个 IP (`192.168.5.7`) 或 CIDR (`10.0.0.0/8`), IPv4 / IPv6 均可。
+判定对象是**解析后的地址**, 不是字面主机名。
+
+**旧开关兼容**: `allow_non_loopback_dial = true` 等价 `dial_policy = "any"`; `false` 等价
+`"loopback_only"`。两个键**同时显式写且语义矛盾**时是配置错误 (拒绝启动, 不静默取其一);
+语义一致 (`true` + `"any"` 或 `false` + `"loopback_only"`) 照常可用。`allow_hosts` 非空但
+`dial_policy` 不是 `"allow_hosts"` 也是配置错误 —— 那是会被静默忽略的安全配置。
+`dial_policy = "allow_hosts"` 配空名单同样是配置错误 (等于全部拒绝, 不如直接写 `loopback_only`)。
+
+### 判定顺序与 TOCTOU
+
+```text
+0. `loopback_only` 且目标非 loopback → 立刻拒 (不解析: 必然被拒的目标不该变成一次 DNS 查询,
+                                       也不该让解析失败盖掉策略拒绝)
+1. 解析 remote 一次 → [addr...]        (失败: forward_remote_host_invalid)
+2. 目标是 loopback?
+     yes → 每个 addr 都必须是 loopback, 否则拒 (forward_remote_policy_denied)
+     no  → 按 dial_policy:
+        loopback_only → 拒 (client 没声明: forward_remote_policy_denied
+                            client 声明了: forward_non_loopback_dial_disabled)
+        any           → 放行, dial_policy=daemon_any
+        allow_hosts   → 每个 addr 都要匹配白名单; 任一不匹配整条拒
+                        (forward_remote_host_not_allowed), 全中才放行
+3. 每条流的拨号只连第 1 步那份 [addr...], 逐地址尝试 (服务只听 v4 时不会被 ::1 挡住)。
+```
+
+第 0 步的顺序也是有意的: 放开前 `loopback_only` 下的非 loopback 目标从不解析, 现在也不解析 ——
+否则客户端拿一个不存在的域名就能让 daemon 去查 DNS, 并且拿到的是 `forward_remote_host_invalid`
+而不是 `forward_remote_policy_denied` (回归用例 `forward_should_reject_policy_before_resolving_the_target`,
+用 RFC 2606 的 `.invalid` 域名钉住)。`any` / `allow_hosts` 必须解析, 解析失败此时如实报
+`forward_remote_host_invalid` (没有解析结果就没法判白名单)。
+
+为什么必须"只解析一次": 判定与拨号之间再解析一次, 就是 `hosts`/DNS 改一下即绕过 ——
+判定时是 `10.0.0.5`(白名单内), 拨号时变成 `192.168.1.9`(白名单外)。所以第 3 步**没有任何解析**,
+拿不到新地址。回归防线: `dial_must_use_the_addresses_judged_at_admission`
+(注入一个"第二次解析返回另一个地址"的 resolver, 断言解析只调 1 次且流落在第一次判定的地址上;
+回退成拨号时再解析 → 该用例必红)。
+
+`localhost` 是唯一「按名字放行」的端点, 所以 loopback 分支要求**解析结果仍是 loopback**
+(hosts 把它指到别处时就地拒绝, 而不是连到解析器指的地方) —— 这条是 #234 立的规矩, 行为不变。
+
+`allow_hosts` 判的是解析后的每个地址: 一个主机名解析出 `[10.0.0.5, 172.16.0.9]` 而白名单只有
+`10.0.0.0/8` 时整条拒, 不许"先连中的那个"。IPv4-mapped IPv6 (`::ffff:10.0.0.5`) 先归一化再判。
+
+### 留痕
+
+- 每一次非 loopback 拨号的**放行与拒绝**都各写一行 daemon 日志 (info / warn):
+  `forward non-loopback dial admitted|denied: forward_id=..., target=..., dial_policy=...,
+  config_dial_policy=..., resolved=..., client_declared=...` (拒绝时是 `code=...`)。
+- `rdog forward --list` 给非 loopback 拨号的目标后面标 `*remote*`, JSON 里带 `dial_policy`。
+- 不新增独立审计库: 用既有日志面 + `--list`。
+
+daemon 配置 (三份平台模板同步):
 
 ```toml
 [forward]
-# 允许 forward 会话拨非 loopback 目标。默认关: 打开等于允许把被控端当跳板。
-allow_non_loopback_dial = false
-# 同一 daemon 上并发的 forward 会话上限。
+# "loopback_only" (默认) / "any" / "allow_hosts"
+dial_policy = "loopback_only"
+# 只在 dial_policy = "allow_hosts" 时生效: IP 或 CIDR, 不按端口
+# allow_hosts = ["10.0.0.0/8", "192.168.5.7"]
+# 旧开关: true 等价 "any"; 与 dial_policy 同时写且矛盾 → 配置错误
+# allow_non_loopback_dial = true
 max_sessions = 8
-# 默认 TTL (客户端未指定时使用) 与硬上限。
 default_ttl_ms = 1800000
 max_ttl_ms = 86400000
 ```
@@ -253,7 +320,7 @@ max_ttl_ms = 86400000
 ~/.rdog/forward/<forward_id>.stop   # --close 写入的结束标记
 ```
 
-快照字段: `id`、`pid`、`target`、`listen`、`remote`、`status`、`exposed`、`bytes_up`、
+快照字段: `id`、`pid`、`target`、`listen`、`remote`、`status`、`exposed`、`dial_policy`、`bytes_up`、
 `bytes_down`、`streams_open`、`streams_total`、`created_at`、`sampled_at`、`error`。
 
 `--list` 读目录, 丢弃 `pid` 已不在的快照 (顺手删除陈旧文件), 输出一表 (含 `REJ` = 因并发流
@@ -267,7 +334,7 @@ rdog forward <TARGET> <LOCAL>:<REMOTE>    # 例: lab 3000:3000
 rdog forward <TARGET> <LOCAL> <REMOTE>    # 例: lab 127.0.0.1:9222 127.0.0.1:9222
   --listen <ADDR>           覆盖本端监听 (默认 127.0.0.1:<remote port>)
   --ttl <DURATION>          会话寿命, 如 30m / 2h / 90s (默认 30m)
-  --allow-remote-host       允许拨非 loopback 目标 (仍需 daemon 策略放行)
+  --allow-remote-host       可选: 提前声明意图 (真正放行的是 daemon 的 [forward].dial_policy)
   --json                    回执与 --list 用 JSON 输出
   --list                    列出本机活着的转发
   --close <ID>              结束一条转发
@@ -280,8 +347,8 @@ rdog forward <TARGET> <LOCAL> <REMOTE>    # 例: lab 127.0.0.1:9222 127.0.0.1:92
 回执 (一次一行, stderr 走人读文案):
 
 ```json
-{"ok":true,"forward_id":"...","listen":"127.0.0.1:9222","remote":"127.0.0.1:9222","ttl_ms":1800000,"exposed":false,"dial_policy":"loopback_only"}
-{"ok":false,"error_code":"forward_remote_policy_denied","error":"...","hint":"加 --allow-remote-host 并在 daemon 打开 [forward].allow_non_loopback_dial"}
+{"ok":true,"forward_id":"...","listen":"127.0.0.1:9222","remote":"127.0.0.1:9222","ttl_ms":1800000,"exposed":false,"dial_policy":"loopback_only","client_declared":false}
+{"ok":false,"error_code":"forward_remote_policy_denied","error":"...","hint":"目标不是 loopback, 而那台 daemon 的 [forward].dial_policy 是 loopback_only (默认): 在被控端配置里改成 \"any\" 或 \"allow_hosts\""}
 ```
 
 ## 能力协商
@@ -289,8 +356,18 @@ rdog forward <TARGET> <LOCAL> <REMOTE>    # 例: lab 127.0.0.1:9222 127.0.0.1:92
 `@capabilities` 增加一项:
 
 ```json
-"port_forward": {"status":"available","backend":"session-bridge","notes":["loopback_only_dial_default"]}
+"port_forward": {
+  "status": "available",
+  "backend": "session-bridge",
+  "notes": ["@forward-* frames on a streaming session", "loopback_only_dial_default"],
+  "dial_policy": "allow_hosts",
+  "allow_hosts": ["10.0.0.0/8"]
+}
 ```
+
+`dial_policy` / `allow_hosts` 与真正放行的那份策略同源 (daemon 启动时装入的 `[forward]` 配置),
+所以 agent 先读一次就能决定"能不能拨", 不必靠被拒试错。老 daemon 没有这两项, 客户端读到
+`port_forward` 缺字段时应退回"先试一次"的行为。
 
 老 daemon 的 `@capabilities` 里没有这一项, 客户端据此**先问再做**时可以给出清晰提示;
 `@forward` 本身被老 daemon 拒时按 `unsupported by target` 报错。
@@ -307,7 +384,12 @@ e2e 全部走真实二进制 + 真实 socket (`tests/control_forward.rs`, unix):
 | 4 | 半关闭: 客户端 `SHUT_WR` 后仍收完响应 | 收到完整正文 + EOF |
 | 5 | 饱和对照: 慢读者压满转发 + 另一连接 `@ping` | pong 在 3s 预算内返回 |
 | 6 | 会话断: 杀掉 daemon | 本端监听在 5s 内不可连, 客户端进程退出且不留 socket |
-| 7 | 策略对照: 非 loopback 目标, 不带开关 / 带开关但 daemon 拒 | `forward_remote_policy_denied` + 原因码 |
+| 7 | 策略对照 (loopback_only): 非 loopback 目标, 不带开关 / 带开关 | `forward_remote_policy_denied` / `forward_non_loopback_dial_disabled` + 原因码 |
+| 7b | `dial_policy="any"`: 打非 loopback 真服务, 客户端**不带** `--allow-remote-host` | 正文逐字节一致; 回执 `dial_policy=daemon_any` |
+| 7c | 旧配置 `allow_non_loopback_dial=true` 同上 | 等价 `any`: 通过, 回执 `daemon_any` |
+| 7d | `allow_hosts` 命中 / 不命中 | 命中通过 (`daemon_allow_hosts`); 不命中 `forward_remote_host_not_allowed`, 消息点名白名单与被拒地址 |
+| 7e | 判定后改解析指向 (注入 resolver: 第二次返回白名单外地址) | 解析只调 1 次, 流落在第一次判定的地址上 (回退 → 红) |
+| 7f | `@capabilities.port_forward` 在三种策略下 | `dial_policy` 与 `allow_hosts` 各给对读数 |
 | 8 | 老 daemon: 桩服务回 `@response {"code":64,...}` | 客户端报 `unsupported by target` 并退出, 不挂住 |
 | 9 | 本地端口占用 | 客户端在拨号前报 `local_port_in_use`, 不建立会话 |
 | 10 | `--list` / `--close` | 列表含 addr/字节/连接数; close 后进程退出、监听关闭、文件清理 |

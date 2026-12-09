@@ -12,8 +12,11 @@
 use std::{
     io,
     net::{IpAddr, SocketAddr, ToSocketAddrs},
+    sync::Arc,
     time::Duration,
 };
+
+use crate::config::ForwardDialMode;
 
 pub(crate) mod client;
 pub(crate) mod daemon;
@@ -40,6 +43,9 @@ pub(crate) const ERROR_REMOTE_POLICY_DENIED: &str = "forward_remote_policy_denie
 /// 客户端允许了, 但 daemon 侧策略没开 —— 与上面分开, 否则提示永远叫用户加开关。
 pub(crate) const ERROR_NON_LOOPBACK_DISABLED: &str = "forward_non_loopback_dial_disabled";
 pub(crate) const ERROR_REMOTE_HOST_INVALID: &str = "forward_remote_host_invalid";
+/// 目标解析到了 `[forward].allow_hosts` 之外的地址 —— 与「策略根本没放开」分开,
+/// 否则客户端看不出是「这台机器不许」还是「这个地址不许」。
+pub(crate) const ERROR_REMOTE_HOST_NOT_ALLOWED: &str = "forward_remote_host_not_allowed";
 pub(crate) const ERROR_SESSION_LIMIT: &str = "forward_session_limit_reached";
 pub(crate) const ERROR_STREAMING_REQUIRED: &str = "forward_requires_streaming_session";
 pub(crate) const ERROR_TTL_OUT_OF_RANGE: &str = "forward_ttl_out_of_range";
@@ -252,57 +258,173 @@ fn parse_port(input: &str) -> io::Result<u16> {
     Ok(port)
 }
 
+/// 端点 → 地址列表。
+///
+/// 生产路径就是系统解析器 (`ForwardEndpoint::resolve_all`); 测试注入一个「第二次会返回
+/// 别的地址」的解析器来钉「准入只解析一次, 拨的就是判定过的那几个地址」。
+pub(crate) type ForwardResolver =
+    Arc<dyn Fn(&ForwardEndpoint) -> io::Result<Vec<SocketAddr>> + Send + Sync>;
+
 /// daemon 侧的准入策略 (来自 `[forward]` 配置)。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub(crate) struct ForwardPolicy {
-    pub allow_non_loopback_dial: bool,
-    pub max_sessions: usize,
-    pub default_ttl: Duration,
-    pub max_ttl: Duration,
+    pub(crate) dial_mode: ForwardDialMode,
+    /// 原样的 `[forward].allow_hosts` (回执与 `@capabilities` 给人读)。
+    pub(crate) allow_hosts: Vec<String>,
+    pub(crate) max_sessions: usize,
+    pub(crate) default_ttl: Duration,
+    pub(crate) max_ttl: Duration,
+    resolver: ForwardResolver,
+}
+
+impl std::fmt::Debug for ForwardPolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ForwardPolicy")
+            .field("dial_mode", &self.dial_mode)
+            .field("allow_hosts", &self.allow_hosts)
+            .field("max_sessions", &self.max_sessions)
+            .field("default_ttl", &self.default_ttl)
+            .field("max_ttl", &self.max_ttl)
+            .finish_non_exhaustive()
+    }
 }
 
 impl ForwardPolicy {
     pub(crate) fn from_config(config: &crate::config::ForwardConfig) -> Self {
+        // 配置校验已经在加载时把矛盾挡下; 走到 error 分支说明有人跳过了校验,
+        // 这时宁可退到 loopback_only (fail closed) 也不猜一个更宽的策略。
+        let dial_mode = config.dial_mode().unwrap_or_else(|err| {
+            log::error!("[forward] 拨号策略无效, 按 loopback_only 运行: {err}");
+            ForwardDialMode::LoopbackOnly
+        });
         Self {
-            allow_non_loopback_dial: config.allow_non_loopback_dial,
+            dial_mode,
+            allow_hosts: config.allow_hosts.clone(),
             max_sessions: config.max_sessions,
             default_ttl: clamp_ttl(Duration::from_millis(config.default_ttl_ms)),
             max_ttl: clamp_ttl(Duration::from_millis(config.max_ttl_ms)),
+            resolver: Arc::new(|remote: &ForwardEndpoint| remote.resolve_all()),
         }
+    }
+
+    /// `@capabilities.port_forward.dial_policy` 的取值 (配置口径, 不是某次放行的依据)。
+    pub(crate) fn dial_policy_name(&self) -> &'static str {
+        match self.dial_mode {
+            ForwardDialMode::LoopbackOnly => "loopback_only",
+            ForwardDialMode::Any => "any",
+            ForwardDialMode::AllowHosts(_) => "allow_hosts",
+        }
+    }
+
+    /// 解析一次目标地址。**准入与拨号必须共用这一份结果** —— 再解析一次就是 TOCTOU:
+    /// 判定之后把 DNS/hosts 改掉, 拨的就不是判定过的地址了。
+    pub(crate) fn resolve(&self, remote: &ForwardEndpoint) -> io::Result<Vec<SocketAddr>> {
+        (self.resolver)(remote)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_resolver(mut self, resolver: ForwardResolver) -> Self {
+        self.resolver = resolver;
+        self
+    }
+
+    /// 解析**之前**就能定的拒绝 —— 目前只有 `loopback_only` 下的非 loopback 目标。
+    ///
+    /// 顺序有语义: 先解析再判会把「必然被拒」的目标变成 daemon 上的一次 DNS 查询,
+    /// 而且解析失败会把拒绝原因盖成 `forward_remote_host_invalid`、
+    /// `forward non-loopback dial denied` 那行日志也不会写。放开前这类目标从不查。
+    pub(crate) fn precheck_denial(
+        &self,
+        remote: &ForwardEndpoint,
+        client_declared: bool,
+    ) -> Option<(&'static str, String)> {
+        if remote.is_loopback() || self.dial_mode != ForwardDialMode::LoopbackOnly {
+            return None;
+        }
+        Some(if client_declared {
+            (
+                ERROR_NON_LOOPBACK_DISABLED,
+                format!(
+                    "daemon 策略拒绝拨非 loopback 端点 {}: `[forward].dial_policy` 是 loopback_only (默认), 旧开关 `allow_non_loopback_dial` 未开启",
+                    remote.display()
+                ),
+            )
+        } else {
+            (
+                ERROR_REMOTE_POLICY_DENIED,
+                format!(
+                    "远端点 {} 不是 loopback, 而 daemon 的 `[forward].dial_policy` 是 loopback_only; 要放开请在 daemon 配置里改成 any 或 allow_hosts",
+                    remote.display()
+                ),
+            )
+        })
     }
 
     /// 判定这次请求能不能拨。
     ///
-    /// 两条独立规则, 都 fail closed: 目标必须是 loopback, 或者客户端显式要求 + 本机配置
-    /// 允许。返回 `(允许?, 回执里的 dial_policy 标签, 拒绝时的原因)`。
-    /// `Err((原因码, 说明))`: 两种拒绝成因必须是两个码, 否则客户端的处置提示只会有一半对。
+    /// 判定只用 `resolved` (调用方在会话建立时解析的那一份), 不自己再解析。
+    /// `Err((原因码, 说明))`: 拒绝成因按「哪条规则拒的」分开, 否则客户端的处置提示
+    /// 只会有一半对。
     pub(crate) fn admit_dial(
         &self,
         remote: &ForwardEndpoint,
-        client_allows_non_loopback: bool,
+        resolved: &[SocketAddr],
+        client_declared: bool,
     ) -> Result<&'static str, (&'static str, String)> {
         if remote.is_loopback() {
+            // loopback 分支的既有语义 (#234): 解析出来仍必须是 loopback, 否则就是
+            // 「连到解析器指的地方」而不是「连本机」。
+            if let Some(bad) = resolved.iter().find(|addr| !addr.ip().is_loopback()) {
+                return Err((
+                    ERROR_REMOTE_POLICY_DENIED,
+                    format!(
+                        "端点 {} 解析到非 loopback 地址 {bad}; loopback 准入不许连到解析器指的地方",
+                        remote.display()
+                    ),
+                ));
+            }
             return Ok("loopback_only");
         }
-        if !client_allows_non_loopback {
-            return Err((
-                ERROR_REMOTE_POLICY_DENIED,
-                format!(
-                    "远端点 {} 不是 loopback; 需要客户端 `--allow-remote-host` 显式允许",
-                    remote.display()
-                ),
-            ));
+
+        match &self.dial_mode {
+            ForwardDialMode::LoopbackOnly => {
+                if client_declared {
+                    Err((
+                        ERROR_NON_LOOPBACK_DISABLED,
+                        format!(
+                            "daemon 策略拒绝拨非 loopback 端点 {}: `[forward].dial_policy` 是 loopback_only (默认), 旧开关 `allow_non_loopback_dial` 未开启",
+                            remote.display()
+                        ),
+                    ))
+                } else {
+                    Err((
+                        ERROR_REMOTE_POLICY_DENIED,
+                        format!(
+                            "远端点 {} 不是 loopback, 而 daemon 的 `[forward].dial_policy` 是 loopback_only; 要放开请在 daemon 配置里改成 any 或 allow_hosts",
+                            remote.display()
+                        ),
+                    ))
+                }
+            }
+            ForwardDialMode::Any => Ok("daemon_any"),
+            ForwardDialMode::AllowHosts(patterns) => {
+                // 对解析后的**每个**地址判: 任一不在白名单就整条拒 (混合地址不许
+                // 靠「先试中的那个」蒙过去), 全在才逐地址尝试。
+                for addr in resolved {
+                    if !patterns.iter().any(|pattern| pattern.matches(addr.ip())) {
+                        return Err((
+                            ERROR_REMOTE_HOST_NOT_ALLOWED,
+                            format!(
+                                "端点 {} 解析到 {addr}, 不在 `[forward].allow_hosts` 内 (白名单: {})",
+                                remote.display(),
+                                self.allow_hosts.join(", ")
+                            ),
+                        ));
+                    }
+                }
+                Ok("daemon_allow_hosts")
+            }
         }
-        if !self.allow_non_loopback_dial {
-            return Err((
-                ERROR_NON_LOOPBACK_DISABLED,
-                format!(
-                    "daemon 策略拒绝拨非 loopback 端点 {}: `[forward].allow_non_loopback_dial` 未开启",
-                    remote.display()
-                ),
-            ));
-        }
-        Ok("explicit_allow")
     }
 
     pub(crate) fn resolve_ttl(&self, requested_ms: Option<u64>) -> Result<Duration, String> {
@@ -444,51 +566,162 @@ mod tests {
         }
     }
 
+    fn policy_with(
+        dial_policy: Option<crate::config::ForwardDialPolicy>,
+        allow_hosts: &[&str],
+    ) -> ForwardPolicy {
+        ForwardPolicy::from_config(&crate::config::ForwardConfig {
+            allow_non_loopback_dial: None,
+            dial_policy,
+            allow_hosts: allow_hosts
+                .iter()
+                .map(|entry| (*entry).to_owned())
+                .collect(),
+            ..Default::default()
+        })
+    }
+
+    fn addr(text: &str) -> SocketAddr {
+        text.parse().expect("addr")
+    }
+
     #[test]
-    fn dial_admission_requires_both_sides_to_agree() {
-        let deny_all = ForwardPolicy {
-            allow_non_loopback_dial: false,
-            max_sessions: 8,
-            default_ttl: DEFAULT_TTL,
-            max_ttl: MAX_TTL,
-        };
-        let allow_all = ForwardPolicy {
-            allow_non_loopback_dial: true,
-            ..deny_all.clone()
-        };
+    fn loopback_only_denies_remote_targets_with_a_reason_per_cause() {
+        let policy = policy_with(None, &[]);
         let loopback = ForwardEndpoint::parse("127.0.0.1:9222").unwrap();
         let external = ForwardEndpoint::parse("10.1.2.3:9222").unwrap();
 
-        assert_eq!(deny_all.admit_dial(&loopback, false), Ok("loopback_only"));
         assert_eq!(
-            deny_all.admit_dial(&external, false).map_err(|err| err.0),
+            policy.admit_dial(&loopback, &[addr("127.0.0.1:9222")], false),
+            Ok("loopback_only")
+        );
+        assert_eq!(
+            policy
+                .admit_dial(&external, &[addr("10.1.2.3:9222")], false)
+                .map_err(|err| err.0),
             Err(ERROR_REMOTE_POLICY_DENIED)
         );
         assert_eq!(
-            deny_all.admit_dial(&external, true).map_err(|err| err.0),
+            policy
+                .admit_dial(&external, &[addr("10.1.2.3:9222")], true)
+                .map_err(|err| err.0),
             Err(ERROR_NON_LOOPBACK_DISABLED)
         );
+    }
+
+    /// `loopback_only` 的拒绝必须在解析之前: 否则一个必然被拒的目标会变成 daemon 上的
+    /// 一次 DNS 查询, 解析失败还会把拒绝原因盖成 `forward_remote_host_invalid`。
+    #[test]
+    fn loopback_only_denies_before_any_lookup() {
+        let loopback_only = policy_with(None, &[]);
+        let external = ForwardEndpoint::parse("no-such-host.invalid:80").unwrap();
         assert_eq!(
-            allow_all.admit_dial(&external, false).map_err(|err| err.0),
-            Err(ERROR_REMOTE_POLICY_DENIED)
+            loopback_only
+                .precheck_denial(&external, false)
+                .map(|(code, _)| code),
+            Some(ERROR_REMOTE_POLICY_DENIED)
         );
         assert_eq!(
-            allow_all.admit_dial(&external, true),
-            Ok("explicit_allow")
+            loopback_only
+                .precheck_denial(&external, true)
+                .map(|(code, _)| code),
+            Some(ERROR_NON_LOOPBACK_DISABLED)
+        );
+        // loopback 目标要解析后才判 (解析结果必须仍是 loopback), 不能在预检里放行或拒绝。
+        assert!(loopback_only
+            .precheck_denial(&ForwardEndpoint::parse("127.0.0.1:1").unwrap(), false)
+            .is_none());
+        // 放开模式要靠解析结果判, 预检一律不拒绝。
+        for policy in [
+            policy_with(Some(crate::config::ForwardDialPolicy::Any), &[]),
+            policy_with(
+                Some(crate::config::ForwardDialPolicy::AllowHosts),
+                &["10.0.0.0/8"],
+            ),
+        ] {
+            assert!(policy.precheck_denial(&external, false).is_none());
+        }
+    }
+
+    /// 回归 #234: loopback 端点解析到非 loopback 地址时不许拨 (hosts/DNS 指到别处)。
+    #[test]
+    fn loopback_target_resolving_off_loopback_is_denied() {
+        let policy = policy_with(Some(crate::config::ForwardDialPolicy::Any), &[]);
+        let localhost = ForwardEndpoint::parse("localhost:9222").unwrap();
+        let err = policy
+            .admit_dial(&localhost, &[addr("10.1.2.3:9222")], false)
+            .map_err(|err| err.0);
+        assert_eq!(err, Err(ERROR_REMOTE_POLICY_DENIED));
+    }
+
+    #[test]
+    fn any_policy_admits_remote_targets_without_a_client_flag() {
+        let policy = policy_with(Some(crate::config::ForwardDialPolicy::Any), &[]);
+        let external = ForwardEndpoint::parse("10.1.2.3:9222").unwrap();
+        assert_eq!(
+            policy.admit_dial(&external, &[addr("10.1.2.3:9222")], false),
+            Ok("daemon_any")
+        );
+        assert_eq!(policy.dial_policy_name(), "any");
+    }
+
+    #[test]
+    fn allow_hosts_judges_every_resolved_address() {
+        let policy = policy_with(
+            Some(crate::config::ForwardDialPolicy::AllowHosts),
+            &["10.0.0.0/8", "192.168.5.7"],
+        );
+        let external = ForwardEndpoint::parse("svc.internal:9222").unwrap();
+
+        assert_eq!(
+            policy.admit_dial(&external, &[addr("10.9.9.9:9222")], false),
+            Ok("daemon_allow_hosts")
+        );
+        assert_eq!(
+            policy.admit_dial(&external, &[addr("192.168.5.7:9222")], false),
+            Ok("daemon_allow_hosts")
+        );
+        // 解析出多个地址时, 任一不在白名单就整条拒 —— 不许「先连中的那个」蒙过去。
+        let mixed = policy
+            .admit_dial(
+                &external,
+                &[addr("10.9.9.9:9222"), addr("172.16.0.1:9222")],
+                false,
+            )
+            .map_err(|err| err.0);
+        assert_eq!(mixed, Err(ERROR_REMOTE_HOST_NOT_ALLOWED));
+
+        let (code, message) = policy
+            .admit_dial(&external, &[addr("172.16.0.1:9222")], false)
+            .expect_err("outside the whitelist");
+        assert_eq!(code, ERROR_REMOTE_HOST_NOT_ALLOWED);
+        assert!(
+            message.contains("allow_hosts") && message.contains("172.16.0.1"),
+            "拒绝理由要点明白名单与被拒地址: {message}"
+        );
+    }
+
+    #[test]
+    fn allow_hosts_matches_ipv4_mapped_addresses() {
+        let policy = policy_with(
+            Some(crate::config::ForwardDialPolicy::AllowHosts),
+            &["10.0.0.0/8"],
+        );
+        let external = ForwardEndpoint::parse("svc.internal:9222").unwrap();
+        assert_eq!(
+            policy.admit_dial(&external, &[addr("[::ffff:10.1.2.3]:9222")], false),
+            Ok("daemon_allow_hosts")
         );
     }
 
     #[test]
     fn ttl_is_bounded_on_both_ends() {
-        let policy = ForwardPolicy {
-            allow_non_loopback_dial: false,
-            max_sessions: 8,
-            default_ttl: DEFAULT_TTL,
-            max_ttl: MAX_TTL,
-        };
+        let policy = policy_with(None, &[]);
         assert_eq!(policy.resolve_ttl(None), Ok(DEFAULT_TTL));
         assert!(policy.resolve_ttl(Some(1_000)).is_err());
-        assert!(policy.resolve_ttl(Some(MAX_TTL.as_millis() as u64 + 1)).is_err());
+        assert!(policy
+            .resolve_ttl(Some(MAX_TTL.as_millis() as u64 + 1))
+            .is_err());
         assert_eq!(
             policy.resolve_ttl(Some(60_000)),
             Ok(Duration::from_secs(60))
@@ -498,6 +731,9 @@ mod tests {
     #[test]
     fn rfc3339_rendering_matches_known_instants() {
         assert_eq!(format_unix_millis(0), "1970-01-01T00:00:00Z");
-        assert_eq!(format_unix_millis(1_765_281_708_000), "2025-12-09T12:01:48Z");
+        assert_eq!(
+            format_unix_millis(1_765_281_708_000),
+            "2025-12-09T12:01:48Z"
+        );
     }
 }

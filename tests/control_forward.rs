@@ -7,7 +7,7 @@
 
 use std::{
     io::{BufRead, BufReader, Read, Write},
-    net::{Shutdown, TcpListener, TcpStream},
+    net::{IpAddr, Shutdown, TcpListener, TcpStream, UdpSocket},
     path::PathBuf,
     process::{Child, Command, Stdio},
     sync::{
@@ -57,7 +57,13 @@ fn test_isolated_home() -> PathBuf {
 }
 
 fn spawn_control_daemon(port: u16) -> Child {
-    Command::new(rdog_binary_path())
+    spawn_control_daemon_with_env(port, &[])
+}
+
+/// 同一份 daemon 启动夹具, 额外注入 `[forward]` 策略环境变量。
+fn spawn_control_daemon_with_env(port: u16, extra: &[(&str, &str)]) -> Child {
+    let mut command = Command::new(rdog_binary_path());
+    command
         .arg("daemon")
         .env("HOME", test_isolated_home())
         .env("RDOG_ZENOH__ENABLED", "false")
@@ -68,7 +74,17 @@ fn spawn_control_daemon(port: u16) -> Child {
         .env("RDOG_INBOUND__HOST", "127.0.0.1")
         .env("RDOG_INBOUND__PORT", port.to_string())
         .env("RDOG_INBOUND__SHELL", "/bin/sh")
-        .env("RDOG_INBOUND__MODE", "control")
+        .env("RDOG_INBOUND__MODE", "control");
+    for (key, value) in extra {
+        command.env(key, value);
+    }
+    if !extra.is_empty() {
+        // 策略类环境变量要和 cwd 里的平台模板隔离: 模板里显式写了 dial_policy,
+        // 再叠加一个相反的环境变量就成了「两个键互相矛盾」——那是生产里正确、
+        // 这里是夹具噪音。
+        command.current_dir(test_isolated_home());
+    }
+    command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(if std::env::var_os("RDOG_TEST_DAEMON_STDERR").is_some() {
@@ -78,6 +94,68 @@ fn spawn_control_daemon(port: u16) -> Child {
         })
         .spawn()
         .expect("daemon should start")
+}
+
+/// 本机的一个非 loopback IPv4。
+///
+/// 用它当「被控端所在网段里的另一台机器」: 服务真的绑在非回环地址上, daemon 真的
+/// 走内核网络栈拨过去 —— 不是回环替身, 也不碰任何外部主机 (UDP `connect` 不发包,
+/// 只用来问内核「出这个地址的源 IP 是谁」)。
+fn non_loopback_ipv4() -> Option<IpAddr> {
+    let socket = UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket.connect("10.255.255.255:9").ok()?;
+    let addr = socket.local_addr().ok()?.ip();
+    if addr.is_loopback() || addr.is_unspecified() {
+        return None;
+    }
+    Some(addr)
+}
+
+fn require_non_loopback_ipv4() -> IpAddr {
+    match non_loopback_ipv4() {
+        Some(addr) => addr,
+        None => panic!(
+            "这台机器只有 loopback, 没法验非 loopback 拨号; 这条用例必须在有机外地址的机器上跑"
+        ),
+    }
+}
+
+fn read_http_body(port: u16, path: &str) -> String {
+    let mut socket = TcpStream::connect(("127.0.0.1", port)).expect("connect local forward");
+    socket
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("read timeout");
+    write!(
+        socket,
+        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+    )
+    .expect("write request");
+    let (head, body) = read_http_response(&mut socket);
+    assert!(head.starts_with("HTTP/1.1 200"), "unexpected head: {head}");
+    String::from_utf8_lossy(&body).into_owned()
+}
+
+fn run_forward_expecting_exit(daemon_port: u16, remote: &str, flags: &[&str]) -> String {
+    let listen_port = allocate_tcp_port();
+    let mut args = vec![
+        "forward".to_owned(),
+        format!("127.0.0.1:{daemon_port}"),
+        remote.to_owned(),
+        "--listen".to_owned(),
+        format!("127.0.0.1:{listen_port}"),
+    ];
+    args.extend(flags.iter().map(|flag| (*flag).to_owned()));
+    let output = Command::new(rdog_binary_path())
+        .args(&args)
+        .env("HOME", test_isolated_home())
+        .stdin(Stdio::null())
+        .output()
+        .expect("forward should run");
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
 }
 
 fn is_listening(port: u16) -> bool {
@@ -116,7 +194,12 @@ struct HttpServer {
 
 impl HttpServer {
     fn start(body: Vec<u8>) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("http server should bind");
+        Self::start_on("127.0.0.1:0", body)
+    }
+
+    /// 绑到指定地址 (非 loopback 场景: 服务必须真的不在回环上, 否则测不到策略)。
+    fn start_on(bind: &str, body: Vec<u8>) -> Self {
+        let listener = TcpListener::bind(bind).expect("http server should bind");
         listener
             .set_nonblocking(true)
             .expect("http server should set nonblocking");
@@ -411,6 +494,9 @@ fn spawn_forward(
                 receipt.push_str(&line);
                 if let Some(id) = extract_field(&line, "forward_id=") {
                     forward_id = id;
+                }
+                // 人读回执是 3 行 (id / 警告 / dial_policy), 建立成功要连放行依据一起拿到。
+                if !forward_id.is_empty() && receipt.contains("dial_policy=") {
                     break;
                 }
             }
@@ -1198,4 +1284,225 @@ fn forward_should_carry_http_over_zenoh_session_bridge() {
     let _ = child.wait();
     let _ = daemon.kill();
     let _ = daemon.wait();
+}
+
+// ---------------------------------------------------------------------------
+// daemon 侧拨号策略 (dial_policy)
+// ---------------------------------------------------------------------------
+
+/// `dial_policy = "any"`: 客户端**不再需要** `--allow-remote-host`, 直接建立转发。
+#[test]
+fn forward_should_dial_remote_host_under_daemon_any_policy() {
+    let remote_ip = require_non_loopback_ipv4();
+    let server = HttpServer::start_on(&format!("{remote_ip}:0"), b"daemon-any".to_vec());
+    let daemon_port = allocate_tcp_port();
+    let mut daemon = ChildGuard::new(spawn_control_daemon_with_env(
+        daemon_port,
+        &[("RDOG_FORWARD__DIAL_POLICY", "any")],
+    ));
+    assert!(wait_listening(daemon_port, Duration::from_secs(5)));
+
+    let listen_port = allocate_tcp_port();
+    let (mut forward, receipt) =
+        spawn_forward(daemon_port, &format!("{remote_ip}:{}", server.port), listen_port, &[]);
+    assert!(
+        receipt.contains("dial_policy=daemon_any"),
+        "回执必须写清是 daemon 的 any 策略放行的: {receipt}"
+    );
+    assert!(wait_listening(listen_port, Duration::from_secs(5)));
+
+    let body = read_http_body(listen_port, "/hello");
+    assert_eq!(body, r#"{"path":"/hello","ok":true}"#);
+
+    forward.stop();
+    let _ = daemon.kill();
+}
+
+/// 旧开关 `allow_non_loopback_dial = true` 仍然工作, 等价 `dial_policy = "any"`。
+#[test]
+fn forward_should_keep_legacy_allow_non_loopback_dial_working() {
+    let remote_ip = require_non_loopback_ipv4();
+    let server = HttpServer::start_on(&format!("{remote_ip}:0"), b"legacy".to_vec());
+    let daemon_port = allocate_tcp_port();
+    let mut daemon = ChildGuard::new(spawn_control_daemon_with_env(
+        daemon_port,
+        &[("RDOG_FORWARD__ALLOW_NON_LOOPBACK_DIAL", "true")],
+    ));
+    assert!(wait_listening(daemon_port, Duration::from_secs(5)));
+
+    let listen_port = allocate_tcp_port();
+    let (mut forward, receipt) =
+        spawn_forward(daemon_port, &format!("{remote_ip}:{}", server.port), listen_port, &[]);
+    assert!(
+        receipt.contains("dial_policy=daemon_any"),
+        "老配置必须映射成 any, 且不需要客户端开关: {receipt}"
+    );
+    assert!(wait_listening(listen_port, Duration::from_secs(5)));
+    assert_eq!(
+        read_http_body(listen_port, "/legacy"),
+        r#"{"path":"/legacy","ok":true}"#
+    );
+
+    forward.stop();
+    let _ = daemon.kill();
+}
+
+/// `allow_hosts` 命中放行、不命中拒绝, 且拒绝原因码点名的是白名单策略本身。
+#[test]
+fn forward_should_admit_allow_hosts_and_name_the_policy_on_miss() {
+    let remote_ip = require_non_loopback_ipv4();
+    let server = HttpServer::start_on(&format!("{remote_ip}:0"), b"allow-hosts".to_vec());
+
+    // 命中: 只放开这一个 /32。
+    let daemon_port = allocate_tcp_port();
+    let mut hit_daemon = ChildGuard::new(spawn_control_daemon_with_env(
+        daemon_port,
+        &[
+            ("RDOG_FORWARD__DIAL_POLICY", "allow_hosts"),
+            (
+                "RDOG_FORWARD__ALLOW_HOSTS",
+                &format!("[\"{remote_ip}/32\"]"),
+            ),
+        ],
+    ));
+    assert!(wait_listening(daemon_port, Duration::from_secs(5)));
+
+    let listen_port = allocate_tcp_port();
+    let (mut forward, receipt) =
+        spawn_forward(daemon_port, &format!("{remote_ip}:{}", server.port), listen_port, &[]);
+    assert!(
+        receipt.contains("dial_policy=daemon_allow_hosts"),
+        "命中白名单的回执要写清依据: {receipt}"
+    );
+    assert!(wait_listening(listen_port, Duration::from_secs(5)));
+    assert_eq!(
+        read_http_body(listen_port, "/hit"),
+        r#"{"path":"/hit","ok":true}"#
+    );
+    forward.stop();
+    let _ = hit_daemon.kill();
+
+    // 不命中: 白名单换成一段肯定不含该地址的网段。
+    let miss_cidr = if remote_ip.to_string().starts_with("192.0.2.") {
+        "10.255.0.0/16"
+    } else {
+        "192.0.2.0/24"
+    };
+    let miss_port = allocate_tcp_port();
+    let mut miss_daemon = ChildGuard::new(spawn_control_daemon_with_env(
+        miss_port,
+        &[
+            ("RDOG_FORWARD__DIAL_POLICY", "allow_hosts"),
+            ("RDOG_FORWARD__ALLOW_HOSTS", &format!("[\"{miss_cidr}\"]")),
+        ],
+    ));
+    assert!(wait_listening(miss_port, Duration::from_secs(5)));
+
+    let stderr =
+        run_forward_expecting_exit(miss_port, &format!("{remote_ip}:{}", server.port), &[]);
+    assert!(
+        stderr.contains("forward_remote_host_not_allowed"),
+        "不命中必须是白名单专属原因码, 不能是笼统 policy_denied: {stderr}"
+    );
+    assert!(
+        stderr.contains("allow_hosts") && stderr.contains(&remote_ip.to_string()),
+        "拒绝理由要点明白名单与被拒地址: {stderr}"
+    );
+    assert!(
+        !stderr.contains("forward_remote_policy_denied"),
+        "白名单拒绝不许被读成 loopback 策略拒绝: {stderr}"
+    );
+    let _ = miss_daemon.kill();
+}
+
+/// `@capabilities.port_forward` 在三种策略下各给出正确读数。
+#[test]
+fn forward_capabilities_should_report_the_daemon_dial_policy() {
+    let cases: [(&str, &[(&str, &str)], &str); 3] = [
+        ("loopback_only", &[], r#""dial_policy":"loopback_only""#),
+        (
+            "any",
+            &[("RDOG_FORWARD__DIAL_POLICY", "any")],
+            r#""dial_policy":"any""#,
+        ),
+        (
+            "allow_hosts",
+            &[
+                ("RDOG_FORWARD__DIAL_POLICY", "allow_hosts"),
+                ("RDOG_FORWARD__ALLOW_HOSTS", r#"["10.0.0.0/8"]"#),
+            ],
+            r#""allow_hosts":["10.0.0.0/8"]"#,
+        ),
+    ];
+
+    for (label, env, marker) in cases {
+        let daemon_port = allocate_tcp_port();
+        let mut daemon = ChildGuard::new(spawn_control_daemon_with_env(daemon_port, env));
+        assert!(
+            wait_listening(daemon_port, Duration::from_secs(5)),
+            "{label}: daemon never listened"
+        );
+
+        let output = Command::new(rdog_binary_path())
+            .args([
+                "control",
+                "127.0.0.1",
+                &daemon_port.to_string(),
+                "@capabilities",
+            ])
+            .env("HOME", test_isolated_home())
+            .stdin(Stdio::null())
+            .output()
+            .expect("capabilities should run");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let port_forward = stdout
+            .split(r#""port_forward":{"#)
+            .nth(1)
+            .unwrap_or_else(|| panic!("{label}: port_forward capability missing: {stdout}"));
+        assert!(
+            port_forward.contains(r#""status":"available""#),
+            "{label}: port_forward not available: {port_forward}"
+        );
+        assert!(
+            stdout.contains(marker),
+            "{label}: expected {marker} in port_forward: {stdout}"
+        );
+        let _ = daemon.kill();
+    }
+}
+
+/// 策略拒绝必须发生在解析之前: 必然被拒的目标不该在 daemon 上做一次 DNS 查询,
+/// 也不该把拒绝原因变成 `forward_remote_host_invalid`。
+#[test]
+fn forward_should_reject_policy_before_resolving_the_target() {
+    let daemon_port = allocate_tcp_port();
+    let mut daemon = ChildGuard::new(spawn_control_daemon(daemon_port));
+    assert!(wait_listening(daemon_port, Duration::from_secs(5)));
+
+    // `.invalid` 是 RFC 2606 保留的必然 NXDOMAIN; 旧实现会先解析、再报 host_invalid。
+    let stderr = run_forward_expecting_exit(daemon_port, "no-such-host.invalid:80", &[]);
+    assert!(
+        stderr.contains("forward_remote_policy_denied"),
+        "loopback_only 下的拒绝必须来自策略, 不是解析失败: {stderr}"
+    );
+    assert!(
+        !stderr.contains("forward_remote_host_invalid"),
+        "解析失败不许盖掉策略拒绝: {stderr}"
+    );
+
+    // 放开模式确实需要解析: 解析不了就是 host_invalid (这是实话, 不是策略拒绝)。
+    let any_port = allocate_tcp_port();
+    let mut any_daemon = ChildGuard::new(spawn_control_daemon_with_env(
+        any_port,
+        &[("RDOG_FORWARD__DIAL_POLICY", "any")],
+    ));
+    assert!(wait_listening(any_port, Duration::from_secs(5)));
+    let stderr = run_forward_expecting_exit(any_port, "no-such-host.invalid:80", &[]);
+    assert!(
+        stderr.contains("forward_remote_host_invalid"),
+        "any 策略下解析失败应报地址非法: {stderr}"
+    );
+
+    let _ = daemon.kill();
+    let _ = any_daemon.kill();
 }

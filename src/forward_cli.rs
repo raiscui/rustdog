@@ -235,10 +235,13 @@ fn hint_for_code(code: &str) -> Option<&'static str> {
             "检查 `--listen` 的地址是否属于本机、端口是否低于 1024 (需要特权)",
         ),
         "forward_remote_policy_denied" => Some(
-            "目标不是 loopback: 加 --allow-remote-host 显式允许 (仍需 daemon 侧策略同开)",
+            "目标不是 loopback, 而那台 daemon 的 [forward].dial_policy 是 loopback_only (默认): 在被控端配置里改成 \"any\" 或 \"allow_hosts\" (--allow-remote-host 只是提前声明意图, 不能单独放行)",
         ),
         "forward_non_loopback_dial_disabled" => Some(
-            "客户端已允许, 但 daemon 的 [forward].allow_non_loopback_dial 仍是 false",
+            "daemon 的 [forward].dial_policy 是 loopback_only; 在被控端配置里改成 \"any\" 或 \"allow_hosts\" 后不必再加 --allow-remote-host",
+        ),
+        "forward_remote_host_not_allowed" => Some(
+            "目标解析出的地址不在那台 daemon 的 [forward].allow_hosts 白名单内: 在配置里加上该网段/主机",
         ),
         "forward_stream_limit_reached" => Some(
             "单条转发会话的并发流已达上限 (128), 关掉闲置连接后重试",
@@ -354,13 +357,14 @@ fn list_forwards(json: bool) -> Result<(), String> {
             .iter()
             .map(|snapshot| {
                 format!(
-                    "{{\"id\":\"{}\",\"listen\":\"{}\",\"remote\":\"{}\",\"target\":\"{}\",\"status\":\"{}\",\"exposed\":{},\"bytes_up\":{},\"bytes_down\":{},\"streams_open\":{},\"streams_total\":{},\"rejected\":{},\"created_at\":\"{}\",\"sampled_at_unix_ms\":{}}}",
+                    "{{\"id\":\"{}\",\"listen\":\"{}\",\"remote\":\"{}\",\"target\":\"{}\",\"status\":\"{}\",\"exposed\":{},\"dial_policy\":\"{}\",\"bytes_up\":{},\"bytes_down\":{},\"streams_open\":{},\"streams_total\":{},\"rejected\":{},\"created_at\":\"{}\",\"sampled_at_unix_ms\":{}}}",
                     snapshot.id,
                     crate::control_forward::client::json_escape(&snapshot.listen),
                     crate::control_forward::client::json_escape(&snapshot.remote),
                     crate::control_forward::client::json_escape(&snapshot.target),
                     snapshot.status,
                     snapshot.exposed,
+                    crate::control_forward::client::json_escape(&snapshot.dial_policy),
                     snapshot.bytes_up,
                     snapshot.bytes_down,
                     snapshot.streams_open,
@@ -390,11 +394,17 @@ fn list_forwards(json: bool) -> Result<(), String> {
         } else {
             snapshot.listen.clone()
         };
+        // 非 loopback 目标要一眼能看出来: 这条转发把字节拨到了被控端所在网段的别处。
+        let remote = if snapshot.dial_policy.starts_with("daemon_") {
+            format!("{} *remote*", snapshot.remote)
+        } else {
+            snapshot.remote.clone()
+        };
         println!(
             "{:<38} {:<22} {:<22} {:<9} {:>10} {:>10} {:>6} {:>5} {:<20}",
             snapshot.id,
             local,
-            snapshot.remote,
+            remote,
             snapshot.status,
             snapshot.bytes_up,
             snapshot.bytes_down,
@@ -404,7 +414,7 @@ fn list_forwards(json: bool) -> Result<(), String> {
         );
     }
     println!(
-        "\n*exposed* = 监听在非 loopback 地址; REJ = 因并发流上限被拒的本地连接;\n字节数为最近一次采样 (<=500ms 前)"
+        "\n*exposed* = 监听在非 loopback 地址; *remote* = 拨号目标不是被控端 loopback (依据 daemon 的 [forward].dial_policy); REJ = 因并发流上限被拒的本地连接;\n字节数为最近一次采样 (<=500ms 前)"
     );
     Ok(())
 }
