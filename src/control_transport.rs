@@ -162,6 +162,21 @@ impl ControlTransportWriter {
             Self::Iroh(writer) => writer.write_message(message),
         }
     }
+
+    /// 从写侧把整条链路关掉。
+    ///
+    /// 读侧线程可能正阻塞在 `read_message` 上; 只有 shutdown 才能把它叫醒 ——
+    /// 仅丢弃句柄不会打断已在进行的读 (端口转发收尾时需要这条)。
+    pub fn shutdown(&mut self) -> io::Result<()> {
+        match self {
+            Self::Tcp(writer) => writer.writer.shutdown(Shutdown::Both),
+            Self::WebSocket(writer) => writer.stream.shutdown(Shutdown::Both),
+            Self::Iroh(writer) => {
+                let _ = writer;
+                Ok(())
+            }
+        }
+    }
 }
 
 /// 带超时的 TCP 拨号。

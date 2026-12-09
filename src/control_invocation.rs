@@ -795,6 +795,19 @@ fn collect_control_exchange_from_frames(
                     height: savefile.height,
                 });
             }
+            control_frames::ControlFrame::ForwardConnect(_)
+            | control_frames::ControlFrame::ForwardReady(_)
+            | control_frames::ControlFrame::ForwardConnected(_)
+            | control_frames::ControlFrame::ForwardConnectFailed(_)
+            | control_frames::ControlFrame::ForwardData(_)
+            | control_frames::ControlFrame::ForwardEof(_)
+            | control_frames::ControlFrame::ForwardStreamClosed(_)
+            | control_frames::ControlFrame::ForwardClosed(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "line-control 一次性请求收到了 forward frame",
+                ))
+            }
             control_frames::ControlFrame::PtyReady(_)
             | control_frames::ControlFrame::PtyOutput(_)
             | control_frames::ControlFrame::PtyExit(_)

@@ -38,7 +38,9 @@ mod control_display;
 mod control_display_scope;
 mod control_file_transfer;
 mod control_flow;
+mod control_forward;
 mod control_frames;
+mod forward_cli;
 mod control_gui_bench;
 mod control_invocation;
 mod control_iroh;
@@ -271,6 +273,35 @@ fn run(opts: input::Opts) -> Result<(), String> {
                 &shared,
                 &record_cli::default_artifacts_dir(),
             )?;
+        }
+        Command::Forward {
+            url,
+            transport,
+            namespace,
+            target_name,
+            entry_point,
+            listen,
+            ttl,
+            allow_remote_host,
+            json,
+            list,
+            close,
+            args,
+        } => {
+            forward_cli::run(forward_cli::ForwardArgs {
+                transport,
+                url,
+                namespace,
+                target_name,
+                entry_point,
+                listen,
+                ttl,
+                allow_remote_host,
+                json,
+                list,
+                close,
+                positional: args,
+            })?;
         }
         Command::Listen {
             interactive,

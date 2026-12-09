@@ -10,6 +10,7 @@ pub(crate) use self::parsers::{
 use self::parsers::{
     parse_agent_ack_payload, parse_agent_name_payload, parse_cancel_payload, parse_cmd_payload,
     parse_computer_act_payload, parse_control_header, parse_file_cancel_payload,
+    parse_forward_close_payload, parse_forward_payload,
     parse_key_payload, parse_open_app_payload,
     parse_pty_attach_payload, parse_pty_close_payload, parse_pty_detach_payload, parse_pty_payload,
     parse_screenshot_payload, parse_spawn_payload, parse_task_id_payload,
@@ -72,6 +73,10 @@ pub enum ControlCommand {
     Paste(PasteRequest),
     Script(String),
     PtyOpen(PtyOpenRequest),
+    /// 端口转发会话 (specs/rdog-port-forward-plan.md)。与 `@pty` 同层:
+    /// 只在流式会话上被接收端认领, 不是 one-shot 请求。
+    ForwardOpen(ForwardOpenRequest),
+    ForwardClose(ForwardCloseRequest),
     PtyClose(PtyCloseRequest),
     PtyDetach(PtyDetachRequest),
     PtyAttach(PtyAttachRequest),
@@ -439,6 +444,23 @@ pub struct PtyOpenRequest {
     pub rows: u16,
 }
 
+/// `@forward` 的结构化请求 (specs/rdog-port-forward-plan.md)。
+///
+/// 端点归一与 loopback 判定在 `control_forward::ForwardEndpoint`, 因为客户端 CLI 与
+/// daemon 准入策略必须用同一份判定 —— 协议层只保留收到的原始字符串。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForwardOpenRequest {
+    pub remote: String,
+    pub listen: Option<String>,
+    pub ttl_ms: Option<u64>,
+    pub allow_non_loopback_dial: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForwardCloseRequest {
+    pub forward_id: String,
+}
+
 /// out-of-band PTY 关闭请求。
 ///
 /// 这个请求不走 PTY stdin,避免 `~.` 这类 in-band escape 污染远端 TUI。
@@ -647,6 +669,8 @@ pub fn parse_control_line(line: &str) -> io::Result<ControlParseResult> {
         }
         "run" => ControlCommand::Run(crate::control_actions::parse_run_payload(payload)?),
         "pty" => ControlCommand::PtyOpen(parse_pty_payload(payload)?),
+        "forward" => ControlCommand::ForwardOpen(parse_forward_payload(payload)?),
+        "forward-close" => ControlCommand::ForwardClose(parse_forward_close_payload(payload)?),
         // @spawn 用 raw_payload (与 @cmd 同理): shell 文本必须保留物理行边界,
         // 不能被上层的 trim 隐藏前导/尾随空白
         "spawn" => ControlCommand::Spawn(parse_spawn_payload(raw_payload)?),

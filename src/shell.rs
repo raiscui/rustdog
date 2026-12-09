@@ -362,6 +362,18 @@ fn run_control_receiver_with_transport<E: ControlActionExecutor>(
             run_agent_shell_over_transport(transport, shell, first_message)
         }
         ControlSessionMode::LineControl => {
+            if let Some((request_id, request)) =
+                crate::control_forward::parse_forward_open_request(&first_message)?
+            {
+                run_forward_receiver_with_transport(
+                    &mut transport,
+                    request_id,
+                    request,
+                    shell,
+                    executor,
+                )?;
+                return run_control_receiver_messages(transport, shell, executor, None);
+            }
             if let Some(request) = crate::pty_control::parse_pty_open_request(&first_message)? {
                 run_pty_receiver_with_transport(&mut transport, request)?;
                 return run_control_receiver_messages(transport, shell, executor, None);
@@ -449,6 +461,19 @@ fn run_control_receiver_messages<E: ControlActionExecutor>(
             },
         };
 
+        if let Some((request_id, request)) =
+            crate::control_forward::parse_forward_open_request(&line)?
+        {
+            run_forward_receiver_with_transport(
+                &mut transport,
+                request_id,
+                request,
+                shell,
+                executor,
+            )?;
+            continue;
+        }
+
         if let Some(request) = crate::pty_control::parse_pty_open_request(&line)? {
             run_pty_receiver_with_transport(&mut transport, request)?;
             continue;
@@ -492,6 +517,85 @@ fn run_pty_attach_receiver_with_transport(
         ));
     };
     bridge_attached_pty_session(transport, &mut session)
+}
+
+/// 认领一条 `@forward` 会话 (specs/rdog-port-forward-plan.md)。
+///
+/// 数据面在这个线程之外的每 stream 线程里跑; 这里只做读循环 + 帧排队, 所以
+/// `@ping` 能在读循环里就地回 pong, 不会被转发流量挡在队列后面。
+fn run_forward_receiver_with_transport<E: ControlActionExecutor>(
+    transport: &mut ControlTransport,
+    request_id: Option<u64>,
+    request: crate::control_protocol::ForwardOpenRequest,
+    shell: &str,
+    executor: &E,
+) -> io::Result<()> {
+    use crate::control_frames::ControlFrame;
+    use std::sync::{mpsc::sync_channel, Arc};
+
+    let mut writer = transport.try_clone_writer()?;
+    // TCP 读侧 250ms 轮询: 让 `@forward` 的 TTL 在客户端静默挂住时也能到期
+    // (spec: 「到期 daemon 主动关」)。行读取状态跨调用保留, 超时不会丢半行;
+    // WebSocket 帧读取没有半帧状态, 不加超时 (该链路靠客户端自己的 TTL 收尾)。
+    let poll_deadline = matches!(transport, ControlTransport::Tcp(_));
+    if poll_deadline {
+        transport.set_read_timeout(Some(std::time::Duration::from_millis(250)))?;
+    }
+    let (frame_tx, frame_rx) = sync_channel::<ControlFrame>(256);
+    let writer_thread = std::thread::Builder::new()
+        .name("rdog-forward-frames".to_owned())
+        .spawn(move || {
+            for frame in frame_rx {
+                if writer.write_message(&frame.to_wire_message()).is_err() {
+                    return;
+                }
+            }
+        })?;
+
+    let sink_tx = frame_tx.clone();
+    let sink: crate::control_forward::daemon::FrameSink =
+        Arc::new(move |frame: &ControlFrame| {
+            sink_tx
+                .send(frame.clone())
+                .map_err(|_| io::Error::other("forward 会话写队列已关闭"))
+        });
+
+    let result = crate::control_forward::daemon::run_forward_session(
+        request,
+        &crate::control_forward::policy(),
+        crate::control_forward::active_sessions(),
+        Arc::clone(&sink),
+        || match transport.read_message() {
+            Ok(message) => Ok(message),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                Ok(Some(String::new()))
+            }
+            Err(err) => Err(err),
+        },
+        |line| crate::control_forward::daemon::reply_for_non_forward_line(line, shell, executor),
+    );
+    if poll_deadline {
+        // 这条连接还要继续服务别的控制指令: 轮询只是前向会话的需要。
+        let _ = transport.set_read_timeout(None);
+    }
+
+    // 写线程靠「发送端全部消失」退出: 本地 sink 还握着 frame_tx 的一个克隆,
+    // 不 drop 它, join 会永远等下去 (策略拒绝时就是这条路径)。
+    drop(sink);
+    drop(frame_tx);
+    let _ = writer_thread.join();
+    match result {
+        Ok(_) => Ok(()),
+        Err(err) => {
+            // 建立失败必须回执: 客户端正等 `@forward-ready`, 只断链会让它挂到超时。
+            transport.write_message(&crate::control_forward::render_open_error(request_id, &err))
+        }
+    }
 }
 
 pub(crate) fn bridge_attached_pty_session(

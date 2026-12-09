@@ -44,6 +44,7 @@ pub struct DaemonConfig {
     pub auth: AuthConfig,
     pub tls: TlsConfig,
     pub cdp: CdpConfig,
+    pub forward: ForwardConfig,
     pub observation: ObservationConfig,
     pub file_transfer: FileTransferConfig,
     pub coding: crate::coding::model::CodingConfig,
@@ -71,6 +72,34 @@ pub struct CdpConfig {
 impl Default for CdpConfig {
     fn default() -> Self {
         Self { enabled: false }
+    }
+}
+
+/// 端口转发配置 (specs/rdog-port-forward-plan.md)。
+///
+/// 默认关闭非 loopback 拨号: 打开等于允许把被控端当跳板去连它所在网段的别处。
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ForwardConfig {
+    /// 允许 `@forward` 会话把非 loopback 端点当拨号目标 (客户端仍须显式
+    /// `--allow-remote-host`)。
+    pub allow_non_loopback_dial: bool,
+    /// 同一 daemon 上并发的 forward 会话上限。
+    pub max_sessions: usize,
+    /// 客户端未指定 TTL 时使用的会话寿命。
+    pub default_ttl_ms: u64,
+    /// 会话寿命硬上限; 请求超过它按 `forward_ttl_out_of_range` 拒。
+    pub max_ttl_ms: u64,
+}
+
+impl Default for ForwardConfig {
+    fn default() -> Self {
+        Self {
+            allow_non_loopback_dial: false,
+            max_sessions: 8,
+            default_ttl_ms: 30 * 60 * 1000,
+            max_ttl_ms: 24 * 60 * 60 * 1000,
+        }
     }
 }
 

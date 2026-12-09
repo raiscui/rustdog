@@ -253,6 +253,60 @@ pub enum Command {
         pty_command: Vec<String>,
     },
 
+    /// Map a remote loopback service onto this machine (`rdog forward`).
+    ///
+    /// specs/rdog-port-forward-plan.md: 监听在本机进程, 每条并发连接按 stream_id
+    /// 复用到同一条控制会话, 由被控端 daemon 拨远端 loopback 目标。
+    Forward {
+        /// WebSocket URL for the control endpoint (`ws://...`).
+        #[clap(long)]
+        url: Option<String>,
+
+        /// Explicit transport for the control lane.
+        #[clap(long, value_enum)]
+        transport: Option<Transport>,
+
+        /// Namespace used by the Zenoh router/client control profile.
+        #[clap(long)]
+        namespace: Option<String>,
+
+        /// Human-facing daemon target name in the Zenoh router/client control profile.
+        #[clap(long = "target-name")]
+        target_name: Option<String>,
+
+        /// Optional router entry point fallback when autodiscovery is unavailable.
+        #[clap(long = "entry-point")]
+        entry_point: Vec<String>,
+
+        /// 本端监听地址 (默认 `127.0.0.1:<remote port>`)。
+        #[clap(long)]
+        listen: Option<String>,
+
+        /// 会话寿命, 例如 `30m` / `2h` / `90s` (默认 30m)。
+        #[clap(long)]
+        ttl: Option<String>,
+
+        /// 允许拨非 loopback 目标 (daemon 侧仍需 `[forward].allow_non_loopback_dial`)。
+        #[clap(long = "allow-remote-host")]
+        allow_remote_host: bool,
+
+        /// 回执与 `--list` 用 JSON 输出。
+        #[clap(long)]
+        json: bool,
+
+        /// 列出本机活着的转发。
+        #[clap(long, conflicts_with = "close")]
+        list: bool,
+
+        /// 结束一条转发 (id 来自 `--list` 或建立时的回执)。
+        #[clap(long, value_name = "ID")]
+        close: Option<String>,
+
+        /// `TARGET [LOCAL] [REMOTE]`
+        #[clap(value_name = "TARGET [LOCAL] [REMOTE]", num_args = 0..=3)]
+        args: Vec<String>,
+    },
+
     /// Run a UI script JSON file through the existing control plane
     UiScript {
         #[clap(subcommand)]

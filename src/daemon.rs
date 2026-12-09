@@ -92,6 +92,9 @@ pub fn run(config: DaemonConfig) -> io::Result<()> {
     }
 
     install_recording_stack();
+    crate::control_forward::install_policy(crate::control_forward::ForwardPolicy::from_config(
+        &config.forward,
+    ));
     let retry_interval = config.retry_interval();
     let observation_daemon_name = tcp_observation_daemon_name(&config);
     initialize_durable_observation_state(&config.observation, None, &observation_daemon_name)?;
@@ -145,6 +148,9 @@ pub fn run_zenoh_router(
     entry_point_override: Vec<String>,
 ) -> io::Result<()> {
     install_recording_stack();
+    crate::control_forward::install_policy(crate::control_forward::ForwardPolicy::from_config(
+        &config.forward,
+    ));
     if let Some(daemon_name) = daemon_name_override {
         config.zenoh.daemon_name = Some(daemon_name);
     }

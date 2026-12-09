@@ -1289,6 +1289,16 @@ impl FlowRuntimeState {
                 | ControlFrame::PtyAttached(_) => {
                     return Err("ControlLine v1 不支持 PTY outbound frame".to_owned())
                 }
+                ControlFrame::ForwardConnect(_)
+                | ControlFrame::ForwardReady(_)
+                | ControlFrame::ForwardConnected(_)
+                | ControlFrame::ForwardConnectFailed(_)
+                | ControlFrame::ForwardData(_)
+                | ControlFrame::ForwardEof(_)
+                | ControlFrame::ForwardStreamClosed(_)
+                | ControlFrame::ForwardClosed(_) => {
+                    return Err("ControlLine v1 不支持 forward outbound frame".to_owned())
+                }
                 ControlFrame::TaskStarted(_)
                 | ControlFrame::TaskProgress(_)
                 | ControlFrame::TaskCompleted(_)

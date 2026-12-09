@@ -61,6 +61,9 @@ struct CapabilitySet {
     /// CDP lane (specs/cdp-remote-lane-spec.md): 配置驱动的开关态,
     /// 非 platform probe — disabled 是安全默认而非"平台不支持"。
     cdp: CapabilityEntry,
+    /// 端口转发 (specs/rdog-port-forward-plan.md): 老 daemon 没有这一项,
+    /// 客户端据此在发起前就能报清楚「目标不支持」而不是挂住。
+    port_forward: CapabilityEntry,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -166,6 +169,10 @@ fn build_capabilities_report(snapshot: CapabilityProbeSnapshot) -> CapabilitiesR
         window_control: window_control_capability(&snapshot),
         type_text: type_text_capability(&snapshot),
         cdp: cdp_capability(),
+        port_forward: available(
+            "session-bridge",
+            vec!["loopback_only_dial_default", "@forward-* frames on a streaming session"],
+        ),
     };
 
     let status = if report_has_permission_denied(&capabilities) {

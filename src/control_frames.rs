@@ -32,6 +32,18 @@ pub enum ControlFrame {
     PtyClosed(PtyClosedFrame),
     PtyDetached(PtyDetachedFrame),
     PtyAttached(PtyAttachedFrame),
+    /// 端口转发帧族 (specs/rdog-port-forward-plan.md): 一条会话承载多条并发 TCP 流,
+    /// 每个数据帧带 `stream_id`。与 `@pty-*` 同形态, 不新造传输。
+    /// 会话内请求帧: 客户端请 daemon 为这条本地连接拨一条远端连接。
+    /// 它不是「结果帧」, 解析入口 (`parse_inbound_result_message`) 会明确拒绝它。
+    ForwardConnect(ForwardConnectFrame),
+    ForwardReady(ForwardReadyFrame),
+    ForwardConnected(ForwardConnectedFrame),
+    ForwardConnectFailed(ForwardConnectFailedFrame),
+    ForwardData(ForwardDataFrame),
+    ForwardEof(ForwardEofFrame),
+    ForwardStreamClosed(ForwardStreamClosedFrame),
+    ForwardClosed(ForwardClosedFrame),
     /// Task/Spawn Phase 2 进度帧族 (specs/rdog-task-spawn-control-plan.md §6.3)。
     /// 状态事件不是输出流; @spawn 任务不发 progress (无语义事件)。
     TaskStarted(TaskStartedFrame),
@@ -145,6 +157,76 @@ pub struct PtyResizeFrame {
     pub session_id: String,
     pub cols: u16,
     pub rows: u16,
+}
+
+/// `@forward-ready`: 转发会话建立成功 (唯一的建立成功信号)。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForwardReadyFrame {
+    pub forward_id: String,
+    pub listen: String,
+    pub remote: String,
+    pub ttl_ms: u64,
+    pub dial_policy: String,
+    pub exposed: bool,
+    pub expires_at: String,
+}
+
+/// `@forward-connected`: 某条 stream 的远端拨号成功。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForwardConnectedFrame {
+    pub forward_id: String,
+    pub stream_id: u32,
+    pub remote_addr: Option<String>,
+}
+
+/// `@forward-connect-failed`: 远端拨号失败, 这条本地连接立即关。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForwardConnectFailedFrame {
+    pub forward_id: String,
+    pub stream_id: u32,
+    pub code: String,
+    pub message: String,
+}
+
+/// `@forward-data`: 字节块 (双向)。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForwardDataFrame {
+    pub forward_id: String,
+    pub stream_id: u32,
+    pub data: String,
+}
+
+/// `@forward-eof`: 半关闭, 对端只需 `shutdown(SHUT_WR)`。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForwardEofFrame {
+    pub forward_id: String,
+    pub stream_id: u32,
+}
+
+/// `@forward-stream-closed`: 一条 stream 彻底结束。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForwardStreamClosedFrame {
+    pub forward_id: String,
+    pub stream_id: u32,
+    pub reason: String,
+}
+
+/// `@forward-closed`: 整条转发会话的终态。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForwardClosedFrame {
+    pub forward_id: String,
+    pub reason: String,
+    pub ended_at: String,
+}
+
+/// 客户端在会话语义下发给 daemon 的「为这条本地连接拨一条远端连接」请求。
+///
+/// 它不是 control command (不进 control_protocol):
+/// 只有已经建立 `@forward` 会话的那一端才会读它, 与 `@pty-stdin` 同层。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForwardConnectFrame {
+    pub forward_id: String,
+    pub stream_id: u32,
 }
 
 /// 单次控制执行产出的统一结果。
@@ -287,6 +369,14 @@ impl ControlFrame {
             Self::PtyClosed(frame) => frame.to_wire_message(),
             Self::PtyDetached(frame) => frame.to_wire_message(),
             Self::PtyAttached(frame) => frame.to_wire_message(),
+            Self::ForwardConnect(frame) => frame.to_wire_message(),
+            Self::ForwardReady(frame) => frame.to_wire_message(),
+            Self::ForwardConnected(frame) => frame.to_wire_message(),
+            Self::ForwardConnectFailed(frame) => frame.to_wire_message(),
+            Self::ForwardData(frame) => frame.to_wire_message(),
+            Self::ForwardEof(frame) => frame.to_wire_message(),
+            Self::ForwardStreamClosed(frame) => frame.to_wire_message(),
+            Self::ForwardClosed(frame) => frame.to_wire_message(),
             Self::TaskStarted(frame) => frame.to_wire_message(),
             Self::TaskProgress(frame) => frame.to_wire_message(),
             Self::TaskCompleted(frame) => frame.to_wire_message(),
@@ -344,6 +434,57 @@ impl ControlFrame {
             )?));
         }
 
+        // `@forward-connect ` 与 `@forward-connected` / `@forward-connect-failed` 以
+        // `connect` 后的空格分隔区分, 不会互相吞。`@forward-connect` 是会话内请求
+        // (由 forward bridge 用 `ForwardConnectFrame::parse_wire_message` 单独读),
+        // 不是结果帧 —— 落到这里说明对端把请求发给了不会处理它的接收路径。
+        if let Some(payload) = trimmed.strip_prefix("@forward-connect-failed ") {
+            return Ok(Self::ForwardConnectFailed(
+                ForwardConnectFailedFrame::parse_object_payload(payload)?,
+            ));
+        }
+
+        if let Some(payload) = trimmed.strip_prefix("@forward-connected ") {
+            return Ok(Self::ForwardConnected(
+                ForwardConnectedFrame::parse_object_payload(payload)?,
+            ));
+        }
+
+        if trimmed.starts_with("@forward-connect ") {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "@forward-connect 是转发会话内的流请求, 不能作为结果帧解析",
+            ));
+        }
+
+        if let Some(payload) = trimmed.strip_prefix("@forward-ready ") {
+            return Ok(Self::ForwardReady(ForwardReadyFrame::parse_object_payload(
+                payload,
+            )?));
+        }
+
+        if let Some(payload) = trimmed.strip_prefix("@forward-data ") {
+            return Ok(Self::ForwardData(ForwardDataFrame::parse_object_payload(
+                payload,
+            )?));
+        }
+
+        if let Some(payload) = trimmed.strip_prefix("@forward-eof ") {
+            return Ok(Self::ForwardEof(ForwardEofFrame::parse_object_payload(payload)?));
+        }
+
+        if let Some(payload) = trimmed.strip_prefix("@forward-stream-closed ") {
+            return Ok(Self::ForwardStreamClosed(
+                ForwardStreamClosedFrame::parse_object_payload(payload)?,
+            ));
+        }
+
+        if let Some(payload) = trimmed.strip_prefix("@forward-closed ") {
+            return Ok(Self::ForwardClosed(
+                ForwardClosedFrame::parse_object_payload(payload)?,
+            ));
+        }
+
         if let Some(payload) = trimmed.strip_prefix("@task-started ") {
             return Ok(Self::TaskStarted(TaskStartedFrame::parse_object_payload(
                 payload,
@@ -375,7 +516,7 @@ impl ControlFrame {
         Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
-                "当前只支持接收 @response / @savefile / @pty-ready / @pty-output / @pty-exit / @pty-closed / @pty-detached / @pty-attached,实际收到: {trimmed}"
+                "当前只支持接收 @response / @savefile / @pty-* / @forward-* / @task-* 结果帧,实际收到: {trimmed}"
             ),
         ))
     }
@@ -866,6 +1007,303 @@ impl PtyAttachedFrame {
     }
 }
 
+impl ForwardReadyFrame {
+    pub fn to_wire_message(&self) -> String {
+        format!(
+            "@forward-ready {{\"forward_id\":\"{}\",\"listen\":\"{}\",\"remote\":\"{}\",\"ttl_ms\":{},\"dial_policy\":\"{}\",\"exposed\":{},\"expires_at\":\"{}\"}}",
+            escape_json_string(&self.forward_id),
+            escape_json_string(&self.listen),
+            escape_json_string(&self.remote),
+            self.ttl_ms,
+            escape_json_string(&self.dial_policy),
+            self.exposed,
+            escape_json_string(&self.expires_at),
+        )
+    }
+
+    pub fn parse_object_payload(payload: &str) -> io::Result<Self> {
+        let mut forward_id = None::<String>;
+        let mut listen = None::<String>;
+        let mut remote = None::<String>;
+        let mut ttl_ms = None::<u64>;
+        let mut dial_policy = None::<String>;
+        let mut exposed = None::<bool>;
+        let mut expires_at = None::<String>;
+
+        for (name, raw_value) in parse_object_fields(payload)? {
+            match name.as_str() {
+                "forward_id" => forward_id = Some(parse_json_string(raw_value)?),
+                "listen" => listen = Some(parse_json_string(raw_value)?),
+                "remote" => remote = Some(parse_json_string(raw_value)?),
+                "ttl_ms" => ttl_ms = Some(parse_u64(raw_value, "ttl_ms")?),
+                "dial_policy" => dial_policy = Some(parse_json_string(raw_value)?),
+                "exposed" => exposed = Some(parse_json_bool(raw_value, "exposed")?),
+                "expires_at" => expires_at = Some(parse_json_string(raw_value)?),
+                _ => return Err(unknown_pty_field("@forward-ready", &name)),
+            }
+        }
+
+        Ok(Self {
+            forward_id: require_string_field("@forward-ready", "forward_id", forward_id)?,
+            listen: listen.unwrap_or_default(),
+            remote: remote.unwrap_or_default(),
+            ttl_ms: ttl_ms.unwrap_or(0),
+            dial_policy: dial_policy.unwrap_or_else(|| "loopback_only".to_owned()),
+            exposed: exposed.unwrap_or(false),
+            expires_at: expires_at.unwrap_or_default(),
+        })
+    }
+}
+
+impl ForwardConnectedFrame {
+    pub fn to_wire_message(&self) -> String {
+        let mut payload = format!(
+            "@forward-connected {{\"forward_id\":\"{}\",\"stream_id\":{}",
+            escape_json_string(&self.forward_id),
+            self.stream_id,
+        );
+        if let Some(remote_addr) = &self.remote_addr {
+            payload.push_str(&format!(
+                ",\"remote_addr\":\"{}\"",
+                escape_json_string(remote_addr)
+            ));
+        }
+        payload.push('}');
+        payload
+    }
+
+    pub fn parse_object_payload(payload: &str) -> io::Result<Self> {
+        let mut forward_id = None::<String>;
+        let mut stream_id = None::<u32>;
+        let mut remote_addr = None::<String>;
+
+        for (name, raw_value) in parse_object_fields(payload)? {
+            match name.as_str() {
+                "forward_id" => forward_id = Some(parse_json_string(raw_value)?),
+                "stream_id" => stream_id = Some(parse_u32(raw_value, "stream_id")?),
+                "remote_addr" => remote_addr = Some(parse_json_string(raw_value)?),
+                _ => return Err(unknown_pty_field("@forward-connected", &name)),
+            }
+        }
+
+        Ok(Self {
+            forward_id: require_string_field("@forward-connected", "forward_id", forward_id)?,
+            stream_id: stream_id.ok_or_else(|| missing_forward_field("@forward-connected", "stream_id"))?,
+            remote_addr,
+        })
+    }
+}
+
+impl ForwardConnectFailedFrame {
+    pub fn to_wire_message(&self) -> String {
+        format!(
+            "@forward-connect-failed {{\"forward_id\":\"{}\",\"stream_id\":{},\"code\":\"{}\",\"message\":\"{}\"}}",
+            escape_json_string(&self.forward_id),
+            self.stream_id,
+            escape_json_string(&self.code),
+            escape_json_string(&self.message),
+        )
+    }
+
+    pub fn parse_object_payload(payload: &str) -> io::Result<Self> {
+        let mut forward_id = None::<String>;
+        let mut stream_id = None::<u32>;
+        let mut code = None::<String>;
+        let mut message = None::<String>;
+
+        for (name, raw_value) in parse_object_fields(payload)? {
+            match name.as_str() {
+                "forward_id" => forward_id = Some(parse_json_string(raw_value)?),
+                "stream_id" => stream_id = Some(parse_u32(raw_value, "stream_id")?),
+                "code" => code = Some(parse_json_string(raw_value)?),
+                "message" => message = Some(parse_json_string(raw_value)?),
+                _ => return Err(unknown_pty_field("@forward-connect-failed", &name)),
+            }
+        }
+
+        Ok(Self {
+            forward_id: require_string_field(
+                "@forward-connect-failed",
+                "forward_id",
+                forward_id,
+            )?,
+            stream_id: stream_id
+                .ok_or_else(|| missing_forward_field("@forward-connect-failed", "stream_id"))?,
+            code: require_string_field("@forward-connect-failed", "code", code)?,
+            message: message.unwrap_or_default(),
+        })
+    }
+}
+
+impl ForwardDataFrame {
+    pub fn to_wire_message(&self) -> String {
+        format!(
+            "@forward-data {{\"forward_id\":\"{}\",\"stream_id\":{},\"encoding\":\"base64\",\"data\":\"{}\"}}",
+            escape_json_string(&self.forward_id),
+            self.stream_id,
+            escape_json_string(&self.data),
+        )
+    }
+
+    pub fn parse_object_payload(payload: &str) -> io::Result<Self> {
+        let mut forward_id = None::<String>;
+        let mut stream_id = None::<u32>;
+        let mut encoding = None::<String>;
+        let mut data = None::<String>;
+
+        for (name, raw_value) in parse_object_fields(payload)? {
+            match name.as_str() {
+                "forward_id" => forward_id = Some(parse_json_string(raw_value)?),
+                "stream_id" => stream_id = Some(parse_u32(raw_value, "stream_id")?),
+                "encoding" => encoding = Some(parse_json_string(raw_value)?),
+                "data" => data = Some(parse_json_string(raw_value)?),
+                _ => return Err(unknown_pty_field("@forward-data", &name)),
+            }
+        }
+
+        let encoding = encoding.unwrap_or_else(|| "base64".to_owned());
+        if !encoding.eq_ignore_ascii_case("base64") {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("@forward-data 只支持 base64 编码,实际是 {encoding}"),
+            ));
+        }
+
+        Ok(Self {
+            forward_id: require_string_field("@forward-data", "forward_id", forward_id)?,
+            stream_id: stream_id.ok_or_else(|| missing_forward_field("@forward-data", "stream_id"))?,
+            data: data.unwrap_or_default(),
+        })
+    }
+}
+
+impl ForwardEofFrame {
+    pub fn to_wire_message(&self) -> String {
+        format!(
+            "@forward-eof {{\"forward_id\":\"{}\",\"stream_id\":{}}}",
+            escape_json_string(&self.forward_id),
+            self.stream_id,
+        )
+    }
+
+    pub fn parse_object_payload(payload: &str) -> io::Result<Self> {
+        let mut forward_id = None::<String>;
+        let mut stream_id = None::<u32>;
+
+        for (name, raw_value) in parse_object_fields(payload)? {
+            match name.as_str() {
+                "forward_id" => forward_id = Some(parse_json_string(raw_value)?),
+                "stream_id" => stream_id = Some(parse_u32(raw_value, "stream_id")?),
+                _ => return Err(unknown_pty_field("@forward-eof", &name)),
+            }
+        }
+
+        Ok(Self {
+            forward_id: require_string_field("@forward-eof", "forward_id", forward_id)?,
+            stream_id: stream_id.ok_or_else(|| missing_forward_field("@forward-eof", "stream_id"))?,
+        })
+    }
+}
+
+impl ForwardStreamClosedFrame {
+    pub fn to_wire_message(&self) -> String {
+        format!(
+            "@forward-stream-closed {{\"forward_id\":\"{}\",\"stream_id\":{},\"reason\":\"{}\"}}",
+            escape_json_string(&self.forward_id),
+            self.stream_id,
+            escape_json_string(&self.reason),
+        )
+    }
+
+    pub fn parse_object_payload(payload: &str) -> io::Result<Self> {
+        let mut forward_id = None::<String>;
+        let mut stream_id = None::<u32>;
+        let mut reason = None::<String>;
+
+        for (name, raw_value) in parse_object_fields(payload)? {
+            match name.as_str() {
+                "forward_id" => forward_id = Some(parse_json_string(raw_value)?),
+                "stream_id" => stream_id = Some(parse_u32(raw_value, "stream_id")?),
+                "reason" => reason = Some(parse_json_string(raw_value)?),
+                _ => return Err(unknown_pty_field("@forward-stream-closed", &name)),
+            }
+        }
+
+        Ok(Self {
+            forward_id: require_string_field("@forward-stream-closed", "forward_id", forward_id)?,
+            stream_id: stream_id
+                .ok_or_else(|| missing_forward_field("@forward-stream-closed", "stream_id"))?,
+            reason: reason.unwrap_or_else(|| "peer_closed".to_owned()),
+        })
+    }
+}
+
+impl ForwardClosedFrame {
+    pub fn to_wire_message(&self) -> String {
+        format!(
+            "@forward-closed {{\"forward_id\":\"{}\",\"reason\":\"{}\",\"ended_at\":\"{}\"}}",
+            escape_json_string(&self.forward_id),
+            escape_json_string(&self.reason),
+            escape_json_string(&self.ended_at),
+        )
+    }
+
+    pub fn parse_object_payload(payload: &str) -> io::Result<Self> {
+        let mut forward_id = None::<String>;
+        let mut reason = None::<String>;
+        let mut ended_at = None::<String>;
+
+        for (name, raw_value) in parse_object_fields(payload)? {
+            match name.as_str() {
+                "forward_id" => forward_id = Some(parse_json_string(raw_value)?),
+                "reason" => reason = Some(parse_json_string(raw_value)?),
+                "ended_at" => ended_at = Some(parse_json_string(raw_value)?),
+                _ => return Err(unknown_pty_field("@forward-closed", &name)),
+            }
+        }
+
+        Ok(Self {
+            forward_id: require_string_field("@forward-closed", "forward_id", forward_id)?,
+            reason: require_string_field("@forward-closed", "reason", reason)?,
+            ended_at: ended_at.unwrap_or_default(),
+        })
+    }
+}
+
+impl ForwardConnectFrame {
+    pub fn to_wire_message(&self) -> String {
+        format!(
+            "@forward-connect {{\"forward_id\":\"{}\",\"stream_id\":{}}}",
+            escape_json_string(&self.forward_id),
+            self.stream_id,
+        )
+    }
+
+    pub fn parse_wire_message(message: &str) -> io::Result<Option<Self>> {
+        let trimmed = message.trim_end_matches(['\r', '\n']);
+        let Some(payload) = trimmed.strip_prefix("@forward-connect ") else {
+            return Ok(None);
+        };
+
+        let mut forward_id = None::<String>;
+        let mut stream_id = None::<u32>;
+
+        for (name, raw_value) in parse_object_fields(payload)? {
+            match name.as_str() {
+                "forward_id" => forward_id = Some(parse_json_string(raw_value)?),
+                "stream_id" => stream_id = Some(parse_u32(raw_value, "stream_id")?),
+                _ => return Err(unknown_pty_field("@forward-connect", &name)),
+            }
+        }
+
+        Ok(Some(Self {
+            forward_id: require_string_field("@forward-connect", "forward_id", forward_id)?,
+            stream_id: stream_id
+                .ok_or_else(|| missing_forward_field("@forward-connect", "stream_id"))?,
+        }))
+    }
+}
+
 impl SaveFileFrame {
     pub fn to_wire_message(&self) -> String {
         let mut payload = String::new();
@@ -1252,6 +1690,33 @@ fn parse_u32(input: &str, field_name: &str) -> io::Result<u32> {
             format!("@savefile 的 {field_name} 必须是无符号整数: {input}"),
         )
     })
+}
+
+fn parse_u64(input: &str, field_name: &str) -> io::Result<u64> {
+    input.parse::<u64>().map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{field_name} 必须是无符号整数: {input}"),
+        )
+    })
+}
+
+fn parse_json_bool(input: &str, field_name: &str) -> io::Result<bool> {
+    match input.trim() {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        other => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{field_name} 必须是 true/false: {other}"),
+        )),
+    }
+}
+
+fn missing_forward_field(kind: &str, field_name: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("{kind} 缺少必填字段 `{field_name}`"),
+    )
 }
 
 /// 帧对象 payload 的未知/非法字段统一错误 (task 帧族与 pty 同风格)。

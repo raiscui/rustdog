@@ -323,6 +323,75 @@ impl ControlPeerSession {
                     frame.control_session_id, frame.cols, frame.rows
                 ),
             },
+            ControlFrame::ForwardConnect(frame) => ControlPeerFrameLogRecord {
+                frame_kind: "@forward-connect",
+                session_id: Some(frame.forward_id.clone()),
+                target_name: None,
+                request_id: None,
+                payload_summary: format!("stream={}", frame.stream_id),
+            },
+            ControlFrame::ForwardReady(frame) => ControlPeerFrameLogRecord {
+                frame_kind: "@forward-ready",
+                session_id: Some(frame.forward_id.clone()),
+                target_name: None,
+                request_id: None,
+                payload_summary: format!(
+                    "listen={},remote={},ttl_ms={},dial_policy={},exposed={}",
+                    frame.listen, frame.remote, frame.ttl_ms, frame.dial_policy, frame.exposed
+                ),
+            },
+            ControlFrame::ForwardConnected(frame) => ControlPeerFrameLogRecord {
+                frame_kind: "@forward-connected",
+                session_id: Some(frame.forward_id.clone()),
+                target_name: None,
+                request_id: None,
+                payload_summary: format!(
+                    "stream={},remote_addr={:?}",
+                    frame.stream_id, frame.remote_addr
+                ),
+            },
+            ControlFrame::ForwardConnectFailed(frame) => ControlPeerFrameLogRecord {
+                frame_kind: "@forward-connect-failed",
+                session_id: Some(frame.forward_id.clone()),
+                target_name: None,
+                request_id: None,
+                payload_summary: format!(
+                    "stream={},code={},message={}",
+                    frame.stream_id, frame.code, frame.message
+                ),
+            },
+            ControlFrame::ForwardData(frame) => ControlPeerFrameLogRecord {
+                frame_kind: "@forward-data",
+                session_id: Some(frame.forward_id.clone()),
+                target_name: None,
+                request_id: None,
+                payload_summary: format!(
+                    "stream={},bytes={}",
+                    frame.stream_id,
+                    frame.data.len()
+                ),
+            },
+            ControlFrame::ForwardEof(frame) => ControlPeerFrameLogRecord {
+                frame_kind: "@forward-eof",
+                session_id: Some(frame.forward_id.clone()),
+                target_name: None,
+                request_id: None,
+                payload_summary: format!("stream={}", frame.stream_id),
+            },
+            ControlFrame::ForwardStreamClosed(frame) => ControlPeerFrameLogRecord {
+                frame_kind: "@forward-stream-closed",
+                session_id: Some(frame.forward_id.clone()),
+                target_name: None,
+                request_id: None,
+                payload_summary: format!("stream={},reason={}", frame.stream_id, frame.reason),
+            },
+            ControlFrame::ForwardClosed(frame) => ControlPeerFrameLogRecord {
+                frame_kind: "@forward-closed",
+                session_id: Some(frame.forward_id.clone()),
+                target_name: None,
+                request_id: None,
+                payload_summary: format!("reason={}", frame.reason),
+            },
         }
     }
 
@@ -390,6 +459,17 @@ where
             io::ErrorKind::InvalidData,
             "line-control response 收到了意外 PTY frame",
         )),
+        ControlFrame::ForwardConnect(_)
+        | ControlFrame::ForwardReady(_)
+        | ControlFrame::ForwardConnected(_)
+        | ControlFrame::ForwardConnectFailed(_)
+        | ControlFrame::ForwardData(_)
+        | ControlFrame::ForwardEof(_)
+        | ControlFrame::ForwardStreamClosed(_)
+        | ControlFrame::ForwardClosed(_) => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "line-control response 收到了意外 forward frame",
+        )),
     }
 }
 
@@ -437,6 +517,14 @@ fn collect_request_ids(frames: &[ControlFrame]) -> Vec<u64> {
             | ControlFrame::PtyClosed(_)
             | ControlFrame::PtyDetached(_)
             | ControlFrame::PtyAttached(_)
+            | ControlFrame::ForwardConnect(_)
+            | ControlFrame::ForwardReady(_)
+            | ControlFrame::ForwardConnected(_)
+            | ControlFrame::ForwardConnectFailed(_)
+            | ControlFrame::ForwardData(_)
+            | ControlFrame::ForwardEof(_)
+            | ControlFrame::ForwardStreamClosed(_)
+            | ControlFrame::ForwardClosed(_)
             | ControlFrame::TaskStarted(_)
             | ControlFrame::TaskProgress(_)
             | ControlFrame::TaskCompleted(_)

@@ -3,6 +3,7 @@ use std::io;
 mod agent;
 mod cancel_seq;
 mod computer_act;
+mod forward;
 mod key;
 mod open_app;
 mod pty;
@@ -13,6 +14,7 @@ mod wait;
 pub(super) use self::agent::{parse_agent_ack_payload, parse_agent_name_payload};
 pub(super) use self::cancel_seq::parse_cancel_payload;
 pub(super) use self::computer_act::parse_computer_act_payload;
+pub(super) use self::forward::{parse_forward_close_payload, parse_forward_payload};
 pub(super) use self::key::parse_key_payload;
 pub(super) use self::open_app::parse_open_app_payload;
 pub(super) use self::pty::{

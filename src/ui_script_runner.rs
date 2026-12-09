@@ -830,6 +830,36 @@ fn summarize_control_frames(frames: &[control_frames::ControlFrame]) -> Vec<serd
             control_frames::ControlFrame::PtyAttached(_) => {
                 serde_json::json!({"kind": "pty-attached"})
             }
+            control_frames::ControlFrame::ForwardConnect(frame) => {
+                serde_json::json!({"kind": "forward-connect", "stream_id": frame.stream_id})
+            }
+            control_frames::ControlFrame::ForwardReady(_) => {
+                serde_json::json!({"kind": "forward-ready"})
+            }
+            control_frames::ControlFrame::ForwardConnected(frame) => {
+                serde_json::json!({"kind": "forward-connected", "stream_id": frame.stream_id})
+            }
+            control_frames::ControlFrame::ForwardConnectFailed(frame) => serde_json::json!({
+                "kind": "forward-connect-failed",
+                "stream_id": frame.stream_id,
+                "code": frame.code,
+            }),
+            control_frames::ControlFrame::ForwardData(frame) => serde_json::json!({
+                "kind": "forward-data",
+                "stream_id": frame.stream_id,
+                "bytes": frame.data.len(),
+            }),
+            control_frames::ControlFrame::ForwardEof(frame) => {
+                serde_json::json!({"kind": "forward-eof", "stream_id": frame.stream_id})
+            }
+            control_frames::ControlFrame::ForwardStreamClosed(frame) => serde_json::json!({
+                "kind": "forward-stream-closed",
+                "stream_id": frame.stream_id,
+                "reason": frame.reason,
+            }),
+            control_frames::ControlFrame::ForwardClosed(frame) => {
+                serde_json::json!({"kind": "forward-closed", "reason": frame.reason})
+            }
         })
         .collect()
 }
