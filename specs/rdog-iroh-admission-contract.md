@@ -58,10 +58,11 @@ lease expiry: last external port withdrawn, receiver address still registered
 packet loss: 2 requests dropped, same external port kept, no zero-lifetime request
 burst: five lost requests, same external port, candidate never withdrawn, no release
 WAN address: candidate moved to 10.91.0.9:60003 without changing the port
+long lease: the 60 s address clock moved the candidate to 10.91.0.9:60004
 sigterm: admitted idle reader returned in 0.02s, daemon exited 0 in 0.03s, nothing accepted after the signal
 ```
 
-读数：OFF `exit=1`、未落盘、网关 `requests` 为空；ON `selected_address=ip:10.91.0.1:60001`、两端 `path_class=direct`、两端 SHA-256 一致、`verdict=relay_bytes_zero`；换口后 `direct_addr=ip:10.91.0.1:60002` 仍搬完 65,536 字节、网关侧映射仍在、转发计数单调增长、**换口那一步零时长请求 0 条**；丢包相位连丢两包后**外端口不变、零时长请求 0 条、候选仍在**；突发相位连丢五个请求（一整轮重传无人应答）后**外端口不变、零时长请求 0 条、`candidate=-` 一次都没出现、下一轮续租成功**；WAN 地址相位网关换外网 IP 但端口不变, 候选在一个刷新周期内换成新地址；SIGTERM 时一个已准入的空闲 shell 读者 0.02 s 内返回、daemon 0.03 s 内以 0 退出、信号后无新连接、映射已撤回。另有一段「开关关闭的新 daemon 对 `origin/main` 编出的旧目录注册成功」（旧目录日志有 `iroh directory registered`）。
+读数：OFF `exit=1`、未落盘、网关 `requests` 为空；ON `selected_address=ip:10.91.0.1:60001`、两端 `path_class=direct`、两端 SHA-256 一致、`verdict=relay_bytes_zero`；换口后 `direct_addr=ip:10.91.0.1:60002` 仍搬完 65,536 字节、网关侧映射仍在、转发计数单调增长、**换口那一步零时长请求 0 条**；丢包相位连丢两包后**外端口不变、零时长请求 0 条、候选仍在**；突发相位连丢五个请求（一整轮重传无人应答）后**外端口不变、零时长请求 0 条、`candidate=-` 一次都没出现、下一轮续租成功**；WAN 地址相位网关换外网 IP 但端口不变, 候选在一个刷新周期内换成新地址; **长租约**相位用两小时的 grant(续租要一小时后才发生)再证一次 —— 只有 60 s 的地址钟能在窗口内发现它, 断言那条 `iroh receiver mapping address=` 日志确实由钟触发；SIGTERM 时一个已准入的空闲 shell 读者 0.02 s 内返回、daemon 0.03 s 内以 0 退出、信号后无新连接、映射已撤回。另有一段「开关关闭的新 daemon 对 `origin/main` 编出的旧目录注册成功」（旧目录日志有 `iroh directory registered`）。
 
 **UPnP 夹具**（`CHECK=check-upnp.py`，伪 IGD `upnp_gateway.py`：应答 SSDP、提供 description/SCPD、实现 `GetExternalIPAddress`/`AddAnyPortMapping`/`AddPortMapping` 并记录每个动作与参数，把外端口真的转发到内网口；网络里**没有** NAT-PMP 应答）：
 
