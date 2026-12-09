@@ -129,8 +129,10 @@ pub(crate) fn renew_after(lifetime: Duration) -> Option<Duration> {
     (half >= MIN_RENEW).then(|| half.min(MAX_RENEW))
 }
 
-/// UPnP 租约: 与 NAT-PMP 用同一个时长, 因为这里的归还只靠到期。
-pub(crate) const UPNP_LIFETIME: u32 = NAT_PMP_LIFETIME;
+/// UPnP 租约时长。比 NAT-PMP 那两小时短得多, 理由不是协议而是我们自己的短板:
+/// 这条映射**不能删** (IGD 的删除没有归属条件), 所以一个崩掉的 daemon 留下的条目只能等
+/// 它自己到期。十分钟让这种情况最快自愈, 代价只是每五分钟一次的 upsert。
+pub(crate) const UPNP_LIFETIME: u32 = 10 * 60;
 /// SSDP 搜索窗口。与上游 `portmapper` 同一个量级: 找不到就必须很快放弃,
 /// 否则每轮续期都会被一个不存在的 IGD 拖住。
 const UPNP_SEARCH_TIMEOUT: Duration = Duration::from_secs(1);
