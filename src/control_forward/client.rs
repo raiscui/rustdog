@@ -157,18 +157,23 @@ pub(crate) fn run_forward_client(
     print_receipt(&ready, &options, bound, exposed);
 
     let state_path = state_file_path(&forward_id);
-    let _ = write_snapshot(&state_path, &snapshot_of(&SnapshotInput {
-        forward_id: &forward_id,
-        options: &options,
-        bound,
-        exposed,
-        created_at: &created_at,
-        bytes_up: 0,
-        bytes_down: 0,
-        streams_open: 0,
-        streams_total: 0,
-        rejected: 0,
-    }));
+    let dial_policy = ready.dial_policy.clone();
+    let _ = write_snapshot(
+        &state_path,
+        &snapshot_of(&SnapshotInput {
+            forward_id: &forward_id,
+            options: &options,
+            bound,
+            exposed,
+            dial_policy: &dial_policy,
+            created_at: &created_at,
+            bytes_up: 0,
+            bytes_down: 0,
+            streams_open: 0,
+            streams_total: 0,
+            rejected: 0,
+        }),
+    );
 
     let stop_flag = Arc::new(AtomicBool::new(false));
     let control_lost = Arc::new(AtomicBool::new(false));
@@ -272,18 +277,22 @@ pub(crate) fn run_forward_client(
 
         if Instant::now() >= next_sample {
             next_sample = Instant::now() + Duration::from_millis(500);
-            let _ = write_snapshot(&state_path, &snapshot_of(&SnapshotInput {
-                forward_id: &forward_id,
-                options: &options,
-                bound,
-                exposed,
-                created_at: &created_at,
-                bytes_up: counters.bytes_up.load(Ordering::SeqCst),
-                bytes_down: counters.bytes_down.load(Ordering::SeqCst),
-                streams_open: counters.streams_open.load(Ordering::SeqCst),
-                streams_total: counters.streams_total.load(Ordering::SeqCst),
-                rejected: counters.rejected.load(Ordering::SeqCst),
-            }));
+            let _ = write_snapshot(
+                &state_path,
+                &snapshot_of(&SnapshotInput {
+                    forward_id: &forward_id,
+                    options: &options,
+                    bound,
+                    exposed,
+                    dial_policy: &dial_policy,
+                    created_at: &created_at,
+                    bytes_up: counters.bytes_up.load(Ordering::SeqCst),
+                    bytes_down: counters.bytes_down.load(Ordering::SeqCst),
+                    streams_open: counters.streams_open.load(Ordering::SeqCst),
+                    streams_total: counters.streams_total.load(Ordering::SeqCst),
+                    rejected: counters.rejected.load(Ordering::SeqCst),
+                }),
+            );
         }
     }
 
@@ -923,13 +932,14 @@ fn print_receipt(
 ) {
     if options.json {
         println!(
-            "{{\"ok\":true,\"forward_id\":\"{}\",\"listen\":\"{}\",\"remote\":\"{}\",\"ttl_ms\":{},\"exposed\":{},\"dial_policy\":\"{}\",\"target\":\"{}\"}}",
+            "{{\"ok\":true,\"forward_id\":\"{}\",\"listen\":\"{}\",\"remote\":\"{}\",\"ttl_ms\":{},\"exposed\":{},\"dial_policy\":\"{}\",\"client_declared\":{},\"target\":\"{}\"}}",
             ready.forward_id,
             bound,
             ready.remote,
             ready.ttl_ms,
             exposed,
             ready.dial_policy,
+            options.allow_non_loopback_dial,
             json_escape(&options.target_label)
         );
         return;
@@ -1052,6 +1062,9 @@ struct SnapshotInput<'a> {
     options: &'a ForwardClientOptions,
     bound: SocketAddr,
     exposed: bool,
+    /// daemon 回执里的放行依据 (`loopback_only` / `daemon_any` / `daemon_allow_hosts`),
+    /// `--list` 据此标出「这条转发的目标不在被控端 loopback 上」。
+    dial_policy: &'a str,
     created_at: &'a str,
     bytes_up: u64,
     bytes_down: u64,
@@ -1062,13 +1075,14 @@ struct SnapshotInput<'a> {
 
 fn snapshot_of(input: &SnapshotInput<'_>) -> String {
     format!(
-        "{{\"id\":\"{}\",\"pid\":{},\"target\":\"{}\",\"listen\":\"{}\",\"remote\":\"{}\",\"status\":\"listening\",\"exposed\":{},\"bytes_up\":{},\"bytes_down\":{},\"streams_open\":{},\"streams_total\":{},\"rejected\":{},\"created_at\":\"{}\",\"sampled_at_unix_ms\":{}}}",
+        "{{\"id\":\"{}\",\"pid\":{},\"target\":\"{}\",\"listen\":\"{}\",\"remote\":\"{}\",\"status\":\"listening\",\"exposed\":{},\"dial_policy\":\"{}\",\"bytes_up\":{},\"bytes_down\":{},\"streams_open\":{},\"streams_total\":{},\"rejected\":{},\"created_at\":\"{}\",\"sampled_at_unix_ms\":{}}}",
         input.forward_id,
         std::process::id(),
         json_escape(&input.options.target_label),
         json_escape(&input.bound.to_string()),
         json_escape(&input.options.remote.display()),
         input.exposed,
+        json_escape(input.dial_policy),
         input.bytes_up,
         input.bytes_down,
         input.streams_open,
@@ -1106,6 +1120,8 @@ pub(crate) struct ForwardSnapshot {
     pub remote: String,
     pub status: String,
     pub exposed: bool,
+    /// 空串 = 老快照 (写入时还没有这个字段)。
+    pub dial_policy: String,
     pub bytes_up: u64,
     pub bytes_down: u64,
     pub streams_open: u64,
@@ -1165,6 +1181,7 @@ fn parse_snapshot(text: &str) -> Option<ForwardSnapshot> {
         remote: extract_json_string_field(text, "remote").unwrap_or_default(),
         status: extract_json_string_field(text, "status").unwrap_or_default(),
         exposed: extract_json_bool(text, "exposed").unwrap_or(false),
+        dial_policy: extract_json_string_field(text, "dial_policy").unwrap_or_default(),
         bytes_up: extract_json_u64(text, "bytes_up").unwrap_or_default(),
         bytes_down: extract_json_u64(text, "bytes_down").unwrap_or_default(),
         streams_open: extract_json_u64(text, "streams_open").unwrap_or_default(),

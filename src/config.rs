@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     fs,
     io::{self, ErrorKind},
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -75,15 +75,127 @@ impl Default for CdpConfig {
     }
 }
 
+/// `[forward].dial_policy` 的取值。
+///
+/// 这是**那台被控机的配置**在说「谁能被我拨」, 不是客户端逐次声明的开关:
+/// agent 想临时连某台远端内网机器上的服务时, 不需要记得加 `--allow-remote-host`。
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ForwardDialPolicy {
+    /// 只拨本机 loopback (默认)。
+    LoopbackOnly,
+    /// 任意目标地址、任意端口 —— 由这台机器的配置明确写下。
+    Any,
+    /// 只拨 `[forward].allow_hosts` 里的网段/主机 (对解析后的每个地址判, 不看端口)。
+    AllowHosts,
+}
+
+impl ForwardDialPolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::LoopbackOnly => "loopback_only",
+            Self::Any => "any",
+            Self::AllowHosts => "allow_hosts",
+        }
+    }
+}
+
+/// 生效的拨号策略 —— 配置校验通过、`allow_hosts` 已解析成可判定的网段之后。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ForwardDialMode {
+    LoopbackOnly,
+    Any,
+    AllowHosts(Vec<ForwardHostPattern>),
+}
+
+/// `allow_hosts` 的一项: 单个 IP (`192.168.5.7`) 或 CIDR (`10.0.0.0/8`)。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForwardHostPattern {
+    network: IpAddr,
+    prefix: u8,
+}
+
+impl ForwardHostPattern {
+    fn parse(input: &str) -> io::Result<Self> {
+        let trimmed = input.trim();
+        let (addr_text, prefix_text) = match trimmed.split_once('/') {
+            Some((addr, prefix)) => (addr, Some(prefix)),
+            None => (trimmed, None),
+        };
+        let network = addr_text.parse::<IpAddr>().map_err(|err| {
+            io::Error::new(
+                ErrorKind::InvalidInput,
+                format!("[forward].allow_hosts 的 {input:?} 不是 IP 或 CIDR: {err}"),
+            )
+        })?;
+        let max_prefix = if network.is_ipv4() { 32 } else { 128 };
+        let prefix = match prefix_text {
+            Some(text) => text.parse::<u8>().map_err(|err| {
+                io::Error::new(
+                    ErrorKind::InvalidInput,
+                    format!("[forward].allow_hosts 的 {input:?} 前缀长度非法: {err}"),
+                )
+            })?,
+            None => max_prefix,
+        };
+        if prefix > max_prefix {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                format!("[forward].allow_hosts 的 {input:?} 前缀长度超过 {max_prefix}"),
+            ));
+        }
+        Ok(Self { network, prefix })
+    }
+
+    /// 判一个**已解析**的地址。IPv4-mapped IPv6 先归一 (解析器偶尔给 `::ffff:a.b.c.d`)。
+    pub fn matches(&self, addr: IpAddr) -> bool {
+        let addr = addr.to_canonical();
+        match (self.network, addr) {
+            (IpAddr::V4(network), IpAddr::V4(addr)) => prefix_match(
+                u32::from(network) as u128,
+                u32::from(addr) as u128,
+                32,
+                self.prefix,
+            ),
+            (IpAddr::V6(network), IpAddr::V6(addr)) => {
+                prefix_match(u128::from(network), u128::from(addr), 128, self.prefix)
+            }
+            _ => false,
+        }
+    }
+
+    pub fn display(&self) -> String {
+        format!("{}/{}", self.network, self.prefix)
+    }
+}
+
+fn prefix_match(network: u128, addr: u128, bits: u8, prefix: u8) -> bool {
+    if prefix == 0 {
+        return true;
+    }
+    let shift = bits as u32 - prefix as u32;
+    (network >> shift) == (addr >> shift)
+}
+
 /// 端口转发配置 (specs/rdog-port-forward-plan.md)。
 ///
-/// 默认关闭非 loopback 拨号: 打开等于允许把被控端当跳板去连它所在网段的别处。
+/// 默认只拨本机 loopback: 放开等于允许把被控端当跳板去连它所在网段的别处, 所以
+/// 「放开到哪里」必须是那台机器的配置里白纸黑字写下来的。
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct ForwardConfig {
-    /// 允许 `@forward` 会话把非 loopback 端点当拨号目标 (客户端仍须显式
-    /// `--allow-remote-host`)。
-    pub allow_non_loopback_dial: bool,
+    /// 旧开关 (2026-12 之前唯一的口子): `true` 等价 `dial_policy = "any"`。
+    ///
+    /// 保留是为了老配置不失效; 与 `dial_policy` 同时显式写且语义矛盾时按配置错误报,
+    /// 不静默取其一。`None` = 没写过。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allow_non_loopback_dial: Option<bool>,
+    /// 拨号策略: `loopback_only` (默认) / `any` / `allow_hosts`。`None` = 未写。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dial_policy: Option<ForwardDialPolicy>,
+    /// `dial_policy = "allow_hosts"` 时生效的目标白名单 (IP 或 CIDR, 不按端口)。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub allow_hosts: Vec<String>,
     /// 同一 daemon 上并发的 forward 会话上限。
     pub max_sessions: usize,
     /// 客户端未指定 TTL 时使用的会话寿命。
@@ -95,10 +207,74 @@ pub struct ForwardConfig {
 impl Default for ForwardConfig {
     fn default() -> Self {
         Self {
-            allow_non_loopback_dial: false,
+            allow_non_loopback_dial: None,
+            dial_policy: None,
+            allow_hosts: Vec::new(),
             max_sessions: 8,
             default_ttl_ms: 30 * 60 * 1000,
             max_ttl_ms: 24 * 60 * 60 * 1000,
+        }
+    }
+}
+
+impl ForwardConfig {
+    /// 把配置收敛成一条可用策略; 矛盾或写错的配置**拒绝启动**, 不猜。
+    pub fn dial_mode(&self) -> io::Result<ForwardDialMode> {
+        let policy = match (self.allow_non_loopback_dial, self.dial_policy) {
+            // 两个键都显式写了: 只接受语义一致 (true+any / false+loopback_only)。
+            (Some(legacy), Some(policy)) => {
+                let legacy_policy = if legacy {
+                    ForwardDialPolicy::Any
+                } else {
+                    ForwardDialPolicy::LoopbackOnly
+                };
+                if legacy_policy != policy {
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidInput,
+                        format!(
+                            "[forward].allow_non_loopback_dial = {legacy} 与 [forward].dial_policy = \"{}\" 互相矛盾; 二者只留一个, 或写成语义一致的组合",
+                            policy.as_str()
+                        ),
+                    ));
+                }
+                policy
+            }
+            (Some(true), None) => ForwardDialPolicy::Any,
+            (Some(false), None) | (None, None) => ForwardDialPolicy::LoopbackOnly,
+            (None, Some(policy)) => policy,
+        };
+
+        match policy {
+            ForwardDialPolicy::AllowHosts => {
+                if self.allow_hosts.is_empty() {
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidInput,
+                        "[forward].dial_policy = \"allow_hosts\" 但 [forward].allow_hosts 为空; 那样等于全部拒绝, 请显式写上网段或用 \"loopback_only\"",
+                    ));
+                }
+                let patterns = self
+                    .allow_hosts
+                    .iter()
+                    .map(|entry| ForwardHostPattern::parse(entry))
+                    .collect::<io::Result<Vec<_>>>()?;
+                Ok(ForwardDialMode::AllowHosts(patterns))
+            }
+            ForwardDialPolicy::Any | ForwardDialPolicy::LoopbackOnly => {
+                if !self.allow_hosts.is_empty() {
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidInput,
+                        format!(
+                            "[forward].allow_hosts 只在 dial_policy = \"allow_hosts\" 时生效; 当前 dial_policy = \"{}\" 会静默忽略这些网段",
+                            policy.as_str()
+                        ),
+                    ));
+                }
+                Ok(if policy == ForwardDialPolicy::Any {
+                    ForwardDialMode::Any
+                } else {
+                    ForwardDialMode::LoopbackOnly
+                })
+            }
         }
     }
 }
@@ -671,8 +847,14 @@ fn validate_daemon_config(config: &DaemonConfig) -> io::Result<()> {
     )?;
     validate_observation_config(&config.observation)?;
     validate_file_transfer_config(&config.file_transfer)?;
+    // 拨号策略是安全边界: 矛盾/写错的配置在这里挡下, 而不是留到第一条转发。
+    validate_forward_config(&config.forward)?;
 
     Ok(())
+}
+
+fn validate_forward_config(config: &ForwardConfig) -> io::Result<()> {
+    config.dial_mode().map(|_| ())
 }
 
 /// 校验 `@key` 配置。
@@ -693,7 +875,8 @@ pub fn validate_zenoh_daemon_profile(config: &DaemonConfig) -> io::Result<()> {
         config.outbound.enabled || config.inbound.enabled,
     )?;
     validate_observation_config(&config.observation)?;
-    validate_file_transfer_config(&config.file_transfer)
+    validate_file_transfer_config(&config.file_transfer)?;
+    validate_forward_config(&config.forward)
 }
 
 /// TCP daemon 路径的严格校验。
@@ -725,6 +908,8 @@ pub fn validate_tcp_daemon_profile(config: &DaemonConfig) -> io::Result<()> {
     )?;
     validate_observation_config(&config.observation)?;
     validate_file_transfer_config(&config.file_transfer)?;
+    // 拨号策略是安全边界: 矛盾/写错的配置在这里挡下, 而不是留到第一条转发。
+    validate_forward_config(&config.forward)?;
 
     Ok(())
 }
@@ -2207,5 +2392,125 @@ shell = "/bin/bash"
                 Ok(())
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod forward_dial_policy_tests {
+    use super::*;
+
+    fn config(
+        legacy: Option<bool>,
+        policy: Option<ForwardDialPolicy>,
+        allow_hosts: &[&str],
+    ) -> ForwardConfig {
+        ForwardConfig {
+            allow_non_loopback_dial: legacy,
+            dial_policy: policy,
+            allow_hosts: allow_hosts
+                .iter()
+                .map(|entry| (*entry).to_owned())
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn absent_settings_mean_loopback_only() {
+        assert_eq!(
+            config(None, None, &[]).dial_mode().expect("default"),
+            ForwardDialMode::LoopbackOnly
+        );
+    }
+
+    #[test]
+    fn legacy_switch_maps_to_any() {
+        assert_eq!(
+            config(Some(true), None, &[])
+                .dial_mode()
+                .expect("legacy on"),
+            ForwardDialMode::Any
+        );
+        assert_eq!(
+            config(Some(false), None, &[])
+                .dial_mode()
+                .expect("legacy off"),
+            ForwardDialMode::LoopbackOnly
+        );
+    }
+
+    #[test]
+    fn contradictory_switches_are_a_config_error() {
+        for (legacy, policy) in [
+            (true, ForwardDialPolicy::LoopbackOnly),
+            (true, ForwardDialPolicy::AllowHosts),
+            (false, ForwardDialPolicy::Any),
+            (false, ForwardDialPolicy::AllowHosts),
+        ] {
+            let err = config(Some(legacy), Some(policy), &["10.0.0.0/8"])
+                .dial_mode()
+                .expect_err("矛盾配置必须报错, 不许静默取其一");
+            assert_eq!(err.kind(), ErrorKind::InvalidInput);
+            assert!(
+                err.to_string().contains("allow_non_loopback_dial")
+                    && err.to_string().contains("dial_policy"),
+                "错误必须点名两个键: {err}"
+            );
+        }
+        // 语义一致的组合照常可用。
+        assert_eq!(
+            config(Some(true), Some(ForwardDialPolicy::Any), &[])
+                .dial_mode()
+                .expect("consistent"),
+            ForwardDialMode::Any
+        );
+        assert_eq!(
+            config(Some(false), Some(ForwardDialPolicy::LoopbackOnly), &[])
+                .dial_mode()
+                .expect("consistent"),
+            ForwardDialMode::LoopbackOnly
+        );
+    }
+
+    #[test]
+    fn allow_hosts_needs_the_matching_policy() {
+        let err = config(Some(true), None, &["10.0.0.0/8"])
+            .dial_mode()
+            .expect_err("allow_hosts 配在 any 上会被静默忽略");
+        assert!(err.to_string().contains("allow_hosts"), "{err}");
+
+        let err = config(None, Some(ForwardDialPolicy::AllowHosts), &[])
+            .dial_mode()
+            .expect_err("空白名单等于全部拒绝");
+        assert!(err.to_string().contains("allow_hosts"), "{err}");
+
+        let err = config(None, Some(ForwardDialPolicy::AllowHosts), &["not-an-ip"])
+            .dial_mode()
+            .expect_err("写错的网段要报错");
+        assert!(err.to_string().contains("not-an-ip"), "{err}");
+    }
+
+    #[test]
+    fn allow_hosts_parses_single_ips_and_cidrs() {
+        let ForwardDialMode::AllowHosts(patterns) = config(
+            None,
+            Some(ForwardDialPolicy::AllowHosts),
+            &["10.0.0.0/8", "192.168.5.7", "fd00::/8"],
+        )
+        .dial_mode()
+        .expect("valid") else {
+            panic!("expected allow_hosts");
+        };
+        assert_eq!(patterns.len(), 3);
+        assert!(patterns[0].matches("10.1.2.3".parse().expect("ip")));
+        assert!(!patterns[0].matches("11.1.2.3".parse().expect("ip")));
+        // 单个 IP = /32
+        assert!(patterns[1].matches("192.168.5.7".parse().expect("ip")));
+        assert!(!patterns[1].matches("192.168.5.8".parse().expect("ip")));
+        // v6 前缀
+        assert!(patterns[2].matches("fd12::1".parse().expect("ip")));
+        assert!(!patterns[2].matches("fe80::1".parse().expect("ip")));
+        // 族不同不匹配
+        assert!(!patterns[0].matches("fd12::1".parse().expect("ip")));
     }
 }

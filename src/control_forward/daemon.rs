@@ -8,7 +8,7 @@
 use std::{
     collections::HashMap,
     io::{self, Read, Write},
-    net::{Shutdown, TcpStream},
+    net::{Shutdown, SocketAddr, TcpStream},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{sync_channel, Receiver, SyncSender},
@@ -65,6 +65,8 @@ struct ForwardCounters {
 pub(crate) struct DaemonForward {
     forward_id: String,
     remote: ForwardEndpoint,
+    /// 会话建立时解析一次, 准入判的就是这一份; 每条流只拨这里的地址 (不再解析)。
+    resolved: Vec<SocketAddr>,
     sink: FrameSink,
     streams: Mutex<HashMap<u32, Arc<StreamSlot>>>,
     counters: ForwardCounters,
@@ -76,10 +78,16 @@ impl DaemonForward {
         (self.sink)(frame)
     }
 
-    fn new(forward_id: String, remote: ForwardEndpoint, sink: FrameSink) -> Self {
+    fn new(
+        forward_id: String,
+        remote: ForwardEndpoint,
+        resolved: Vec<SocketAddr>,
+        sink: FrameSink,
+    ) -> Self {
         Self {
             forward_id,
             remote,
+            resolved,
             sink,
             streams: Mutex::new(HashMap::new()),
             counters: ForwardCounters::default(),
@@ -124,9 +132,31 @@ where
         )
     })?;
 
+    // 解析只做一次: 准入与拨号共用这一份地址。判定之后再解析一次就是 TOCTOU ——
+    // 中间把 hosts/DNS 改掉, 拨的就不是判定过的那几个地址了。
+    let resolved = policy.resolve(&remote).map_err(|err| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "{{\"error_code\":\"{}\",\"error\":\"{}\"}}",
+                super::ERROR_REMOTE_HOST_INVALID,
+                json_escape(&err.to_string())
+            ),
+        )
+    })?;
+
     let dial_policy = policy
-        .admit_dial(&remote, request.allow_non_loopback_dial)
+        .admit_dial(&remote, &resolved, request.allow_non_loopback_dial)
         .map_err(|(code, message)| {
+            if !remote.is_loopback() {
+                log::warn!(
+                    "forward non-loopback dial denied: target={}, config_dial_policy={}, resolved={}, client_declared={}, code={code}",
+                    remote.display(),
+                    policy.dial_policy_name(),
+                    describe_addrs(&resolved),
+                    request.allow_non_loopback_dial
+                );
+            }
             io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 format!(
@@ -166,7 +196,12 @@ where
     }
 
     let forward_id = uuid::Uuid::new_v4().to_string();
-    let forward = Arc::new(DaemonForward::new(forward_id.clone(), remote.clone(), sink));
+    let forward = Arc::new(DaemonForward::new(
+        forward_id.clone(),
+        remote.clone(),
+        resolved.clone(),
+        sink,
+    ));
 
     let listen = request
         .listen
@@ -198,6 +233,18 @@ where
         ttl.as_millis(),
         dial_policy
     );
+    if !remote.is_loopback() {
+        // 非 loopback 拨号的留痕: 谁、拨到哪、依据哪条策略、判定时解析成什么地址。
+        log::info!(
+            "forward non-loopback dial admitted: forward_id={}, target={}, dial_policy={}, config_dial_policy={}, resolved={}, client_declared={}",
+            forward_id,
+            remote.display(),
+            dial_policy,
+            policy.dial_policy_name(),
+            describe_addrs(&resolved),
+            request.allow_non_loopback_dial
+        );
+    }
 
     let deadline = Instant::now() + ttl;
     let end: ForwardSessionEnd;
@@ -474,8 +521,7 @@ fn run_stream(
     stream_id: u32,
     rx: Receiver<StreamCommand>,
 ) {
-    let require_loopback = forward.remote.is_loopback();
-    let socket = match dial(&forward.remote, require_loopback) {
+    let socket = match dial(&forward.remote, &forward.resolved) {
         Ok(socket) => socket,
         Err(err) => {
             let code = dial_error_code(&err);
@@ -714,22 +760,14 @@ fn shutdown_all(forward: &Arc<DaemonForward>) {
     }
 }
 
-fn dial(remote: &ForwardEndpoint, require_loopback: bool) -> io::Result<TcpStream> {
-    let addrs = remote.resolve_all()?;
+/// 只拨**准入时判定过**的那几个地址。
+///
+/// 这里刻意不解析: `addrs` 来自会话建立的唯一一次解析。再解析一次就等于把
+/// 「判定的是 A、拨的是 B」这个窗口重新打开。
+fn dial(remote: &ForwardEndpoint, addrs: &[SocketAddr]) -> io::Result<TcpStream> {
     let mut last_error = None;
     for addr in addrs {
-        // `localhost` 是唯一「按名字放行、拨号时才解析」的端点。解析结果必须仍是
-        // loopback, 否则准入就变成了「连到解析器指的地方」。
-        if require_loopback && !addr.ip().is_loopback() {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!(
-                    "端点 {} 解析到非 loopback 地址 {addr}, 按 loopback 准入被拒",
-                    remote.display()
-                ),
-            ));
-        }
-        match TcpStream::connect_timeout(&addr, DIAL_TIMEOUT) {
+        match TcpStream::connect_timeout(addr, DIAL_TIMEOUT) {
             Ok(socket) => return Ok(socket),
             Err(err) => last_error = Some(err),
         }
@@ -740,6 +778,14 @@ fn dial(remote: &ForwardEndpoint, require_loopback: bool) -> io::Result<TcpStrea
             format!("端点没有任何可用地址: {}", remote.display()),
         )
     }))
+}
+
+fn describe_addrs(addrs: &[SocketAddr]) -> String {
+    addrs
+        .iter()
+        .map(|addr| addr.to_string())
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 fn json_escape(input: &str) -> String {
@@ -775,4 +821,131 @@ fn now_rfc3339_after(ttl: Duration) -> String {
         .unwrap_or_default()
         + ttl.as_millis();
     super::format_unix_millis(millis)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::control_forward::ForwardResolver;
+    use crate::control_protocol::ForwardOpenRequest;
+    use std::net::TcpListener;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::mpsc::channel;
+
+    /// 准入之后换解析结果也不许改变拨号目标。
+    ///
+    /// 构造: 第一次解析给「真的在听的那个地址」(A, 白名单内), 之后每次解析给
+    /// 一个不可达地址 (B)。实现如果按「判定用 A、拨号再解析成 B」写, 这条流就连不上;
+    /// 实现如果是「只解析一次、只拨判定过的地址」, 流会连到 A 并读到 A 的内容。
+    /// 解析次数同时被钉死为 1 —— 第二次解析本身就是缺陷。
+    #[test]
+    fn dial_must_use_the_addresses_judged_at_admission() {
+        let server = TcpListener::bind("127.0.0.1:0").expect("server bind");
+        let allowed: SocketAddr = server.local_addr().expect("addr");
+        let denied: SocketAddr = "10.9.9.9:9".parse().expect("addr");
+        let server_thread = thread::spawn(move || {
+            if let Ok((mut socket, _)) = server.accept() {
+                let _ = socket.write_all(b"pinned-ok");
+                let _ = socket.shutdown(Shutdown::Write);
+            }
+        });
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let resolver_calls = Arc::clone(&calls);
+        let resolver: ForwardResolver = Arc::new(move |_endpoint: &ForwardEndpoint| {
+            let call = resolver_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![if call == 0 { allowed } else { denied }])
+        });
+        let policy = ForwardPolicy::from_config(&crate::config::ForwardConfig {
+            dial_policy: Some(crate::config::ForwardDialPolicy::AllowHosts),
+            allow_hosts: vec!["127.0.0.1/32".to_owned()],
+            ..Default::default()
+        })
+        .with_resolver(resolver);
+
+        let request = ForwardOpenRequest {
+            remote: "svc.example:9222".to_owned(),
+            listen: Some("127.0.0.1:0".to_owned()),
+            ttl_ms: Some(30_000),
+            allow_non_loopback_dial: false,
+        };
+
+        let (frame_tx, frame_rx) = channel::<ControlFrame>();
+        let sink: FrameSink = Arc::new(move |frame: &ControlFrame| {
+            frame_tx
+                .send(frame.clone())
+                .map_err(|_| io::Error::other("frames closed"))
+        });
+        let (line_tx, line_rx) = channel::<Option<String>>();
+        let active = AtomicU64::new(0);
+        let session = thread::spawn(move || {
+            let mut read_line = || {
+                Ok(line_rx
+                    .recv_timeout(Duration::from_secs(10))
+                    .unwrap_or(None))
+            };
+            run_forward_session(request, &policy, &active, sink, &mut read_line, |_line| {
+                Ok(None)
+            })
+        });
+
+        let ready = next_carrying_frame(&frame_rx, |frame| match frame {
+            ControlFrame::ForwardReady(ready) => Some(ready.forward_id.clone()),
+            _ => None,
+        })
+        .expect("session must open under allow_hosts");
+        line_tx
+            .send(Some(format!(
+                "@forward-connect {{\"forward_id\":\"{ready}\",\"stream_id\":1}}"
+            )))
+            .expect("connect line");
+        let connected = next_carrying_frame(&frame_rx, |frame| match frame {
+            ControlFrame::ForwardConnected(connected) => connected.remote_addr.clone(),
+            ControlFrame::ForwardConnectFailed(failed) => {
+                Some(format!("failed:{}:{}", failed.code, failed.message))
+            }
+            _ => None,
+        })
+        .expect("stream must connect");
+        assert_eq!(
+            connected,
+            allowed.to_string(),
+            "拨号必须落在准入判定的那个地址上"
+        );
+
+        // 让服务端把字节搬回来, 证明这条流真的连通。
+        let payload = next_carrying_frame(&frame_rx, |frame| match frame {
+            ControlFrame::ForwardData(data) if data.stream_id == 1 => {
+                Some(base64_decode(&data.data).unwrap_or_default())
+            }
+            _ => None,
+        })
+        .expect("server bytes must come back");
+        assert_eq!(payload, b"pinned-ok".to_vec());
+
+        line_tx.send(Some("@forward-close".to_owned())).ok();
+        let _ = session.join().expect("session thread");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "准入解析只许发生一次; 第二次解析就是 TOCTOU 窗口"
+        );
+        let _ = server_thread.join();
+    }
+
+    fn next_carrying_frame<T>(
+        frames: &Receiver<ControlFrame>,
+        mut extract: impl FnMut(&ControlFrame) -> Option<T>,
+    ) -> Option<T> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            let Ok(frame) = frames.recv_timeout(Duration::from_millis(200)) else {
+                continue;
+            };
+            if let Some(value) = extract(&frame) {
+                return Some(value);
+            }
+        }
+        None
+    }
 }

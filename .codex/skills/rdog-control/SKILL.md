@@ -420,13 +420,20 @@ rdog forward --close <forward_id>
 一条会话承载多条并发 TCP 连接 (HTTP keep-alive、多个 websocket), FIN 逐流传递。
 
 - 本端默认只绑 `127.0.0.1`; 只有 `--listen 0.0.0.0:PORT` 才对外, 回执 `exposed:true`。
-- 远端默认只能拨 loopback; 非 loopback 需 `--allow-remote-host` **且** daemon
-  `[forward].allow_non_loopback_dial = true`。
+- 远端默认只能拨 loopback。放开到哪里由**被控机配置**决定:
+  `[forward].dial_policy = "loopback_only" | "any" | "allow_hosts"` (加
+  `allow_hosts = ["10.0.0.0/8", "192.168.5.7"]`)。`--allow-remote-host` 只是可选的意图声明,
+  不再是必需项; 回执 `dial_policy=daemon_any` / `daemon_allow_hosts` 表示是 daemon 放行的。
+- 先 `@capabilities` 看 `port_forward.dial_policy` / `allow_hosts` 再决定要不要发起, 别靠被拒试错。
+  `--list` 里 `*remote*` 表示这条转发拨的是被控端 loopback 之外的目标。
 - 寿命 `--ttl 30m` 到期自动关; 会话断 → 本地监听立即关。
 - 饱和转发期间, 用**另一条连接**发 `@ping` 仍会即答; 同一条转发会话上的其他控制指令
   会被回 `会话正在转发端口`, 这是有意的, 不要把它当故障。
-- 错误码当结论读: `forward_remote_policy_denied` / `local_port_in_use` /
+- 错误码当结论读: `forward_remote_policy_denied` (daemon 是 loopback_only, 且客户端没声明) /
+  `forward_non_loopback_dial_disabled` (daemon 是 loopback_only) / `forward_remote_host_not_allowed`
+  (目标解析出的地址不在 `allow_hosts` 内, 消息里带被拒地址) / `local_port_in_use` /
   `forward_session_limit_reached` / `unsupported_by_target` (老 daemon)。
+  前两个的意思是「换台机器或改那台机器的配置」, 不是「再加个客户端开关」。
 - v1 不做 UDP / SOCKS / HTTP CONNECT / 反向方向 / TLS 终结。
 
 ## Failure Handling

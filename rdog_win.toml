@@ -56,9 +56,15 @@ shell = "powershell.exe"
 mode = "interactive"
 
 [forward]
-# 端口转发 (`rdog forward`): 把本机 loopback 端口映射到本 daemon 所在主机的 loopback 服务。
-# 默认只允许拨 loopback 目标 —— 打开下面这项等于允许别人把本机当跳板连它所在网段的别处。
-allow_non_loopback_dial = false
+# 端口转发 (`rdog forward`): 把本机 loopback 端口映射到本 daemon 所在主机可拨的服务。
+# `dial_policy` 决定这台机器允不允许拨非 loopback 目标 (放开 = 允许别人把本机当跳板):
+#   "loopback_only" (默认) 只拨 127.0.0.1 / ::1 / localhost
+#   "allow_hosts"          只拨 allow_hosts 里的网段/主机 (对解析后的每个地址判, 不看端口)
+#   "any"                  任意地址任意端口 —— 有目的地全开放, 之后 agent 不必逐端口预配置
+dial_policy = "loopback_only"
+# `dial_policy = "allow_hosts"` 时生效: IP 或 CIDR。
+# allow_hosts = ["10.0.0.0/8", "192.168.5.7"]
+# 旧开关 `allow_non_loopback_dial = true` 仍等价于 dial_policy = "any"; 两个键同时写且矛盾会报配置错误。
 # 同一 daemon 上并发的 forward 会话上限。
 max_sessions = 8
 # 会话寿命: 客户端未指定时用 default, 请求超过 max 直接拒绝。
