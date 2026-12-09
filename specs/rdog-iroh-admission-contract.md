@@ -52,7 +52,9 @@ lease expiry: last external port withdrawn, receiver address still registered
 sigterm: admitted idle reader returned in 0.02s, daemon exited 0 in 5.05s, nothing accepted after the signal
 ```
 
-各段读数：OFF `exit=1`、未落盘、网关 `requests` 为空；ON `selected_address=ip:10.91.0.1:60001`、两端 `path_class=direct`、两端 SHA-256 一致、`verdict=relay_bytes_zero`；换口后 `direct_addr=ip:10.91.0.1:60002` 仍搬完 65,536 字节且摘要一致、网关侧映射仍在、转发计数 90/26 → 175/49、**零时长请求为 0 条**；SIGTERM 时一个已准入的空闲 shell 读者在 0.02 s 内返回、daemon 5.05 s 内以 0 退出、信号后无新连接被接受、映射已撤回。**家宽与公网路径未验**，也没有现场成功率读数。
+各段读数：OFF `exit=1`、未落盘、网关 `requests` 为空；ON `selected_address=ip:10.91.0.1:60001`、两端 `path_class=direct`、两端 SHA-256 一致、`verdict=relay_bytes_zero`；换口后 `direct_addr=ip:10.91.0.1:60002` 仍搬完 65,536 字节且摘要一致、网关侧映射仍在、转发计数 88/30 → 170/54、**换口那一步的零时长请求为 0 条**；SIGTERM 时一个已准入的空闲 shell 读者在 0.02 s 内返回、daemon 0.05 s 内以 0 退出、信号后无新连接被接受、映射已撤回。**家宽与公网路径未验**，也没有现场成功率读数。
+
+同一夹具对**上一候选**（`ce0defd`）跑同一份脚本是负对照：它的 `Moved` 分支每换一次口就发一条零时长请求，网关侧 `external=None internal=None`、`releases` 累计 5 条，映射被删掉且不再可用 —— 换口后的真实上传因此做不下去。夹具的租约时长也据此调到 120 s：18 s 的租约会在相位中途到期，把"网关换口"退化成"租约到期重新申请"，那样连坏的 `Moved` 分支也能蒙过。
 ### 目录的 relay 承载（`directory.via_relay`）
 
 数据路径可以走 relay，目录原本不行：目录端点只能按 `id + SocketAddr` 拨，两端都没有入站地址时连"去哪儿查这个 daemon"都发不出去。拨号目标由 [`Directory::dial`](../src/control_iroh.rs) 决定，`directory` 写 `via_relay: true` 配 `relay: {url, root_cert}` 时改走 relay（两个字段都必填：见下面的信任面）：
