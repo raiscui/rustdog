@@ -328,6 +328,38 @@ impl ForwardPolicy {
         self
     }
 
+    /// 解析**之前**就能定的拒绝 —— 目前只有 `loopback_only` 下的非 loopback 目标。
+    ///
+    /// 顺序有语义: 先解析再判会把「必然被拒」的目标变成 daemon 上的一次 DNS 查询,
+    /// 而且解析失败会把拒绝原因盖成 `forward_remote_host_invalid`、
+    /// `forward non-loopback dial denied` 那行日志也不会写。放开前这类目标从不查。
+    pub(crate) fn precheck_denial(
+        &self,
+        remote: &ForwardEndpoint,
+        client_declared: bool,
+    ) -> Option<(&'static str, String)> {
+        if remote.is_loopback() || self.dial_mode != ForwardDialMode::LoopbackOnly {
+            return None;
+        }
+        Some(if client_declared {
+            (
+                ERROR_NON_LOOPBACK_DISABLED,
+                format!(
+                    "daemon 策略拒绝拨非 loopback 端点 {}: `[forward].dial_policy` 是 loopback_only (默认), 旧开关 `allow_non_loopback_dial` 未开启",
+                    remote.display()
+                ),
+            )
+        } else {
+            (
+                ERROR_REMOTE_POLICY_DENIED,
+                format!(
+                    "远端点 {} 不是 loopback, 而 daemon 的 `[forward].dial_policy` 是 loopback_only; 要放开请在 daemon 配置里改成 any 或 allow_hosts",
+                    remote.display()
+                ),
+            )
+        })
+    }
+
     /// 判定这次请求能不能拨。
     ///
     /// 判定只用 `resolved` (调用方在会话建立时解析的那一份), 不自己再解析。
@@ -575,6 +607,40 @@ mod tests {
                 .map_err(|err| err.0),
             Err(ERROR_NON_LOOPBACK_DISABLED)
         );
+    }
+
+    /// `loopback_only` 的拒绝必须在解析之前: 否则一个必然被拒的目标会变成 daemon 上的
+    /// 一次 DNS 查询, 解析失败还会把拒绝原因盖成 `forward_remote_host_invalid`。
+    #[test]
+    fn loopback_only_denies_before_any_lookup() {
+        let loopback_only = policy_with(None, &[]);
+        let external = ForwardEndpoint::parse("no-such-host.invalid:80").unwrap();
+        assert_eq!(
+            loopback_only
+                .precheck_denial(&external, false)
+                .map(|(code, _)| code),
+            Some(ERROR_REMOTE_POLICY_DENIED)
+        );
+        assert_eq!(
+            loopback_only
+                .precheck_denial(&external, true)
+                .map(|(code, _)| code),
+            Some(ERROR_NON_LOOPBACK_DISABLED)
+        );
+        // loopback 目标要解析后才判 (解析结果必须仍是 loopback), 不能在预检里放行或拒绝。
+        assert!(loopback_only
+            .precheck_denial(&ForwardEndpoint::parse("127.0.0.1:1").unwrap(), false)
+            .is_none());
+        // 放开模式要靠解析结果判, 预检一律不拒绝。
+        for policy in [
+            policy_with(Some(crate::config::ForwardDialPolicy::Any), &[]),
+            policy_with(
+                Some(crate::config::ForwardDialPolicy::AllowHosts),
+                &["10.0.0.0/8"],
+            ),
+        ] {
+            assert!(policy.precheck_denial(&external, false).is_none());
+        }
     }
 
     /// 回归 #234: loopback 端点解析到非 loopback 地址时不许拨 (hosts/DNS 指到别处)。

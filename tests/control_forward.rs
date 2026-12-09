@@ -1470,3 +1470,39 @@ fn forward_capabilities_should_report_the_daemon_dial_policy() {
         let _ = daemon.kill();
     }
 }
+
+/// 策略拒绝必须发生在解析之前: 必然被拒的目标不该在 daemon 上做一次 DNS 查询,
+/// 也不该把拒绝原因变成 `forward_remote_host_invalid`。
+#[test]
+fn forward_should_reject_policy_before_resolving_the_target() {
+    let daemon_port = allocate_tcp_port();
+    let mut daemon = ChildGuard::new(spawn_control_daemon(daemon_port));
+    assert!(wait_listening(daemon_port, Duration::from_secs(5)));
+
+    // `.invalid` 是 RFC 2606 保留的必然 NXDOMAIN; 旧实现会先解析、再报 host_invalid。
+    let stderr = run_forward_expecting_exit(daemon_port, "no-such-host.invalid:80", &[]);
+    assert!(
+        stderr.contains("forward_remote_policy_denied"),
+        "loopback_only 下的拒绝必须来自策略, 不是解析失败: {stderr}"
+    );
+    assert!(
+        !stderr.contains("forward_remote_host_invalid"),
+        "解析失败不许盖掉策略拒绝: {stderr}"
+    );
+
+    // 放开模式确实需要解析: 解析不了就是 host_invalid (这是实话, 不是策略拒绝)。
+    let any_port = allocate_tcp_port();
+    let mut any_daemon = ChildGuard::new(spawn_control_daemon_with_env(
+        any_port,
+        &[("RDOG_FORWARD__DIAL_POLICY", "any")],
+    ));
+    assert!(wait_listening(any_port, Duration::from_secs(5)));
+    let stderr = run_forward_expecting_exit(any_port, "no-such-host.invalid:80", &[]);
+    assert!(
+        stderr.contains("forward_remote_host_invalid"),
+        "any 策略下解析失败应报地址非法: {stderr}"
+    );
+
+    let _ = daemon.kill();
+    let _ = any_daemon.kill();
+}

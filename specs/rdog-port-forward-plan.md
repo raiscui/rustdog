@@ -203,6 +203,8 @@ sequenceDiagram
 ### 判定顺序与 TOCTOU
 
 ```text
+0. `loopback_only` 且目标非 loopback → 立刻拒 (不解析: 必然被拒的目标不该变成一次 DNS 查询,
+                                       也不该让解析失败盖掉策略拒绝)
 1. 解析 remote 一次 → [addr...]        (失败: forward_remote_host_invalid)
 2. 目标是 loopback?
      yes → 每个 addr 都必须是 loopback, 否则拒 (forward_remote_policy_denied)
@@ -214,6 +216,12 @@ sequenceDiagram
                         (forward_remote_host_not_allowed), 全中才放行
 3. 每条流的拨号只连第 1 步那份 [addr...], 逐地址尝试 (服务只听 v4 时不会被 ::1 挡住)。
 ```
+
+第 0 步的顺序也是有意的: 放开前 `loopback_only` 下的非 loopback 目标从不解析, 现在也不解析 ——
+否则客户端拿一个不存在的域名就能让 daemon 去查 DNS, 并且拿到的是 `forward_remote_host_invalid`
+而不是 `forward_remote_policy_denied` (回归用例 `forward_should_reject_policy_before_resolving_the_target`,
+用 RFC 2606 的 `.invalid` 域名钉住)。`any` / `allow_hosts` 必须解析, 解析失败此时如实报
+`forward_remote_host_invalid` (没有解析结果就没法判白名单)。
 
 为什么必须"只解析一次": 判定与拨号之间再解析一次, 就是 `hosts`/DNS 改一下即绕过 ——
 判定时是 `10.0.0.5`(白名单内), 拨号时变成 `192.168.1.9`(白名单外)。所以第 3 步**没有任何解析**,

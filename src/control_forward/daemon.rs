@@ -132,6 +132,18 @@ where
         )
     })?;
 
+    // 策略拒绝先于解析: `loopback_only` 的 daemon 不该为一个必然被拒的目标做 DNS
+    // 查询, 否则拒绝原因会被解析失败盖成 `forward_remote_host_invalid`。
+    if let Some((code, message)) = policy.precheck_denial(&remote, request.allow_non_loopback_dial) {
+        log::warn!(
+            "forward non-loopback dial denied: target={}, config_dial_policy={}, resolved=not_resolved, client_declared={}, code={code}",
+            remote.display(),
+            policy.dial_policy_name(),
+            request.allow_non_loopback_dial
+        );
+        return Err(rejection_error(code, &message));
+    }
+
     // 解析只做一次: 准入与拨号共用这一份地址。判定之后再解析一次就是 TOCTOU ——
     // 中间把 hosts/DNS 改掉, 拨的就不是判定过的那几个地址了。
     let resolved = policy.resolve(&remote).map_err(|err| {
@@ -157,13 +169,7 @@ where
                     request.allow_non_loopback_dial
                 );
             }
-            io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!(
-                    "{{\"error_code\":\"{code}\",\"error\":\"{}\"}}",
-                    json_escape(&message)
-                ),
-            )
+            rejection_error(code, &message)
         })?;
 
     let ttl = policy.resolve_ttl(request.ttl_ms).map_err(|message| {
@@ -786,6 +792,17 @@ fn describe_addrs(addrs: &[SocketAddr]) -> String {
         .map(|addr| addr.to_string())
         .collect::<Vec<_>>()
         .join(",")
+}
+
+/// 策略拒绝的统一信封: 客户端靠 `error_code` 分流处置提示。
+fn rejection_error(code: &str, message: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!(
+            "{{\"error_code\":\"{code}\",\"error\":\"{}\"}}",
+            json_escape(message)
+        ),
+    )
 }
 
 fn json_escape(input: &str) -> String {
