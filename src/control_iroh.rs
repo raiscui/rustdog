@@ -175,6 +175,11 @@ const LANE_CLOSED: &str = "iroh_lane_closed";
 /// One budget for a signal-driven shutdown, shared by the accept loop's drain and
 /// the renewal task, so a SIGTERM costs this much and not this much per side.
 const SHUTDOWN_BUDGET: Duration = Duration::from_secs(5);
+/// How often the WAN address is looked up again, independently of the lease.
+const ADDRESS_REFRESH: Duration = Duration::from_secs(60);
+/// Rounds in a row with no answer before the candidate comes down. The lease
+/// stays ours until it expires either way.
+const UNANSWERED_LIMIT: u8 = 3;
 
 
 #[derive(Deserialize)]
@@ -1888,6 +1893,12 @@ struct ReceiverMapping {
     /// How many ticks in a row the machine reported no link at all. One miss is a
     /// transient read, not a network change.
     misses: u8,
+    /// How many renewals in a row went unanswered. The lease stays ours until it
+    /// expires, so a burst of lost packets must not take the candidate down.
+    unanswered: u8,
+    /// When the WAN address is looked up again. That clock is independent of the
+    /// lease: the address can change while the port does not.
+    address_due: Instant,
 }
 
 impl ReceiverMapping {
@@ -1906,6 +1917,8 @@ impl ReceiverMapping {
             bind,
             publish: false,
             misses: 0,
+            unanswered: 0,
+            address_due: Instant::now(),
         };
         mapping.link = mapping.observe();
         Some(mapping)
@@ -1982,8 +1995,33 @@ impl ReceiverMapping {
         }
         let Some(held) = self.lease.clone() else {
             self.publish = false;
+            // Nothing is taken before the await: a cancelled acquire simply leaves
+            // the field as it was.
             self.lease = lease_driver::acquire(&link).await.ok();
             self.publish = self.lease.is_some();
+            self.address_due = Instant::now() + ADDRESS_REFRESH;
+            return None;
+        };
+        // The WAN address gets its own clock. Waiting for a renewal to notice it
+        // is not enough: renewals only happen every half a lease, so a re-lease
+        // that keeps the port would stay wrong for that long.
+        if Instant::now() >= self.address_due {
+            if let Ok(Some(address)) = lease_driver::external_address(&link, held.protocol).await {
+                self.address_due = Instant::now() + ADDRESS_REFRESH;
+                if address != *held.external.ip() {
+                    log::info!(
+                        "iroh receiver mapping address={} (was {})",
+                        address,
+                        held.external.ip()
+                    );
+                    self.lease = Some(Lease {
+                        external: std::net::SocketAddrV4::new(address, held.external.port()),
+                        ..held.clone()
+                    });
+                }
+            }
+        }
+        let Some(held) = self.lease.clone() else {
             return None;
         };
         if Instant::now() < held.due_at {
@@ -1998,12 +2036,14 @@ impl ReceiverMapping {
             | Ok(lease_driver::Renewal::Moved(refreshed)) => {
                 self.lease = Some(refreshed);
                 self.publish = true;
+                self.unanswered = 0;
             }
             // The gateway said, in words, that it no longer holds this mapping.
             // That is the one case where giving it back is both meaningful and
             // ours to do.
             Ok(lease_driver::Renewal::Refused(_)) => {
                 self.publish = false;
+                self.unanswered = 0;
                 let fact = lease_driver::release(&held)
                     .await
                     .unwrap_or(ReleaseFact::ExpiryBound);
@@ -2011,14 +2051,17 @@ impl ReceiverMapping {
                 return Some(fact);
             }
             // No reply after retransmitting, or a malformed one: neither says the
-            // mapping is gone. Withdraw the candidate, keep the gateway entry, and
-            // ask again on the next tick -- sending a zero-lifetime request here
-            // would delete a mapping on the strength of one lost packet.
+            // mapping is gone, and until the lease expires it is still ours by
+            // RFC 6886. So the entry stays and the candidate stays published: it
+            // only comes down after `UNANSWERED_LIMIT` rounds in a row, and even
+            // then the lease is kept and retried every tick until it expires.
+            // The retry is scheduled on the short clock, not on half a lease --
+            // otherwise the one retry this allows would land exactly at expiry.
             Ok(lease_driver::Renewal::Unreachable) | Err(_) => {
-                self.publish = false;
+                self.unanswered = self.unanswered.saturating_add(1);
+                self.publish = self.unanswered < UNANSWERED_LIMIT;
                 self.lease = Some(Lease {
-                    due_at: Instant::now() + lease_driver::renew_after(held.lifetime)
-                        .unwrap_or(std::time::Duration::from_secs(5)),
+                    due_at: Instant::now() + RENEW,
                     ..held
                 });
             }

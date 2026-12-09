@@ -84,8 +84,10 @@ pub(crate) enum Renewal {
     Moved(Lease),
     /// 网关回了话且结果非零: 它已经不认为我们持有这条映射。
     Refused(u16),
-    /// 重传之后仍然没有回话。这不是"映射没了"的证据 —— 丢一个包不代表网关删了
-    /// 条目 —— 所以调用方只撤下候选, 不发零时长请求, 下一轮再问。
+    /// 重传之后仍然没有回话。这不是"映射没了"的证据: 按 RFC 6886, 租约到期之前这条
+    /// 映射仍然属于我们, 所以调用方**不发零时长请求、不换端口**, 只是把下一次尝试排到
+    /// 下个心跳 (5 s)。候选在连续 `UNANSWERED_LIMIT` 轮无回话后才撤下, 租约本身一直
+    /// 留到到期。
     Unreachable,
 }
 
@@ -536,6 +538,28 @@ pub(crate) async fn acquire(link: &Link) -> Result<Lease> {
         Err(nat_pmp_err) => upnp_acquire(link)
             .await
             .map_err(|upnp_err| format!("{nat_pmp_err}; {upnp_err}").into()),
+    }
+}
+
+/// 现在这个 link 看到的 WAN 地址。与租约寿命**解耦**: 地址可以在端口不变的情况下
+/// 变化 (PPPoE / CGNAT 重租), 而只有重新问一次才看得见。续租时顺带拿到的答案不够 ——
+/// 续租本身按半个寿命才发生一次, 那会把暴露窗口拉到一个小时。
+pub(crate) async fn external_address(link: &Link, protocol: Protocol) -> Result<Option<Ipv4Addr>> {
+    match protocol {
+        Protocol::NatPmp => nat_pmp_external_address(link).await,
+        Protocol::Upnp => {
+            let Ok(gateway) = upnp_gateway(link).await else {
+                return Ok(None);
+            };
+            let ip = tokio::time::timeout(REQUEST_TIMEOUT, gateway.get_external_ip())
+                .await
+                .map_err(|_| "upnp_address_timeout")?
+                .map_err(|err| format!("upnp_external_address_failed: {err}"))?;
+            Ok(match ip {
+                IpAddr::V4(ip) => Some(ip),
+                IpAddr::V6(_) => None,
+            })
+        }
     }
 }
 

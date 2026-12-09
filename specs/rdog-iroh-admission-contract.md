@@ -33,8 +33,9 @@ relay 侧另有一个 `advertise` 字段（缺省空），只改写给对端的 
 
 - **只作用于接收端**：`ReceiverMapping::new` 取 [`Endpoint::bound_sockets`](../src/control_iroh.rs) 里实际在听的非回环 UDP 口。client、目录、探测、预热与临时 endpoint 一律仍走 `PortmapperConfig::Disabled`；`deny_unknown_fields` 让 client 与 rendezvous profile 写这个字段直接解析失败。开关打开时的启动日志区分两种"没有映射"的情形：按配置关闭，与"开关是开的但没有可用的非回环 UDP 口/网关"（`iroh receiver mapping off: …`），这样运维不必靠"没有 candidate 行"猜。
 - **请求由本实例自己发**：[`mapping`](../src/control_iroh/mapping.rs) 直接讲 NAT-PMP，不再交给会自行选路的库。申请、续租、归还三个请求都只用 `Link{source, gateway, local_port}` 这一条链路: 控制 socket 绑在 `link.source` 上并 `connect` 到网关, 因此包只能从这条 link 的地址发出、只能发给这台网关; 这条地址已经不在本机时 `bind` 失败, 请求根本发不出去。UPnP 那边没有 `connect` 这层, 所以**发现结果要核对 `gateway.addr` 就是 `link.gateway`**, 对不上就丢掉重找 —— 多网卡时另一张网卡上的 IGD 会给一个它转发不到 `link.source` 的外端口。
-- **一问一答按 RFC 6886 §3.1 重传**：250 ms 起、每次翻倍、三次封顶（合计约 1.75 s）。**没有回话与网关拒绝是两件事**：`Renewal::Unreachable` 只撤下候选、保住租约、下一轮再问；`Renewal::Refused`（网关明确回了非零结果码）才归还。丢一个包不代表网关删了条目, 按"证不出还持有"去发零时长请求会白白丢掉一条健康的映射并换一个新外端口。
+- **一问一答按 RFC 6886 §3.1 重传**：250 ms 起、每次翻倍、三次封顶（合计约 1.75 s）。**没有回话与网关拒绝是两件事**：`Renewal::Unreachable` 不发零时长、不换端口, 把下一次尝试排到**下个心跳（`RENEW` = 5 s）**, 候选继续公布；只有连续 `UNANSWERED_LIMIT`（3）轮都无回话才撤下候选 —— 而**租约本身一直留到到期**, 期间每 5 s 继续重试。`Renewal::Refused`（网关明确回了非零结果码）才归还。丢一个包不代表网关删了条目, 按"证不出还持有"去发零时长请求会白白丢掉一条健康的映射并换一个新外端口；把重试排到半个寿命之后则等于让一次突发把候选撤掉整整半个租约。
 - **续租建议持有时用的那个外端口**（RFC 6886 §3.3 的建议外端口）。网关保留它就是同一份租约（`Renewal::Held`），**并且这次回的寿命会换掉旧的到期时间**；网关回了别的端口说明它已经把这条映射换掉了（`Renewal::Moved`），此时**不发任何零时长请求**：旧外端口在网关侧已经不存在（没有可归还的对象），而零时长请求按内网口发，网关此刻把这个内网口映射到的正是**刚到手的新租约**，发出去删掉的就是它。两种都采纳网关这次给的外网地址与寿命 —— 只认端口不认地址, 会让 PPPoE/CGNAT 重租后留下一个 `旧IP:端口` 的死候选直到进程退出。
+- **外网地址有自己的刷新钟**：每 `ADDRESS_REFRESH`（60 s）单独问一次外网地址, 与续租解耦。地址可能在端口不变的情况下变化（PPPoE / CGNAT 重租）, 而续租本身半个寿命才发生一次 —— 只靠续租顺带发现, 目录里的死地址会挂到一小时；解耦后暴露窗口是分钟级, 变化时记一行 `iroh receiver mapping address=<新> (was <旧>)`。
 - **续租节奏跟着 grant 走**：`due_at = now + lifetime/2`（夹在 5 s–1 h），而不是跟着目录的 5 s tick。两小时的租约按时钟去问是每小时 720 次, 那是网关限流的来源；寿命短到连 5 s 都撑不住的 grant 直接拒绝（它会在下一次问之前失效）。
 - **租约到期自己失效**：`Lease::expires_at` 由网关给的租约秒数算出，到期就不再返回地址，与网关是否回过话无关。链路读不出网关时**要连续两次**才算链路变化：一次瞬时读失败就拆掉健康租约、换新外端口，代价比多等一个 tick 大得多。
 - **归还只说得出的事实**：零时长请求按**内网口**发（RFC 6886 的映射以内网 ip:port 为键），因此只能删掉本实例自己的映射。包发出去了记 `release=sent`；源地址已经不在本机、包发不出去记 `release=expiry_bound`；**协议本身没有带归属条件的删除**时记 `release=unowned`，不发请求。不声称已释放。
@@ -55,10 +56,12 @@ on: mapped endpoint selected, both endpoints direct, 65536 bytes, SHA-256=7daca2
 replace: prior port 60001 gone, 60002 carried a real 65536 B upload, mapping still held
 lease expiry: last external port withdrawn, receiver address still registered
 packet loss: 2 requests dropped, same external port kept, no zero-lifetime request
+burst: five lost requests, same external port, candidate never withdrawn, no release
+WAN address: candidate moved to 10.91.0.9:60003 without changing the port
 sigterm: admitted idle reader returned in 0.02s, daemon exited 0 in 0.03s, nothing accepted after the signal
 ```
 
-读数：OFF `exit=1`、未落盘、网关 `requests` 为空；ON `selected_address=ip:10.91.0.1:60001`、两端 `path_class=direct`、两端 SHA-256 一致、`verdict=relay_bytes_zero`；换口后 `direct_addr=ip:10.91.0.1:60002` 仍搬完 65,536 字节、网关侧映射仍在、转发计数单调增长、**换口那一步零时长请求 0 条**；丢包相位连丢两包后**外端口不变、零时长请求 0 条、候选仍在**；SIGTERM 时一个已准入的空闲 shell 读者 0.02 s 内返回、daemon 0.03 s 内以 0 退出、信号后无新连接、映射已撤回。另有一段「开关关闭的新 daemon 对 `origin/main` 编出的旧目录注册成功」（旧目录日志有 `iroh directory registered`）。
+读数：OFF `exit=1`、未落盘、网关 `requests` 为空；ON `selected_address=ip:10.91.0.1:60001`、两端 `path_class=direct`、两端 SHA-256 一致、`verdict=relay_bytes_zero`；换口后 `direct_addr=ip:10.91.0.1:60002` 仍搬完 65,536 字节、网关侧映射仍在、转发计数单调增长、**换口那一步零时长请求 0 条**；丢包相位连丢两包后**外端口不变、零时长请求 0 条、候选仍在**；突发相位连丢五个请求（一整轮重传无人应答）后**外端口不变、零时长请求 0 条、`candidate=-` 一次都没出现、下一轮续租成功**；WAN 地址相位网关换外网 IP 但端口不变, 候选在一个刷新周期内换成新地址；SIGTERM 时一个已准入的空闲 shell 读者 0.02 s 内返回、daemon 0.03 s 内以 0 退出、信号后无新连接、映射已撤回。另有一段「开关关闭的新 daemon 对 `origin/main` 编出的旧目录注册成功」（旧目录日志有 `iroh directory registered`）。
 
 **UPnP 夹具**（`CHECK=check-upnp.py`，伪 IGD `upnp_gateway.py`：应答 SSDP、提供 description/SCPD、实现 `GetExternalIPAddress`/`AddAnyPortMapping`/`AddPortMapping` 并记录每个动作与参数，把外端口真的转发到内网口；网络里**没有** NAT-PMP 应答）：
 
