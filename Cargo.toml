@@ -33,6 +33,7 @@ serde_json = "1.0.149"
 iroh = "=1.4.1"
 iroh-relay = { version = "=1.4.1", features = ["server"] }
 netwatch = "=0.19.3"
+igd-next = { version = "=0.17.1", default-features = false, features = ["aio_tokio"] }
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pemfile = "2.2.0"
 tokio = { version = "1.51.0", features = ["rt-multi-thread", "macros", "signal", "time"] }

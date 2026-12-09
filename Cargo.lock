@@ -5889,6 +5889,7 @@ dependencies = [
  "figment",
  "flume",
  "httparse",
+ "igd-next",
  "image",
  "iroh",
  "iroh-relay",

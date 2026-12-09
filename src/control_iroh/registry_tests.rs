@@ -330,3 +330,52 @@ fn a_generation_rides_the_wire_without_changing_the_old_shape() {
     };
     assert_eq!(generation, None);
 }
+
+/// The registration frame exactly as a directory built before this lane parses
+/// it: `deny_unknown_fields`, and no `generation` on either request.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields, tag = "op", rename_all = "snake_case")]
+#[allow(dead_code)]
+enum PreMappingDirectory {
+    Register { name: String, addr: EndpointAddr },
+    Lookup { name: String },
+}
+
+#[test]
+fn a_daemon_with_the_switch_off_writes_the_frame_an_old_directory_accepts() {
+    // The promise is "with the switch off, nothing about the protocol changes",
+    // and an older directory rejects any frame carrying a field it does not know.
+    // So the daemon must not put `generation` on the wire unless it is holding a
+    // lease -- this fixture is that old schema, not a guess about it.
+    let silent = DirectoryRequest::Register {
+        name: "lab/daemon".into(),
+        addr: EndpointAddr::from_parts(endpoint_id(2), vec![ip("10.42.0.2:7000")]),
+        generation: None,
+    };
+    let frame = serde_json::to_value(&silent).expect("frame serializes");
+    assert!(
+        frame.get("generation").is_none(),
+        "a daemon that never asks for a mapping writes no new field: {frame}"
+    );
+    let parsed: PreMappingDirectory =
+        serde_json::from_value(frame).expect("an older directory accepts the frame unchanged");
+    let PreMappingDirectory::Register { name, .. } = parsed else {
+        panic!("it is still a registration");
+    };
+    assert_eq!(name, "lab/daemon");
+
+    // And the same frame from a daemon holding a lease does carry the field, so
+    // the refusal path has something to compare -- an older directory is then
+    // expected to reject it, which is why only the leased daemon sends it.
+    let leased = DirectoryRequest::Register {
+        name: "lab/daemon".into(),
+        addr: EndpointAddr::from_parts(endpoint_id(2), vec![ip("10.42.0.2:7000")]),
+        generation: Some(7),
+    };
+    let frame = serde_json::to_value(&leased).expect("frame serializes");
+    assert_eq!(frame.get("generation").and_then(|v| v.as_u64()), Some(7));
+    assert!(
+        serde_json::from_value::<PreMappingDirectory>(frame).is_err(),
+        "this is exactly the frame an older directory refuses"
+    );
+}

@@ -1963,18 +1963,18 @@ impl ReceiverMapping {
             return None;
         };
         match lease_driver::renew(&held).await {
-            Ok(lease_driver::Renewal::Held) => {
-                self.lease = Some(held);
+            // Still held: same external address, and the gateway's new lifetime
+            // takes over the one we were counting down.
+            Ok(lease_driver::Renewal::Held(refreshed)) => {
+                self.lease = Some(refreshed);
             }
-            // The gateway moved this internal port to another external port: the
-            // old one is no longer ours, so it is given back before the new one
-            // is published.
+            // The gateway moved this internal port to another external port. The
+            // old port no longer exists on the gateway, so there is nothing to
+            // give back -- and a zero-lifetime request is keyed on our internal
+            // port, which the gateway now maps to the NEW lease: sending it would
+            // delete the mapping we just adopted. Adopt it instead.
             Ok(lease_driver::Renewal::Moved(moved)) => {
-                let fact = lease_driver::release(&held)
-                    .await
-                    .unwrap_or(ReleaseFact::ExpiryBound);
                 self.lease = Some(moved);
-                return Some(fact);
             }
             // A refusal, a malformed reply or a timeout all mean the same thing:
             // this daemon cannot show it still holds the address. It stops being
@@ -2059,6 +2059,18 @@ impl RegistrationSequence {
     }
 }
 
+/// The generation to put on the wire, or `None` to write exactly the frame the
+/// daemon wrote before this lane existed.
+///
+/// The field only means something to a daemon that holds a lease: it is the one
+/// that can write twice for the same name inside one run and needs a slow old
+/// write refused. A daemon with the switch off must stay byte-compatible with a
+/// directory built before the field existed -- `deny_unknown_fields` would
+/// otherwise reject its very first registration.
+fn registration_generation(cfg: &DaemonConfig, sequence: &mut RegistrationSequence) -> Option<u64> {
+    cfg.gateway_port_mapping.then(|| sequence.next())
+}
+
 async fn renew_registration(
     directory: Endpoint,
     dial: DirectoryDial,
@@ -2095,14 +2107,14 @@ async fn renew_registration(
         } else {
             renewal_budget(remaining)
         };
-        let generation = sequence.next();
+        let generation = registration_generation(&cfg, &mut sequence);
         match register(
             &directory,
             &dial,
             &cfg,
             data.addr(),
             mapped,
-            Some(generation),
+            generation,
             budget,
         )
         .await
@@ -2123,14 +2135,14 @@ async fn renew_registration(
     }
     // The withdrawal takes a number after every write that preceded it, so the
     // directory refuses any of them that is still on the wire when this lands.
-    let generation = sequence.next();
+    let generation = registration_generation(&cfg, &mut sequence);
     let withdrew = register(
         &directory,
         &dial,
         &cfg,
         data.addr(),
         None,
-        Some(generation),
+        generation,
         IO,
     )
     .await;
@@ -2458,13 +2470,14 @@ pub(crate) fn run_daemon(path: &Path) -> Result<()> {
         // question, answered by that relay's own connection state.
         timeout(CONNECT, data.online()).await?;
         let mut sequence = RegistrationSequence::start();
+        let generation = registration_generation(&cfg, &mut sequence);
         let deadline = register(
             &directory,
             &dial,
             &cfg,
             data.addr(),
             None,
-            Some(sequence.next()),
+            generation,
             DIRECTORY_CONNECT,
         )
         .await?;
@@ -2482,8 +2495,11 @@ pub(crate) fn run_daemon(path: &Path) -> Result<()> {
         // Connections this daemon is serving right now. The drain closes them:
         // a blocked reader on this side returns at once instead of waiting for
         // its own read timeout, and the peer sees a close rather than silence.
-        let serving: Arc<Mutex<Vec<Connection>>> = Arc::default();
-        let wake = async {
+        let serving: Arc<Mutex<Vec<Arc<Connection>>>> = Arc::default();
+        // One async block whose body IS the closing loop. Wrapping the body in a
+        // second `async move` would make this future resolve to that inner future
+        // instead of running it, so `close` would never be called.
+        let wake = {
             let closed = serving.clone();
             async move {
                 let connections = std::mem::take(&mut *closed.lock().unwrap());
@@ -2558,9 +2574,15 @@ pub(crate) fn run_daemon(path: &Path) -> Result<()> {
                 _ = &mut wake, if draining && !woke => {
                     woke = true;
                 },
+                // Every session this daemon had is already gone: there is nothing
+                // left for the budget to cover, so the exit happens now instead of
+                // sitting out the rest of it.
+                _ = tokio::time::sleep(Duration::ZERO), if draining && tasks.is_empty() => break Ok(()),
                 _ = tokio::time::sleep_until(drain_deadline), if draining => break Ok(()),
                 _ = tasks.join_next(), if !tasks.is_empty() => {},
-                incoming = data.accept(), if tasks.len() < MAX_SESSIONS => {
+                // Nothing new is accepted once the drain has started: the budget
+                // is for the sessions that are already admitted.
+                incoming = data.accept(), if !draining && tasks.len() < MAX_SESSIONS => {
                     let Some(incoming) = incoming else {
                         break Err("iroh daemon stopped".into());
                     };
@@ -2572,9 +2594,19 @@ pub(crate) fn run_daemon(path: &Path) -> Result<()> {
                     let probe_relay = probe_relay.clone();
                     let serving = serving.clone();
                     tasks.spawn(async move {
+                        let conn = match timeout(IO, incoming).await {
+                            Ok(Ok(conn)) => Arc::new(conn),
+                            Ok(Err(err)) => {
+                                log::info!("iroh control connection failed: {err}");
+                                return;
+                            }
+                            Err(_) => {
+                                log::info!("iroh control connection failed: connect timeout");
+                                return;
+                            }
+                        };
+                        serving.lock().unwrap().push(Arc::clone(&conn));
                         let outcome = async {
-                            let conn = timeout(IO, incoming).await??;
-                            serving.lock().unwrap().push(conn.clone());
                             if conn.alpn() == DIRECTORY_ALPN {
                                 // This endpoint carries the directory client, not a
                                 // directory server: say so instead of serving a line
@@ -2667,6 +2699,13 @@ pub(crate) fn run_daemon(path: &Path) -> Result<()> {
                             }
                             Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
                         }.await;
+                        // The handle goes away with the task in every case, so the
+                        // shutdown wake only ever closes connections that are still
+                        // live and the vector cannot grow with finished sessions.
+                        serving
+                            .lock()
+                            .unwrap()
+                            .retain(|other| !Arc::ptr_eq(other, &conn));
                         if let Err(err) = outcome {
                             log::info!("iroh control connection failed: {err}");
                         }
@@ -2689,6 +2728,12 @@ pub(crate) fn run_daemon(path: &Path) -> Result<()> {
             if timeout(left, renewal).await.is_err() {
                 log::info!("iroh receiver mapping release=deadline_exit");
             }
+        }
+        // Whatever ended the loop, the connections this daemon owned are closed
+        // and their handles dropped. With the mapping switch off there is no
+        // signal handler, so this is also what a plain exit leaves behind.
+        for conn in std::mem::take(&mut *serving.lock().unwrap()) {
+            conn.close(0u8.into(), b"rdog daemon shutdown");
         }
         outcome
     })

@@ -33,12 +33,13 @@ relay 侧另有一个 `advertise` 字段（缺省空），只改写给对端的 
 
 - **只作用于接收端**：`ReceiverMapping::new` 取 [`Endpoint::bound_sockets`](../src/control_iroh.rs) 里实际在听的非回环 UDP 口。client、目录、探测、预热与临时 endpoint 一律仍走 `PortmapperConfig::Disabled`；`deny_unknown_fields` 让 client 与 rendezvous profile 写这个字段直接解析失败。
 - **请求由本实例自己发**：[`mapping`](../src/control_iroh/mapping.rs) 直接讲 NAT-PMP，不再交给会自行选路的库。申请、续租、归还三个请求都只用 `Link{source, gateway, local_port}` 这一条链路: 控制 socket 绑在 `link.source` 上并 `connect` 到网关, 因此包只能从这条 link 的地址发出、只能发给这台网关; 这条地址已经不在本机时 `bind` 失败, 请求根本发不出去。
-- **续租建议持有时用的那个外端口**（RFC 6886 §3.3 的建议外端口）。网关保留它就是同一份租约（`Renewal::Held`）；网关回了别的端口说明它已经把这条映射换掉了（`Renewal::Moved`），**旧外端口先零时长归还再公布新的**，不让一个已经不属于本实例的地址继续出现在候选里；网关明确拒绝（结果码非零）或这次交换超时/畸形，都是"证不出还持有"（`Renewal::Refused` / `Err`），此时撤回候选并归还，下一轮重新申请。
+- **续租建议持有时用的那个外端口**（RFC 6886 §3.3 的建议外端口）。网关保留它就是同一份租约（`Renewal::Held`），**并且这次回的寿命会换掉旧的到期时间** —— 续租成功却不更新到期时间，等于按旧时钟提前放弃；网关回了**别的**端口说明它已经把这条映射换掉了（`Renewal::Moved`），此时**不发任何零时长请求**：旧外端口在网关侧已经不存在（没有可归还的对象），而零时长请求按内网口发，网关此刻把这个内网口映射到的正是**刚到手的新租约**，发出去删掉的就是它。所以 `Moved` 只做一件事 —— 采纳新租约（网关给的寿命与外网地址）。网关明确拒绝（结果码非零）或这次交换超时/畸形，都是"证不出还持有"（`Renewal::Refused` / `Err`），此时撤回候选并归还，下一轮重新申请。
 - **租约到期自己失效**：`Lease::expires_at` 由网关给的租约秒数算出，`published()` 到期就不再返回地址，与网关是否回过话无关——网关不说话时不会无限期公布一个已经过期的映射。
-- **归还只说得出的事实**：零时长请求按**内网口**发（RFC 6886 的映射以内网 ip:port 为键），因此只能删掉本实例自己的映射。包发出去了记 `release=sent`；源地址已经不在本机、包发不出去记 `release=expiry_bound`，不声称已释放。**只讲 NAT-PMP**：锁定的 `portmapper` 0.19.3 续租 PCP 时会重抽 nonce（RFC 6887 §15 里那是新映射而不是续租），而 UPnP 的删除请求只带协议与外端口、不带归属条件，两者都给不出归属保证，所以这条 lane 不碰它们。
+- **归还只说得出的事实**：零时长请求按**内网口**发（RFC 6886 的映射以内网 ip:port 为键），因此只能删掉本实例自己的映射。包发出去了记 `release=sent`；源地址已经不在本机、包发不出去记 `release=expiry_bound`；**协议本身没有带归属条件的删除**时记 `release=unowned`，不发请求。不声称已释放。
+- **协议面是 NAT-PMP + UPnP**：先试 NAT-PMP（能按归属归还、能看出"被换端口"），网关不讲 NAT-PMP 时退回 UPnP（`igd-next`，SSDP 绑 `link.source`）。**UPnP 只用于申请与续租，从不发删除**：IGD 的 `DeletePortMapping` 只带协议与外端口，没有归属条件，删掉的可能正是别人的映射。因此一条 UPnP 租约的归还方式是**到期**，上限是 `UPNP_LIFETIME`（与 NAT-PMP 同一时长，2 小时），日志里的 `release=unowned` 就是这个事实。PCP 仍然排除：锁定的 `portmapper` 续租 PCP 时会重抽 nonce（RFC 6887 §15 里那是新映射而不是续租），既续不上也还不回。
 - **候选随租约变化**：`renew_registration` 每次续期先把租约对齐到当前 link（申请/续租/归还），再把仍属当前 link 且未到期的外部位址并进既有 IP/QAD 候选发布；外部位址这一项变了就记一行 `iroh receiver mapping candidate=<addr|->`。租约撤回后候选回到原 IP/QAD 集合，目录里不会留下一个已经归还的地址。
-- **代际失效的旧写不能复活旧候选**：目录 `Registry` 为每个名字记 `generations`，注册写入带可选 `generation`；小于已接受代际的写入按 `iroh_registration_stale` 拒绝。daemon 的 `RegistrationSequence` 是**单调墙钟毫秒**，所以重启后的第一次写一定高于上一轮，慢到的旧注册不会把一次撤回顶回去；同一个毫秒内的两次写取同一个数，目录按重复接受。
-- **有界正常关机**：开关打开时 SIGINT/SIGTERM 一到就停止接受新连接、关闭本实例正在服务的连接以唤醒被阻塞的读取，并把 `stop` 立刻交给续期任务——撤回注册、归还租约与 drain 共用同一个绝对截止 `SHUTDOWN_BUDGET`，不是排在 drain 之后再要一份预算。开关关闭时信号行为与原来完全一致（进程被信号终止，不安装任何处理）。
+- **代际失效的旧写不能复活旧候选**：目录 `Registry` 为每个名字记 `generations`，注册写入带可选 `generation`；小于已接受代际的写入按 `iroh_registration_stale` 拒绝。**这个字段只在开关打开时上线**（`registration_generation`）：关闭映射的 daemon 写的帧与旧版**逐字节相同**，因此「新 daemon + 关闭映射 + 旧目录」照常注册 —— 旧目录是 `deny_unknown_fields`，多一个字段就整个变体解析失败。daemon 的 `RegistrationSequence` 是**单调墙钟毫秒**，重启后的第一次写一定高于上一轮，慢到的旧注册不会把一次撤回顶回去；同一个毫秒内的两次写取同一个数，目录按重复接受。
+- **有界正常关机**：开关打开时 SIGINT/SIGTERM 一到就停止接受新连接（`accept` 分支带 `!draining` 门）、关闭本实例正在服务的连接（每个连接句柄以 `Arc<Connection>` 记在 `serving` 里，任务结束时按 `Arc::ptr_eq` 摘除，所以这张表不会随会话数增长）、并把 `stop` 立刻交给续期任务 —— 撤回注册、归还租约与 drain 共用同一个绝对截止 `SHUTDOWN_BUDGET`，不是排在 drain 之后再要一份预算。循环退出后（任何退出路径，包括开关关闭时的普通退出）剩余句柄统一关闭并清空。开关关闭时信号行为与原来完全一致（进程被信号终止，不安装任何处理）。
 - **目录故障时的边界**：目录不可达时撤回做不到，旧候选可能在本机一侧继续被自己用作候选，最长不超过一次 `LEASE`；网络断开期间不承诺瞬时一致。
 
 隔离验收见 [#227](https://github.com/raiscui/rustdog/pull/227)：两个自有网络 namespace 只经一个伪 NAT-PMP 网关相连，同一构建只翻接收端开关。一次完整跑完的输出：
@@ -46,12 +47,12 @@ relay 侧另有一个 `advertise` 字段（缺省空），只改写给对端的 
 ```
 off: strict upload did not land, gateway received no requests
 on: mapped endpoint selected, both endpoints direct, 65536 bytes, SHA-256=7daca2...
-mapping replacement: prior external port withdrawn
+replace: prior port 60001 gone, 60002 carried a real 65536 B upload, mapping still held
 lease expiry: last external port withdrawn, receiver address still registered
-SIGTERM: receiver sent zero-lifetime request for its own socket and withdrew the mapping
+sigterm: admitted idle reader returned in 0.02s, daemon exited 0 in 5.05s, nothing accepted after the signal
 ```
 
-具体读数：OFF 臂 exit 非零、未落盘、网关 `requests` 为空；ON 臂 `selected_address=ip:<外网网关>:60001`、两端 `path_class=direct`、两端 SHA-256 一致、`verdict=relay_bytes_zero`、网关转发计数 82/30。**家宽与公网路径未验**，也没有现场成功率读数。
+各段读数：OFF `exit=1`、未落盘、网关 `requests` 为空；ON `selected_address=ip:10.91.0.1:60001`、两端 `path_class=direct`、两端 SHA-256 一致、`verdict=relay_bytes_zero`；换口后 `direct_addr=ip:10.91.0.1:60002` 仍搬完 65,536 字节且摘要一致、网关侧映射仍在、转发计数 90/26 → 175/49、**零时长请求为 0 条**；SIGTERM 时一个已准入的空闲 shell 读者在 0.02 s 内返回、daemon 5.05 s 内以 0 退出、信号后无新连接被接受、映射已撤回。**家宽与公网路径未验**，也没有现场成功率读数。
 ### 目录的 relay 承载（`directory.via_relay`）
 
 数据路径可以走 relay，目录原本不行：目录端点只能按 `id + SocketAddr` 拨，两端都没有入站地址时连"去哪儿查这个 daemon"都发不出去。拨号目标由 [`Directory::dial`](../src/control_iroh.rs) 决定，`directory` 写 `via_relay: true` 配 `relay: {url, root_cert}` 时改走 relay（两个字段都必填：见下面的信任面）：

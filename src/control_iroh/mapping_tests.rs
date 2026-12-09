@@ -114,7 +114,10 @@ fn an_expired_lease_is_not_published_even_when_nobody_has_said_so() {
         lifetime: std::time::Duration::from_secs(60),
         expires_at: Instant::now() + std::time::Duration::from_secs(60),
     };
-    assert!(lease.live(Instant::now()), "a lease inside its lifetime is live");
+    assert!(
+        lease.live(Instant::now()),
+        "a lease inside its lifetime is live"
+    );
     assert!(
         !lease.live(Instant::now() + std::time::Duration::from_secs(61)),
         "the gateway's own lifetime is what ends it, not a later reply"
@@ -127,7 +130,56 @@ fn a_refusal_is_its_own_outcome_and_never_means_still_held() {
     // a timeout and from a plain successful renewal.
     assert_ne!(
         Renewal::Refused(2),
-        Renewal::Held,
+        held(7200, 60417),
         "a refused renewal must never be read as still holding the mapping"
     );
+}
+
+fn held(lifetime: u64, external: u16) -> Renewal {
+    Renewal::Held(Lease {
+        link: link(),
+        protocol: Protocol::NatPmp,
+        external: SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 7), external),
+        lifetime: std::time::Duration::from_secs(lifetime),
+        expires_at: Instant::now() + std::time::Duration::from_secs(lifetime),
+    })
+}
+
+#[test]
+fn a_successful_renewal_carries_the_gateway_s_new_lifetime() {
+    // `Held` used to be a unit variant, which meant the caller kept the old
+    // `expires_at` and dropped the address a lease early. It now carries the
+    // lease the gateway just granted.
+    let Renewal::Held(refreshed) = held(7200, 60417) else {
+        panic!("Held carries the refreshed lease");
+    };
+    assert_eq!(
+        refreshed.external.port(),
+        60417,
+        "the address itself does not move"
+    );
+    assert!(
+        refreshed.expires_at > Instant::now(),
+        "the renewed lease is valid from now, not from when it was first granted"
+    );
+}
+
+#[tokio::test]
+async fn upnp_is_never_deleted_because_its_delete_has_no_owner_condition() {
+    // An IGD delete names only the protocol and the external port, so it can as
+    // easily remove another instance's mapping. This lane therefore asks for and
+    // renews through UPnP but never deletes: the mapping runs out on its own.
+    let lease = Lease {
+        link: link(),
+        protocol: Protocol::Upnp,
+        external: SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 7), 60417),
+        lifetime: std::time::Duration::from_secs(UPNP_LIFETIME.into()),
+        expires_at: Instant::now() + std::time::Duration::from_secs(UPNP_LIFETIME.into()),
+    };
+    assert_eq!(
+        release(&lease).await.unwrap(),
+        ReleaseFact::Unowned,
+        "nothing is sent, and the fact says so instead of claiming a release"
+    );
+    assert_eq!(ReleaseFact::Unowned.label(), "unowned");
 }
