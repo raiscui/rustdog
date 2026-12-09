@@ -37,6 +37,8 @@ pub(crate) const DEFAULT_TTL: Duration = Duration::from_secs(30 * 60);
 
 /// 会话级错误码 (回执 `@response` 里的 `error_code`)。
 pub(crate) const ERROR_REMOTE_POLICY_DENIED: &str = "forward_remote_policy_denied";
+/// 客户端允许了, 但 daemon 侧策略没开 —— 与上面分开, 否则提示永远叫用户加开关。
+pub(crate) const ERROR_NON_LOOPBACK_DISABLED: &str = "forward_non_loopback_dial_disabled";
 pub(crate) const ERROR_REMOTE_HOST_INVALID: &str = "forward_remote_host_invalid";
 pub(crate) const ERROR_SESSION_LIMIT: &str = "forward_session_limit_reached";
 pub(crate) const ERROR_STREAMING_REQUIRED: &str = "forward_requires_streaming_session";
@@ -49,6 +51,13 @@ pub(crate) const STREAM_REFUSED: &str = "remote_connect_refused";
 pub(crate) const STREAM_TIMEOUT: &str = "remote_connect_timeout";
 pub(crate) const STREAM_UNREACHABLE: &str = "remote_host_unreachable";
 pub(crate) const STREAM_POLICY_DENIED: &str = "remote_policy_denied";
+pub(crate) const STREAM_LIMIT: &str = "forward_stream_limit_reached";
+
+/// 单条转发会话的并发流上限 (双方各自执行)。
+///
+/// 客户端每个本地连接在两边各占 2 条线程 + 2 个 fd; 不设上限时几百条连接就能
+/// 撞上 macOS 默认的 `ulimit -n 256`。超限的流回 `forward_stream_limit_reached`。
+pub(crate) const MAX_STREAMS_PER_SESSION: usize = 128;
 
 /// daemon 侧准入策略与并发计数。
 ///
@@ -189,6 +198,26 @@ impl ForwardEndpoint {
         }
     }
 
+    /// 所有解析结果 (拨号时逐个尝试: 「服务只听 v4 而 `::1` 排在前」不该连不上)。
+    pub(crate) fn resolve_all(&self) -> io::Result<Vec<SocketAddr>> {
+        let addrs: Vec<SocketAddr> = (self.host.as_str(), self.port)
+            .to_socket_addrs()
+            .map_err(|err| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("无法解析端点 {}: {err}", self.display()),
+                )
+            })?
+            .collect();
+        if addrs.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("端点没有任何地址: {}", self.display()),
+            ));
+        }
+        Ok(addrs)
+    }
+
     pub(crate) fn resolve(&self) -> io::Result<SocketAddr> {
         let mut addrs = (self.host.as_str(), self.port)
             .to_socket_addrs()
@@ -246,24 +275,31 @@ impl ForwardPolicy {
     ///
     /// 两条独立规则, 都 fail closed: 目标必须是 loopback, 或者客户端显式要求 + 本机配置
     /// 允许。返回 `(允许?, 回执里的 dial_policy 标签, 拒绝时的原因)`。
+    /// `Err((原因码, 说明))`: 两种拒绝成因必须是两个码, 否则客户端的处置提示只会有一半对。
     pub(crate) fn admit_dial(
         &self,
         remote: &ForwardEndpoint,
         client_allows_non_loopback: bool,
-    ) -> Result<&'static str, String> {
+    ) -> Result<&'static str, (&'static str, String)> {
         if remote.is_loopback() {
             return Ok("loopback_only");
         }
         if !client_allows_non_loopback {
-            return Err(format!(
-                "远端点 {} 不是 loopback; 需要客户端 `--allow-remote-host` 显式允许",
-                remote.display()
+            return Err((
+                ERROR_REMOTE_POLICY_DENIED,
+                format!(
+                    "远端点 {} 不是 loopback; 需要客户端 `--allow-remote-host` 显式允许",
+                    remote.display()
+                ),
             ));
         }
         if !self.allow_non_loopback_dial {
-            return Err(format!(
-                "daemon 策略拒绝拨非 loopback 端点 {}: `[forward].allow_non_loopback_dial` 未开启",
-                remote.display()
+            return Err((
+                ERROR_NON_LOOPBACK_DISABLED,
+                format!(
+                    "daemon 策略拒绝拨非 loopback 端点 {}: `[forward].allow_non_loopback_dial` 未开启",
+                    remote.display()
+                ),
             ));
         }
         Ok("explicit_allow")
@@ -424,9 +460,18 @@ mod tests {
         let external = ForwardEndpoint::parse("10.1.2.3:9222").unwrap();
 
         assert_eq!(deny_all.admit_dial(&loopback, false), Ok("loopback_only"));
-        assert!(deny_all.admit_dial(&external, false).is_err());
-        assert!(deny_all.admit_dial(&external, true).is_err());
-        assert_eq!(allow_all.admit_dial(&external, false), Err("远端点 10.1.2.3:9222 不是 loopback; 需要客户端 `--allow-remote-host` 显式允许".to_owned()));
+        assert_eq!(
+            deny_all.admit_dial(&external, false).map_err(|err| err.0),
+            Err(ERROR_REMOTE_POLICY_DENIED)
+        );
+        assert_eq!(
+            deny_all.admit_dial(&external, true).map_err(|err| err.0),
+            Err(ERROR_NON_LOOPBACK_DISABLED)
+        );
+        assert_eq!(
+            allow_all.admit_dial(&external, false).map_err(|err| err.0),
+            Err(ERROR_REMOTE_POLICY_DENIED)
+        );
         assert_eq!(
             allow_all.admit_dial(&external, true),
             Ok("explicit_allow")

@@ -235,7 +235,13 @@ fn hint_for_code(code: &str) -> Option<&'static str> {
             "检查 `--listen` 的地址是否属于本机、端口是否低于 1024 (需要特权)",
         ),
         "forward_remote_policy_denied" => Some(
-            "加 --allow-remote-host, 并在 daemon 打开 [forward].allow_non_loopback_dial",
+            "目标不是 loopback: 加 --allow-remote-host 显式允许 (仍需 daemon 侧策略同开)",
+        ),
+        "forward_non_loopback_dial_disabled" => Some(
+            "客户端已允许, 但 daemon 的 [forward].allow_non_loopback_dial 仍是 false",
+        ),
+        "forward_stream_limit_reached" => Some(
+            "单条转发会话的并发流已达上限 (128), 关掉闲置连接后重试",
         ),
         _ => None,
     }
@@ -348,7 +354,7 @@ fn list_forwards(json: bool) -> Result<(), String> {
             .iter()
             .map(|snapshot| {
                 format!(
-                    "{{\"id\":\"{}\",\"listen\":\"{}\",\"remote\":\"{}\",\"target\":\"{}\",\"status\":\"{}\",\"exposed\":{},\"bytes_up\":{},\"bytes_down\":{},\"streams_open\":{},\"streams_total\":{},\"created_at\":\"{}\",\"sampled_at_unix_ms\":{}}}",
+                    "{{\"id\":\"{}\",\"listen\":\"{}\",\"remote\":\"{}\",\"target\":\"{}\",\"status\":\"{}\",\"exposed\":{},\"bytes_up\":{},\"bytes_down\":{},\"streams_open\":{},\"streams_total\":{},\"rejected\":{},\"created_at\":\"{}\",\"sampled_at_unix_ms\":{}}}",
                     snapshot.id,
                     crate::control_forward::client::json_escape(&snapshot.listen),
                     crate::control_forward::client::json_escape(&snapshot.remote),
@@ -359,6 +365,7 @@ fn list_forwards(json: bool) -> Result<(), String> {
                     snapshot.bytes_down,
                     snapshot.streams_open,
                     snapshot.streams_total,
+                    snapshot.rejected,
                     snapshot.created_at,
                     snapshot.sampled_at_unix_ms
                 )
@@ -374,8 +381,8 @@ fn list_forwards(json: bool) -> Result<(), String> {
     }
 
     println!(
-        "{:<38} {:<22} {:<22} {:<9} {:>10} {:>10} {:>6} {:<20}",
-        "ID", "LOCAL", "REMOTE", "STATUS", "UP", "DOWN", "CONNS", "CREATED"
+        "{:<38} {:<22} {:<22} {:<9} {:>10} {:>10} {:>6} {:>5} {:<20}",
+        "ID", "LOCAL", "REMOTE", "STATUS", "UP", "DOWN", "CONNS", "REJ", "CREATED"
     );
     for snapshot in &snapshots {
         let local = if snapshot.exposed {
@@ -384,7 +391,7 @@ fn list_forwards(json: bool) -> Result<(), String> {
             snapshot.listen.clone()
         };
         println!(
-            "{:<38} {:<22} {:<22} {:<9} {:>10} {:>10} {:>6} {:<20}",
+            "{:<38} {:<22} {:<22} {:<9} {:>10} {:>10} {:>6} {:>5} {:<20}",
             snapshot.id,
             local,
             snapshot.remote,
@@ -392,11 +399,12 @@ fn list_forwards(json: bool) -> Result<(), String> {
             snapshot.bytes_up,
             snapshot.bytes_down,
             snapshot.streams_open,
+            snapshot.rejected,
             snapshot.created_at
         );
     }
     println!(
-        "\n*exposed* = 监听在非 loopback 地址; 字节数为最近一次采样 (<=500ms 前)"
+        "\n*exposed* = 监听在非 loopback 地址; REJ = 因并发流上限被拒的本地连接;\n字节数为最近一次采样 (<=500ms 前)"
     );
     Ok(())
 }

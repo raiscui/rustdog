@@ -126,12 +126,11 @@ where
 
     let dial_policy = policy
         .admit_dial(&remote, request.allow_non_loopback_dial)
-        .map_err(|message| {
+        .map_err(|(code, message)| {
             io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 format!(
-                    "{{\"error_code\":\"{}\",\"error\":\"{}\"}}",
-                    super::ERROR_REMOTE_POLICY_DENIED,
+                    "{{\"error_code\":\"{code}\",\"error\":\"{}\"}}",
                     json_escape(&message)
                 ),
             )
@@ -386,6 +385,12 @@ pub(crate) fn reply_for_non_forward_line<E: crate::control_actions::ControlActio
     }
 }
 
+/// 往一条 stream 的写队列投递命令 —— **绝不阻塞会话读循环**。
+///
+/// 这是本模块最容易写错的一处: 读循环一旦在满队列上阻塞, TTL / `@forward-close` /
+/// 客户端断开都处理不到, 会话就永久泄漏 (daemon 线程与 fd 一路涨到重启)。所以这里
+/// 只 `try_send`; 队列满 = 该 stream 的读者已经落后 N 块, 按已定义语义**关掉这条流**
+/// (reason `stream_overloaded`), 让对端看到显式结束, 而不是静默丢字节或卡住整条会话。
 fn push_stream_command(forward: &Arc<DaemonForward>, stream_id: u32, command: StreamCommand) {
     let slot = forward
         .streams
@@ -395,8 +400,17 @@ fn push_stream_command(forward: &Arc<DaemonForward>, stream_id: u32, command: St
     let Some(slot) = slot else {
         return;
     };
-    // 满队列就阻塞: 背压要真的传回对端, 而不是把字节丢进内存。
-    let _ = slot.tx.send(command);
+    match slot.tx.try_send(command) {
+        Ok(()) => {}
+        Err(std::sync::mpsc::TrySendError::Full(_)) => {
+            log::warn!(
+                "forward stream 积压超过写队列上限, 关闭该流: forward_id={}, stream_id={stream_id}",
+                forward.forward_id
+            );
+            close_stream(forward, stream_id, "stream_overloaded");
+        }
+        Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {}
+    }
 }
 
 fn open_stream(forward: &Arc<DaemonForward>, stream_id: u32) {
@@ -405,6 +419,21 @@ fn open_stream(forward: &Arc<DaemonForward>, stream_id: u32) {
         Err(_) => return,
     };
     if streams.contains_key(&stream_id) {
+        return;
+    }
+    if streams.len() >= super::MAX_STREAMS_PER_SESSION {
+        drop(streams);
+        let _ = forward.emit(&ControlFrame::ForwardConnectFailed(
+            ForwardConnectFailedFrame {
+                forward_id: forward.forward_id.clone(),
+                stream_id,
+                code: super::STREAM_LIMIT.to_owned(),
+                message: format!(
+                    "单条转发会话最多 {} 条并发流",
+                    super::MAX_STREAMS_PER_SESSION
+                ),
+            },
+        ));
         return;
     }
 
@@ -445,7 +474,8 @@ fn run_stream(
     stream_id: u32,
     rx: Receiver<StreamCommand>,
 ) {
-    let socket = match dial(&forward.remote) {
+    let require_loopback = forward.remote.is_loopback();
+    let socket = match dial(&forward.remote, require_loopback) {
         Ok(socket) => socket,
         Err(err) => {
             let code = dial_error_code(&err);
@@ -630,6 +660,14 @@ fn close_stream(forward: &Arc<DaemonForward>, stream_id: u32, reason: &str) {
         return;
     }
     forward.counters.streams_open.fetch_sub(1, Ordering::SeqCst);
+    // 这条流的终态已经定了, 而且它可能是被「写侧卡在对端 socket 上」这一类原因结束的:
+    // 只排队 Close 叫不醒一个阻塞在 write_all 上的写线程, 必须同时 shutdown。
+    let locked = slot.socket.lock();
+    if let Ok(mut guard) = locked {
+        if let Some(socket) = guard.take() {
+            let _ = socket.shutdown(Shutdown::Both);
+        }
+    }
     let _ = slot.tx.try_send(StreamCommand::Close);
     let _ = forward.emit(&ControlFrame::ForwardStreamClosed(
         ForwardStreamClosedFrame {
@@ -676,9 +714,32 @@ fn shutdown_all(forward: &Arc<DaemonForward>) {
     }
 }
 
-fn dial(remote: &ForwardEndpoint) -> io::Result<TcpStream> {
-    let addr = remote.resolve()?;
-    TcpStream::connect_timeout(&addr, DIAL_TIMEOUT)
+fn dial(remote: &ForwardEndpoint, require_loopback: bool) -> io::Result<TcpStream> {
+    let addrs = remote.resolve_all()?;
+    let mut last_error = None;
+    for addr in addrs {
+        // `localhost` 是唯一「按名字放行、拨号时才解析」的端点。解析结果必须仍是
+        // loopback, 否则准入就变成了「连到解析器指的地方」。
+        if require_loopback && !addr.ip().is_loopback() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "端点 {} 解析到非 loopback 地址 {addr}, 按 loopback 准入被拒",
+                    remote.display()
+                ),
+            ));
+        }
+        match TcpStream::connect_timeout(&addr, DIAL_TIMEOUT) {
+            Ok(socket) => return Ok(socket),
+            Err(err) => last_error = Some(err),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("端点没有任何可用地址: {}", remote.display()),
+        )
+    }))
 }
 
 fn json_escape(input: &str) -> String {

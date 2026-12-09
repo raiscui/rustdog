@@ -104,7 +104,8 @@ sequenceDiagram
 
 | error_code | 含义 | 客户端处置 |
 | --- | --- | --- |
-| `forward_remote_policy_denied` | 目标不是 loopback, 且未开 `--allow-remote-host` 或 daemon 策略不允许 | 报策略拒绝 + 原因码, 不重试 |
+| `forward_remote_policy_denied` | 目标不是 loopback, 且客户端没带 `--allow-remote-host` | 报策略拒绝 + 原因码, 不重试 |
+| `forward_non_loopback_dial_disabled` | 客户端允许了, 但 daemon `[forward].allow_non_loopback_dial` 仍是 false | 报 daemon 策略 + 原因码 |
 | `forward_remote_host_invalid` | 目标地址无法解析 / 端口为 0 | 报地址非法 |
 | `forward_session_limit_reached` | 同一 daemon 上并发的 forward 会话太多 | 报资源上限 |
 | `forward_requires_streaming_session` | 请求走的是 one-shot query, 不是流式会话 | 客户端改走会话入口 |
@@ -139,7 +140,8 @@ sequenceDiagram
 **半关闭要真的传, 而且是两段**: HTTP/1.0 客户端 `shutdown(SHUT_WR)` 后仍要能读到完整响应,
 反向也一样 —— 远端先 FIN 时客户端可能还在上传。规则:
 
-- 读到一端 EOF → 只关自己 socket 的写半, 发 `@forward-eof`。
+- 读到一端 EOF → 只关自己 socket 的写半, 发 `@forward-eof`。**两个方向对称**: 远端先 FIN 时
+  客户端可能还在上传, 那条流不许被拆掉 (`forward_should_not_tear_down_when_the_remote_half_closes_first`)。
 - `@forward-stream-closed` 只在这条流的**两个方向都 EOF** (或任一侧显式 close / 出错) 之后才发。
 - 收尾时 `Close` 排在写队列**尾部**, 由写线程排空后再 `shutdown(Both)`; 就地 shutdown 会丢掉
   队列里已收到的字节 (半关闭时正好是响应尾段)。
@@ -172,6 +174,10 @@ sequenceDiagram
 解析目标地址时按**字面 IP / 主机名**判: `127.0.0.0/8`、`::1`、`localhost` 视为 loopback;
 其余一律非 loopback。不解析 DNS 后再判 loopback (域名解析结果可随环境变化, 判据不稳定)。
 
+`localhost` 是唯一「按名字放行」的端点, 所以拨号时补一道:**解析出来的地址必须仍是 loopback**
+才允许连 (hosts/DNS 把 `localhost` 指到别处时就地拒绝, 而不是连到解析器指的地方)。拨号按解析
+结果逐个尝试, 不只看第一个 (服务只听 v4 而 `::1` 排在前时不该连不上)。
+
 daemon 配置 (三份平台模板文件同步):
 
 ```toml
@@ -199,8 +205,22 @@ max_ttl_ms = 86400000
   上的 ping 会一起等 —— 这是**有意的**: 宁可让慢读者把这条流顶住, 也不让字节堆进内存。
   跨连接的 ping 不受影响, 验收按跨连接测。
 
-流控: 每条 stream 一个**有界**发送队列 (64 块 × 32 KiB = 2 MiB) + 独立写线程。
-队列满时读循环阻塞 (TCP 自然背压), 不丢字节、不涨内存。
+流控与「读循环永不阻塞」(2026-12-09 过载复现实测后收紧):
+
+- 每条 stream 一个**有界**发送队列 (64 块 × 32 KiB = 2 MiB) + 独立写线程。
+- 会话读循环上的任何投递都用 `try_send`。**任何阻塞 `send` 都是缺陷**: 读循环一旦卡在满队列上,
+  TTL / `@forward-close` / 客户端断开全都处理不到, 会话永久泄漏 (8 条过载转发即可让 daemon
+  线程 4 → 36 且不回、下一条转发直接 `forward_session_limit_reached`)。
+- 队列满 = 该流已经落后 2 MiB: **关掉这条流**并给 `reason:"stream_overloaded"`,
+  对端看到显式 `@forward-stream-closed`。不静默丢字节, 也不让控制帧排在它后面。
+- 每条流终态收口时 (含被上面这种原因结束的) 必须同时 `shutdown` 该 socket:
+  只排队 `Close` 叫不醒一个阻塞在 `write_all` 上的写线程。
+- 同一纪律在客户端一侧 (下行帧投递) 一样成立。
+
+单会话并发流上限: **128** (`MAX_STREAMS_PER_SESSION`, 双方各自执行)。超限时 daemon 直接回
+`@forward-connect-failed{code:"forward_stream_limit_reached"}` 而不 spawn; 客户端同步拒并计数,
+`--list` 的 `REJ` 列显示被拒连接数。设上限的理由是资源线性增长: 每条流两边各占 2 线程 + 2 fd,
+不设限时 300 条本地连接会让 daemon 涨到 600+ 线程 / 900+ fd, 直接撞 macOS 默认 `ulimit -n 256`。
 
 ## 客户端进程模型
 
@@ -236,8 +256,8 @@ max_ttl_ms = 86400000
 快照字段: `id`、`pid`、`target`、`listen`、`remote`、`status`、`exposed`、`bytes_up`、
 `bytes_down`、`streams_open`、`streams_total`、`created_at`、`sampled_at`、`error`。
 
-`--list` 读目录, 丢弃 `pid` 已不在的快照 (顺手删除陈旧文件), 输出一表。读数是**采样**值,
-最旧不超过 500ms —— 表里写 `sampled_at`, 不假装是实时值。
+`--list` 读目录, 丢弃 `pid` 已不在的快照 (顺手删除陈旧文件), 输出一表 (含 `REJ` = 因并发流
+上限被拒的连接数)。读数是**采样**值, 最旧不超过 500ms —— 表里写 `sampled_at`, 不假装是实时值。
 
 ## CLI
 

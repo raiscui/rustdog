@@ -861,10 +861,11 @@ fn forward_should_reject_non_loopback_dial_without_explicit_allow() {
         .output()
         .expect("forward should run");
     let stderr = String::from_utf8_lossy(&output.stderr);
+    // 两种拒绝成因是两个码: 客户端没允许 vs daemon 策略没开。
     assert!(
-        stderr.contains("forward_remote_policy_denied")
+        stderr.contains("forward_non_loopback_dial_disabled")
             && stderr.contains("allow_non_loopback_dial"),
-        "daemon-side policy must be named in the receipt: {stderr}"
+        "daemon-side policy must have its own code and name the switch: {stderr}"
     );
 
     let _ = daemon.kill();

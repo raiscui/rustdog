@@ -364,12 +364,14 @@ Then `curl http://127.0.0.1:9222/json/version` or a CDP client just works from t
 行为边界:
 
 - 本端监听默认只绑 `127.0.0.1`; 远端拨号默认只允许 loopback (`127.0.0.1` / `::1` / `localhost`)。
-- 一条会话承载多条并发 TCP 连接 (HTTP keep-alive、CDP 的多个 websocket), 半关闭 (FIN) 逐流传递。
+- 一条会话承载多条并发 TCP 连接 (HTTP keep-alive、CDP 的多个 websocket), 半关闭 (FIN) 两个方向逐流传递。
+- 单会话并发流上限 128, 超限回 `forward_stream_limit_reached`; `--list` 的 `REJ` 列显示被拒连接数。
+- 单条流积压超过 2 MiB 时关掉该流 (`stream_overloaded`), 控制面与其它流继续服务 —— 慢读者不会拖垮整条会话。
 - 转发流量与 `@ping` 分道: 饱和时另一条连接上的 `@ping` 仍在既有预算内回 `pong`。
 - 会话断 → 本地监听立即关闭; `--ttl` 到期、SIGINT、`--close` 都会清理本地端口。
 - v1 不做: UDP / SOCKS / HTTP CONNECT / 反向方向 / 第三方中继 / TLS 终结 / 端口段。
 
-拒绝与错误码直接写在回执里: `forward_remote_policy_denied`、`forward_remote_host_invalid`、
+拒绝与错误码直接写在回执里: `forward_remote_policy_denied`、`forward_non_loopback_dial_disabled`、`forward_remote_host_invalid`、
 `forward_session_limit_reached`、`forward_ttl_out_of_range`、`local_port_in_use`、
 `local_listen_failed` (权限 / 地址问题, 与端口占用分开), 以及对老 daemon 的 `unsupported_by_target`。
 

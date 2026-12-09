@@ -96,6 +96,8 @@ struct ForwardCounters {
     bytes_down: AtomicU64,
     streams_total: AtomicU64,
     streams_open: AtomicU64,
+    /// 因并发流上限被拒的本地连接数 (`--list` 要能看出来)。
+    rejected: AtomicU64,
 }
 
 type StreamMap = Arc<Mutex<HashMap<u32, Arc<ClientStream>>>>;
@@ -165,6 +167,7 @@ pub(crate) fn run_forward_client(
         bytes_down: 0,
         streams_open: 0,
         streams_total: 0,
+        rejected: 0,
     }));
 
     let stop_flag = Arc::new(AtomicBool::new(false));
@@ -175,6 +178,7 @@ pub(crate) fn run_forward_client(
         bytes_down: AtomicU64::new(0),
         streams_total: AtomicU64::new(0),
         streams_open: AtomicU64::new(0),
+        rejected: AtomicU64::new(0),
     });
     let streams: StreamMap = Arc::new(Mutex::new(HashMap::new()));
     let interrupt = Arc::new(AtomicBool::new(false));
@@ -278,6 +282,7 @@ pub(crate) fn run_forward_client(
                 bytes_down: counters.bytes_down.load(Ordering::SeqCst),
                 streams_open: counters.streams_open.load(Ordering::SeqCst),
                 streams_total: counters.streams_total.load(Ordering::SeqCst),
+                rejected: counters.rejected.load(Ordering::SeqCst),
             }));
         }
     }
@@ -289,11 +294,22 @@ pub(crate) fn run_forward_client(
         counters.bytes_down.load(Ordering::SeqCst)
     );
 
-    // 优雅收尾: 告诉 daemon 结束会话, 再关本地监听与所有连接。
-    let _ = (write)(&format!(
-        "@forward-close:{{\"forward_id\":\"{forward_id}\"}}"
-    ));
-    let wait_until = Instant::now() + Duration::from_secs(2);
+    // 收尾顺序是有语义的, 而且总时长必须有界 (SIGINT / --close / TTL 都不许挂住):
+    // 1. 先关本地监听 —— 「会话断 → 监听立即关」的可见判据, 不等任何阻塞写;
+    // 2. 再断所有流 (try_send, 不阻塞);
+    // 3. 最后尽力 (带 500ms 上限) 通知 daemon 结束会话, 超时就关传输。
+    stop_flag.store(true, Ordering::SeqCst);
+    drop(listener);
+    shutdown_all_streams(&streams);
+
+    let close_line = format!("@forward-close:{{\"forward_id\":\"{forward_id}\"}}");
+    let close_writer = Arc::clone(&write);
+    let close_thread = thread::Builder::new()
+        .name("rdog-forward-close".to_owned())
+        .spawn(move || {
+            let _ = close_writer(&close_line);
+        });
+    let wait_until = Instant::now() + Duration::from_millis(500);
     while Instant::now() < wait_until {
         if remote_closed
             .lock()
@@ -306,13 +322,13 @@ pub(crate) fn run_forward_client(
         thread::sleep(Duration::from_millis(20));
     }
 
-    stop_flag.store(true, Ordering::SeqCst);
-    shutdown_all_streams(&streams);
-    // 监听先关: 「会话断 → 本地监听立即关」的可见判据就是这里, 不等任何 join。
-    drop(listener);
     let _ = fs::remove_file(&state_path);
     let _ = fs::remove_file(&stop_path);
+    // 关传输会叫醒可能还卡在阻塞写上的收尾线程。
     let _ = close();
+    if let Ok(handle) = close_thread {
+        let _ = handle.join();
+    }
     // 写队列的最后一个发送端在这里, 不 drop 就 join 不完写线程。
     drop(frame_tx);
     let _ = writer.join();
@@ -394,6 +410,13 @@ fn accept_stream(
             Ok(map) => map,
             Err(_) => return,
         };
+        // 与 daemon 侧同一个上限: 每条流两边各占 2 线程 + 2 fd, 不设限就会撞 ulimit。
+        if map.len() >= super::MAX_STREAMS_PER_SESSION {
+            drop(map);
+            counters.rejected.fetch_add(1, Ordering::SeqCst);
+            let _ = socket.shutdown(Shutdown::Both);
+            return;
+        }
         let stream_id = counters.streams_total.load(Ordering::SeqCst) as u32 + 1;
         counters.streams_total.fetch_add(1, Ordering::SeqCst);
         counters.streams_open.fetch_add(1, Ordering::SeqCst);
@@ -569,13 +592,25 @@ fn stream_reader(
     }
 }
 
-fn push_stream(streams: &StreamMap, stream_id: u32, command: StreamCommand) {
+/// 下行帧投递 —— 与 daemon 侧同一条纪律: **绝不阻塞会话读循环**。
+///
+/// 队列满 = 本机应用读得太慢, 已经落后 N 块: 关掉这条流 (对端看到
+/// `@forward-stream-closed`), 不静默丢字节, 也不让控制帧排在它后面。
+fn push_stream(streams: &StreamMap, counters: &Arc<ForwardCounters>, stream_id: u32, command: StreamCommand) {
     let slot = streams
         .lock()
         .ok()
         .and_then(|map| map.get(&stream_id).cloned());
-    if let Some(slot) = slot {
-        let _ = slot.tx.send(command);
+    let Some(slot) = slot else {
+        return;
+    };
+    match slot.tx.try_send(command) {
+        Ok(()) => {}
+        Err(std::sync::mpsc::TrySendError::Full(_)) => {
+            log::warn!("forward 本地写入积压超过队列上限, 关闭该流: stream_id={stream_id}");
+            abort_stream(streams, counters, stream_id);
+        }
+        Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {}
     }
 }
 
@@ -586,7 +621,24 @@ fn push_stream(streams: &StreamMap, stream_id: u32, command: StreamCommand) {
 fn finish_stream(streams: &StreamMap, counters: &Arc<ForwardCounters>, stream_id: u32) {
     let slot = take_stream(streams, counters, stream_id);
     if let Some(slot) = slot {
-        let _ = slot.tx.send(StreamCommand::Close);
+        // 对端宣告这条流结束: 把 `Close` 排在写队列**尾部**, 由写线程把已收到的字节写完后
+        // 再 shutdown。这里就地 shutdown 会把还在队列里的响应尾段丢掉 (半关闭场景实测
+        // 约一半概率丢正文)。真正「写不动了」的情形由 `abort_stream` 处理。
+        let _ = slot.tx.try_send(StreamCommand::Close);
+    }
+}
+
+/// 本机应用不读了 (队列积压到上限) 时的硬收口: 断 socket 叫醒写线程。
+fn abort_stream(streams: &StreamMap, counters: &Arc<ForwardCounters>, stream_id: u32) {
+    let slot = take_stream(streams, counters, stream_id);
+    if let Some(slot) = slot {
+        let locked = slot.socket.lock();
+        if let Ok(mut guard) = locked {
+            if let Some(socket) = guard.take() {
+                let _ = socket.shutdown(Shutdown::Both);
+            }
+        }
+        let _ = slot.tx.try_send(StreamCommand::Close);
     }
 }
 
@@ -724,14 +776,14 @@ fn handle_downstream_frame(
         counters
             .bytes_down
             .fetch_add(bytes.len() as u64, Ordering::SeqCst);
-        push_stream(streams, frame.stream_id, StreamCommand::Data(bytes));
+        push_stream(streams, counters, frame.stream_id, StreamCommand::Data(bytes));
         return Ok(());
     }
 
     if let Some(payload) = line.strip_prefix("@forward-eof ") {
         let frame = ForwardEofFrame::parse_object_payload(payload)?;
         if frame.forward_id == forward_id {
-            push_stream(streams, frame.stream_id, StreamCommand::Eof);
+            push_stream(streams, counters, frame.stream_id, StreamCommand::Eof);
         }
         return Ok(());
     }
@@ -990,11 +1042,12 @@ struct SnapshotInput<'a> {
     bytes_down: u64,
     streams_open: u64,
     streams_total: u64,
+    rejected: u64,
 }
 
 fn snapshot_of(input: &SnapshotInput<'_>) -> String {
     format!(
-        "{{\"id\":\"{}\",\"pid\":{},\"target\":\"{}\",\"listen\":\"{}\",\"remote\":\"{}\",\"status\":\"listening\",\"exposed\":{},\"bytes_up\":{},\"bytes_down\":{},\"streams_open\":{},\"streams_total\":{},\"created_at\":\"{}\",\"sampled_at_unix_ms\":{}}}",
+        "{{\"id\":\"{}\",\"pid\":{},\"target\":\"{}\",\"listen\":\"{}\",\"remote\":\"{}\",\"status\":\"listening\",\"exposed\":{},\"bytes_up\":{},\"bytes_down\":{},\"streams_open\":{},\"streams_total\":{},\"rejected\":{},\"created_at\":\"{}\",\"sampled_at_unix_ms\":{}}}",
         input.forward_id,
         std::process::id(),
         json_escape(&input.options.target_label),
@@ -1005,6 +1058,7 @@ fn snapshot_of(input: &SnapshotInput<'_>) -> String {
         input.bytes_down,
         input.streams_open,
         input.streams_total,
+        input.rejected,
         input.created_at,
         unix_now_ms()
     )
@@ -1041,6 +1095,7 @@ pub(crate) struct ForwardSnapshot {
     pub bytes_down: u64,
     pub streams_open: u64,
     pub streams_total: u64,
+    pub rejected: u64,
     pub created_at: String,
     pub sampled_at_unix_ms: u128,
 }
@@ -1099,6 +1154,7 @@ fn parse_snapshot(text: &str) -> Option<ForwardSnapshot> {
         bytes_down: extract_json_u64(text, "bytes_down").unwrap_or_default(),
         streams_open: extract_json_u64(text, "streams_open").unwrap_or_default(),
         streams_total: extract_json_u64(text, "streams_total").unwrap_or_default(),
+        rejected: extract_json_u64(text, "rejected").unwrap_or_default(),
         created_at: extract_json_string_field(text, "created_at").unwrap_or_default(),
         sampled_at_unix_ms: extract_json_u64(text, "sampled_at_unix_ms").unwrap_or_default()
             as u128,
