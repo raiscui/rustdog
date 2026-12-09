@@ -155,6 +155,11 @@ Issues 和 Wayfinder maps 使用 GitHub Issues。详见 `docs/agents/issue-track
   - 用途: 固定 at-least-once 契约服从与"资源门槛在哪个 user story 反噬"的设计评审问句
   - 何时阅读: 设计消息缓存/队列语义时; 为资源保护加投递/注册门槛前
 
+- `docs/solutions/platform-quirks/bsd-accept-inherits-nonblocking.md`
+  - 主题: BSD/macOS 的 `accept()` 会把监听 socket 的 `O_NONBLOCK` 继承给新连接 (Linux 不继承) —— 产品路径与测试夹具各咬一次: 本地连接立即判 `local_reset` / 1 MiB 响应在 327 KB 处 `EAGAIN (os error 35)`
+  - 用途: 固定「accept 后显式 `set_nonblocking(false)`」的修法与三处仓内先例 (`src/daemon.rs`、`src/listener/mod.rs`、`tests/connect_modes.rs`), 以及「同一行为在产品与夹具各出现一次 → 先问是不是平台语义」的判据
+  - 何时阅读: 在「监听 socket 为可轮询保持 nonblocking」的路径上 accept 连接、写 e2e 夹具、或遇到「Linux 绿 / macOS 确定性红」「阻塞语义的连接上冒出 WouldBlock/EAGAIN」前
+
 - `docs/solutions/test-failures/tty-term-dumb-environment-deterministic-failure.md`
   - 主题: "交互终端绿 + CI/agent 红" 是环境决定性失败的指纹, 不是 flake
   - 用途: 固定 TERM=dumb 等 harness 环境差异导致的确定性相反失败的诊断入口 (显式固定假设环境, 而非调时序)
