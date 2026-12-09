@@ -3,7 +3,7 @@
 use crate::control_iroh::mapping::*;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::num::NonZeroU16;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 fn link() -> Link {
     Link {
@@ -78,6 +78,7 @@ async fn a_link_whose_source_is_gone_never_sends_a_release() {
         external: SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 7), 60417),
         lifetime: std::time::Duration::from_secs(7200),
         expires_at: Instant::now() + std::time::Duration::from_secs(7200),
+        due_at: Instant::now() + std::time::Duration::from_secs(3600),
     };
     assert_eq!(
         release(&lease).await.unwrap(),
@@ -113,6 +114,7 @@ fn an_expired_lease_is_not_published_even_when_nobody_has_said_so() {
         external: SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 7), 60417),
         lifetime: std::time::Duration::from_secs(60),
         expires_at: Instant::now() + std::time::Duration::from_secs(60),
+        due_at: Instant::now() + std::time::Duration::from_secs(30),
     };
     assert!(
         lease.live(Instant::now()),
@@ -142,6 +144,7 @@ fn held(lifetime: u64, external: u16) -> Renewal {
         external: SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 7), external),
         lifetime: std::time::Duration::from_secs(lifetime),
         expires_at: Instant::now() + std::time::Duration::from_secs(lifetime),
+        due_at: Instant::now() + std::time::Duration::from_secs(lifetime / 2),
     })
 }
 
@@ -175,6 +178,7 @@ async fn upnp_is_never_deleted_because_its_delete_has_no_owner_condition() {
         external: SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 7), 60417),
         lifetime: std::time::Duration::from_secs(UPNP_LIFETIME.into()),
         expires_at: Instant::now() + std::time::Duration::from_secs(UPNP_LIFETIME.into()),
+        due_at: Instant::now() + std::time::Duration::from_secs((UPNP_LIFETIME / 2).into()),
     };
     assert_eq!(
         release(&lease).await.unwrap(),
@@ -182,4 +186,37 @@ async fn upnp_is_never_deleted_because_its_delete_has_no_owner_condition() {
         "nothing is sent, and the fact says so instead of claiming a release"
     );
     assert_eq!(ReleaseFact::Unowned.label(), "unowned");
+}
+
+#[test]
+fn a_renewal_is_due_at_half_the_lease_not_every_tick() {
+    // Asking every 5 s turned a two-hour lease into 720 requests an hour, which is
+    // what gateways rate-limit. The cadence follows the grant instead.
+    assert_eq!(renew_after(Duration::from_secs(7200)), Some(Duration::from_secs(3600)));
+    assert_eq!(
+        renew_after(Duration::from_secs(10 * 60)),
+        Some(Duration::from_secs(5 * 60))
+    );
+    assert_eq!(
+        renew_after(Duration::from_secs(20)),
+        Some(Duration::from_secs(10))
+    );
+    assert_eq!(
+        renew_after(Duration::from_secs(8)),
+        None,
+        "a grant that lapses before the next ask is not worth taking"
+    );
+    assert_eq!(
+        renew_after(Duration::from_secs(4 * 60 * 60)),
+        Some(Duration::from_secs(60 * 60)),
+        "an hour is the floor of the wait, not a reason to skip it"
+    );
+}
+
+#[test]
+fn no_reply_is_its_own_outcome_and_never_a_release() {
+    // A lost packet is not a deleted mapping: the caller withdraws the candidate
+    // and keeps the gateway entry, instead of sending a zero-lifetime request.
+    assert_ne!(Renewal::Unreachable, Renewal::Refused(0));
+    assert_ne!(Renewal::Unreachable, held(7200, 60417));
 }

@@ -60,6 +60,9 @@ pub(crate) struct Lease {
     pub(crate) lifetime: Duration,
     /// 网关给的租约走到哪一刻。到期后这条地址不再属于我们, 即使还没人告诉我们。
     pub(crate) expires_at: Instant,
+    /// 下一次该向网关续租的时刻: 寿命的一半。按数据面重问 (每 5 s 一次) 会把
+    /// 一个两小时的租约问成每小时 720 次, 那是网关限流的来源, 不是保险。
+    pub(crate) due_at: Instant,
 }
 
 impl Lease {
@@ -81,6 +84,9 @@ pub(crate) enum Renewal {
     Moved(Lease),
     /// 网关回了话且结果非零: 它已经不认为我们持有这条映射。
     Refused(u16),
+    /// 重传之后仍然没有回话。这不是"映射没了"的证据 —— 丢一个包不代表网关删了
+    /// 条目 —— 所以调用方只撤下候选, 不发零时长请求, 下一轮再问。
+    Unreachable,
 }
 
 /// 归还的结果 —— 只说得出的事, 不说"大概删了"。
@@ -108,12 +114,28 @@ impl ReleaseFact {
 const SERVER_PORT: u16 = 5351;
 const NAT_PMP_LIFETIME: u32 = 2 * 60 * 60;
 const REQUEST_TIMEOUT: Duration = Duration::from_millis(700);
+/// RFC 6886 §3.1: 一问一答的超时从 250 ms 起, 每次重传翻倍。三次尝试合计约
+/// 1.75 s, 足够掩掉一次丢包, 又不会让一次申请拖住整个续期循环。
+const REPLY_TIMEOUT: Duration = Duration::from_millis(250);
+const SEND_ATTEMPTS: u32 = 3;
+/// 续租节奏: 网关寿命的一半, 夹在 [5 s, 1 h]。寿命短到连 5 s 都撑不住时
+/// (`renew_after` 返回 None) 这条 grant 不能用 —— 它会在我们回头问之前失效。
+const MIN_RENEW: Duration = Duration::from_secs(5);
+const MAX_RENEW: Duration = Duration::from_secs(60 * 60);
+
+/// 这条租约该隔多久续一次, 以及它值不值得要。
+pub(crate) fn renew_after(lifetime: Duration) -> Option<Duration> {
+    let half = lifetime / 2;
+    (half >= MIN_RENEW).then(|| half.min(MAX_RENEW))
+}
 
 /// UPnP 租约: 与 NAT-PMP 用同一个时长, 因为这里的归还只靠到期。
 pub(crate) const UPNP_LIFETIME: u32 = NAT_PMP_LIFETIME;
 /// SSDP 搜索窗口。与上游 `portmapper` 同一个量级: 找不到就必须很快放弃,
 /// 否则每轮续期都会被一个不存在的 IGD 拖住。
 const UPNP_SEARCH_TIMEOUT: Duration = Duration::from_secs(1);
+/// An IGD that is not on this link is worth one more look before giving up.
+const UPNP_SEARCH_ATTEMPTS: usize = 2;
 const UPNP_DESCRIPTION: &str = "rdog-receiver";
 
 /// 绑一个只用于控制请求的 socket: 源地址就是 link 的源地址, 端口由内核分配。
@@ -208,41 +230,56 @@ fn read_nat_pmp(buf: &[u8]) -> Option<NatPmpReply> {
     }
 }
 
-/// 发一个映射请求并等到它的应答。外地址应答若先到会被收下, 因为它对这份租约同样是证据。
+/// 发一个映射请求并等到它的应答, 收不到就按 RFC 6886 §3.1 重传。
+///
+/// `None` 表示重传之后仍然没有回话: 这与"网关回了拒绝"是两件事, 调用方必须分开处理 ——
+/// 丢一个包不等于网关删了这条映射。外地址应答若先到会被收下, 它对这份租约同样是证据。
 async fn ask_mapping(
     socket: &UdpSocket,
     request: &[u8],
-) -> Result<(NatPmpReply, Option<Ipv4Addr>)> {
-    socket.send(request).await?;
+) -> Result<Option<(NatPmpReply, Option<Ipv4Addr>)>> {
     let mut address = None;
-    let deadline = Instant::now() + REQUEST_TIMEOUT;
-    loop {
-        let mut buf = [0u8; 16];
-        let len = tokio::time::timeout_at(deadline.into(), socket.recv(&mut buf))
-            .await
-            .map_err(|_| "nat_pmp_mapping_timeout")??;
-        match read_nat_pmp(&buf[..len]) {
-            Some(NatPmpReply::Address(ip)) => address = Some(ip),
-            Some(reply @ NatPmpReply::Mapping { .. }) => return Ok((reply, address)),
-            None => {}
+    for attempt in 0..SEND_ATTEMPTS {
+        socket.send(request).await?;
+        let window = REPLY_TIMEOUT * 2u32.pow(attempt);
+        let deadline = Instant::now() + window;
+        loop {
+            let mut buf = [0u8; 16];
+            match tokio::time::timeout_at(deadline.into(), socket.recv(&mut buf)).await {
+                Ok(Ok(len)) => match read_nat_pmp(&buf[..len]) {
+                    Some(NatPmpReply::Address(ip)) => address = Some(ip),
+                    Some(reply @ NatPmpReply::Mapping { .. }) => return Ok(Some((reply, address))),
+                    None => {}
+                },
+                Ok(Err(err)) => return Err(err.into()),
+                Err(_) => break,
+            }
         }
     }
+    Ok(None)
 }
 
-/// 网关的外网地址。单独的 socket、单独的请求, 不掺进映射交换里。
-async fn nat_pmp_external_address(link: &Link) -> Result<Ipv4Addr> {
+/// 网关的外网地址。单独的 socket、单独的请求, 不掺进映射交换里; 同样按 §3.1 重传。
+async fn nat_pmp_external_address(link: &Link) -> Result<Option<Ipv4Addr>> {
     let socket = control_socket(link).await?;
-    socket.send(&[0u8, 0u8]).await?;
-    let deadline = Instant::now() + REQUEST_TIMEOUT;
-    loop {
-        let mut buf = [0u8; 16];
-        let len = tokio::time::timeout_at(deadline.into(), socket.recv(&mut buf))
-            .await
-            .map_err(|_| "nat_pmp_address_timeout")??;
-        if let Some(NatPmpReply::Address(ip)) = read_nat_pmp(&buf[..len]) {
-            return Ok(ip);
+    for attempt in 0..SEND_ATTEMPTS {
+        socket.send(&[0u8, 0u8]).await?;
+        let window = REPLY_TIMEOUT * 2u32.pow(attempt);
+        let deadline = Instant::now() + window;
+        loop {
+            let mut buf = [0u8; 16];
+            match tokio::time::timeout_at(deadline.into(), socket.recv(&mut buf)).await {
+                Ok(Ok(len)) => {
+                    if let Some(NatPmpReply::Address(ip)) = read_nat_pmp(&buf[..len]) {
+                        return Ok(Some(ip));
+                    }
+                }
+                Ok(Err(err)) => return Err(err.into()),
+                Err(_) => break,
+            }
         }
     }
+    Ok(None)
 }
 
 /// Parse the external-address reply: version, op|0x80, result(2), epoch(4),
@@ -257,11 +294,14 @@ pub(crate) fn parse_nat_pmp_address(buf: &[u8]) -> Option<Ipv4Addr> {
 
 async fn nat_pmp_acquire(link: &Link) -> Result<Lease> {
     let socket = control_socket(link).await?;
-    let (reply, address) = ask_mapping(
+    let Some((reply, address)) = ask_mapping(
         &socket,
         &nat_pmp_request(link.local_port, 0, NAT_PMP_LIFETIME),
     )
-    .await?;
+    .await?
+    else {
+        return Err("nat_pmp_no_reply".into());
+    };
     let NatPmpReply::Mapping {
         internal,
         external: external_port,
@@ -280,16 +320,23 @@ async fn nat_pmp_acquire(link: &Link) -> Result<Lease> {
     if external_port == 0 {
         return Err("nat_pmp_zero_external_port".into());
     }
+    let lifetime = Duration::from_secs(lifetime.into());
+    let Some(due) = renew_after(lifetime) else {
+        return Err("nat_pmp_lifetime_too_short".into());
+    };
     let address = match address {
         Some(ip) => ip,
-        None => nat_pmp_external_address(link).await?,
+        None => nat_pmp_external_address(link)
+            .await?
+            .ok_or("nat_pmp_no_address")?,
     };
     Ok(Lease {
         link: *link,
         protocol: Protocol::NatPmp,
         external: SocketAddrV4::new(address, external_port),
-        lifetime: Duration::from_secs(lifetime.into()),
-        expires_at: Instant::now() + Duration::from_secs(lifetime.into()),
+        lifetime,
+        expires_at: Instant::now() + lifetime,
+        due_at: Instant::now() + due,
     })
 }
 
@@ -302,11 +349,14 @@ async fn nat_pmp_renew(held: &Lease) -> Result<Renewal> {
     // Suggesting the port we hold is what makes "still held" observable: a gateway
     // that keeps granting it is renewing the same lease, while one that answers
     // with another port has already dropped this one.
-    let (reply, address) = ask_mapping(
+    let Some((reply, address)) = ask_mapping(
         &socket,
         &nat_pmp_request(held.link.local_port, held.external.port(), NAT_PMP_LIFETIME),
     )
-    .await?;
+    .await?
+    else {
+        return Ok(Renewal::Unreachable);
+    };
     let NatPmpReply::Mapping {
         internal,
         external: external_port,
@@ -326,48 +376,84 @@ async fn nat_pmp_renew(held: &Lease) -> Result<Renewal> {
         return Err("nat_pmp_zero_external_port".into());
     }
     let lifetime = Duration::from_secs(lifetime.into());
-    if external_port == held.external.port() {
-        // Same mapping, new lifetime: keep the address, take the new clock.
-        return Ok(Renewal::Held(Lease {
-            lifetime,
-            expires_at: Instant::now() + lifetime,
-            ..held.clone()
-        }));
-    }
+    let Some(due) = renew_after(lifetime) else {
+        // A grant this short lapses before we could ask again: not held.
+        return Ok(Renewal::Refused(result));
+    };
+    // The reply carries the port; the address only when the gateway volunteered
+    // one in this same exchange. Ask for it when it did not: a WAN address that
+    // moved while the port stayed the same (PPPoE or CGNAT re-lease) would
+    // otherwise leave a dead candidate published until this process exits.
     let address = match address {
         Some(ip) => ip,
-        None => nat_pmp_external_address(&held.link).await?,
+        None => nat_pmp_external_address(&held.link)
+            .await?
+            .unwrap_or_else(|| *held.external.ip()),
     };
-    Ok(Renewal::Moved(Lease {
-        link: held.link,
-        protocol: Protocol::NatPmp,
+    let renewed = Lease {
         external: SocketAddrV4::new(address, external_port),
         lifetime,
         expires_at: Instant::now() + lifetime,
-    }))
+        due_at: Instant::now() + due,
+        ..held.clone()
+    };
+    Ok(if external_port == held.external.port() {
+        Renewal::Held(renewed)
+    } else {
+        Renewal::Moved(renewed)
+    })
 }
 
 /// 这一条 link 上能找到的 IGD。搜索绑定 `link.source`, 于是 SSDP 只从本实例
 /// 那条接口发出 —— 也只会拿到那一条接口上的网关回话。
+/// 这一条 link 上能找到的 IGD。
+///
+/// 搜索绑定 `link.source`, 于是 SSDP 只从本实例那条接口发出; 但 `igd-next` 接受任何
+/// 主机应答, 所以拿到结果之后还要核对它就是 `link.gateway` —— 多网卡 (LAN + 第二网卡
+/// 或 VPN) 时, 另一张网卡上的 IGD 会给我们一个它根本转发不到 `link.source` 的外端口。
+/// 对不上就丢掉重找, 与 NAT-PMP 那边 `connect` 钉住网关是同一个口径。
 async fn upnp_gateway(link: &Link) -> Result<igd_next::aio::Gateway<igd_next::aio::tokio::Tokio>> {
-    let options = igd_next::SearchOptions {
-        bind_addr: SocketAddr::new(IpAddr::V4(link.source), 0),
-        timeout: Some(UPNP_SEARCH_TIMEOUT),
-        single_search_timeout: Some(UPNP_SEARCH_TIMEOUT),
-        ..Default::default()
-    };
-    let gateway = tokio::time::timeout(
-        UPNP_SEARCH_TIMEOUT,
-        igd_next::aio::tokio::search_gateway(options),
-    )
-    .await
-    .map_err(|_| "upnp_search_timeout")?
-    .map_err(|err| format!("upnp_search_failed: {err}"))?;
-    Ok(gateway)
+    let mut last = "upnp_no_gateway".to_string();
+    for _ in 0..UPNP_SEARCH_ATTEMPTS {
+        let options = igd_next::SearchOptions {
+            bind_addr: SocketAddr::new(IpAddr::V4(link.source), 0),
+            timeout: Some(UPNP_SEARCH_TIMEOUT),
+            single_search_timeout: Some(UPNP_SEARCH_TIMEOUT),
+            ..Default::default()
+        };
+        match tokio::time::timeout(
+            UPNP_SEARCH_TIMEOUT,
+            igd_next::aio::tokio::search_gateway(options),
+        )
+        .await
+        {
+            Ok(Ok(gateway)) if gateway.addr.ip() == IpAddr::V4(link.gateway) => return Ok(gateway),
+            Ok(Ok(gateway)) => {
+                last = format!(
+                    "upnp_gateway_mismatch: answered by {} not {}",
+                    gateway.addr.ip(),
+                    link.gateway
+                )
+            }
+            Ok(Err(err)) => last = format!("upnp_search_failed: {err}"),
+            Err(_) => last = "upnp_search_timeout".to_string(),
+        }
+    }
+    Err(last.into())
 }
 
 async fn upnp_acquire(link: &Link) -> Result<Lease> {
     let gateway = upnp_gateway(link).await?;
+    // The address first: a gateway that refuses GetExternalIPAddress would
+    // otherwise leave a mapping behind on every attempt (one per renewal tick),
+    // filling its table while this daemon publishes nothing at all.
+    let external_ip = tokio::time::timeout(REQUEST_TIMEOUT, gateway.get_external_ip())
+        .await
+        .map_err(|_| "upnp_address_timeout")?
+        .map_err(|err| format!("upnp_external_address_failed: {err}"))?;
+    let IpAddr::V4(external_ip) = external_ip else {
+        return Err("upnp_external_address_not_ipv4".into());
+    };
     let external_port = tokio::time::timeout(
         REQUEST_TIMEOUT,
         gateway.add_any_port(
@@ -380,19 +466,14 @@ async fn upnp_acquire(link: &Link) -> Result<Lease> {
     .await
     .map_err(|_| "upnp_mapping_timeout")?
     .map_err(|err| format!("upnp_add_any_port_failed: {err}"))?;
-    let external_ip = tokio::time::timeout(REQUEST_TIMEOUT, gateway.get_external_ip())
-        .await
-        .map_err(|_| "upnp_address_timeout")?
-        .map_err(|err| format!("upnp_external_address_failed: {err}"))?;
-    let IpAddr::V4(external_ip) = external_ip else {
-        return Err("upnp_external_address_not_ipv4".into());
-    };
+    let lifetime = Duration::from_secs(UPNP_LIFETIME.into());
     Ok(Lease {
         link: *link,
         protocol: Protocol::Upnp,
         external: SocketAddrV4::new(external_ip, external_port),
-        lifetime: Duration::from_secs(UPNP_LIFETIME.into()),
-        expires_at: Instant::now() + Duration::from_secs(UPNP_LIFETIME.into()),
+        lifetime,
+        expires_at: Instant::now() + lifetime,
+        due_at: Instant::now() + renew_after(lifetime).unwrap_or(MIN_RENEW),
     })
 }
 
@@ -400,8 +481,11 @@ async fn upnp_acquire(link: &Link) -> Result<Lease> {
 /// 就是同一份租约。写不进去就是证不出还持有 —— 这里拿不到一个"换了端口"的答复,
 /// 所以 UPnP 只会给出 `Held` 或一个错误。
 async fn upnp_renew(held: &Lease) -> Result<Renewal> {
-    let gateway = upnp_gateway(&held.link).await?;
-    tokio::time::timeout(
+    let gateway = match upnp_gateway(&held.link).await {
+        Ok(gateway) => gateway,
+        Err(_) => return Ok(Renewal::Unreachable),
+    };
+    let written = tokio::time::timeout(
         REQUEST_TIMEOUT,
         gateway.add_port(
             igd_next::PortMappingProtocol::UDP,
@@ -412,11 +496,18 @@ async fn upnp_renew(held: &Lease) -> Result<Renewal> {
         ),
     )
     .await
-    .map_err(|_| "upnp_mapping_timeout")?
-    .map_err(|err| format!("upnp_renew_failed: {err}"))?;
+    .map_err(|_| "upnp_mapping_timeout")?;
+    if written.is_err() {
+        // Re-adding the port we hold is an upsert of our own entry, so a failure
+        // here says nothing about whether the entry is still ours: withdraw the
+        // candidate and ask again rather than claiming a release.
+        return Ok(Renewal::Unreachable);
+    }
+    let lifetime = Duration::from_secs(UPNP_LIFETIME.into());
     Ok(Renewal::Held(Lease {
-        lifetime: Duration::from_secs(UPNP_LIFETIME.into()),
-        expires_at: Instant::now() + Duration::from_secs(UPNP_LIFETIME.into()),
+        lifetime,
+        expires_at: Instant::now() + lifetime,
+        due_at: Instant::now() + renew_after(lifetime).unwrap_or(MIN_RENEW),
         ..held.clone()
     }))
 }

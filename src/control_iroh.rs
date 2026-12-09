@@ -1870,7 +1870,7 @@ pub(crate) fn run_rendezvous(path: &Path) -> Result<()> {
 /// The socket and gateway one lease belongs to. A lease is only valid for the
 /// link that asked for it: the same external port published for a different
 /// gateway or a different listening socket is a different promise.
-pub(crate) use mapping::{Link, Lease, ReleaseFact};
+pub(crate) use mapping::{renew_after, Lease, Link, ReleaseFact};
 use mapping as lease_driver;
 
 struct ReceiverMapping {
@@ -1881,6 +1881,13 @@ struct ReceiverMapping {
     /// The listening socket the daemon was bound to. A socket pinned to one
     /// address only belongs to a link whose local address is that address.
     bind: SocketAddrV4,
+    /// Whether the address we hold may be published. A gateway that stopped
+    /// answering withdraws the candidate without giving the lease back: one lost
+    /// packet is not evidence that the mapping is gone.
+    publish: bool,
+    /// How many ticks in a row the machine reported no link at all. One miss is a
+    /// transient read, not a network change.
+    misses: u8,
 }
 
 impl ReceiverMapping {
@@ -1897,6 +1904,8 @@ impl ReceiverMapping {
             link: None,
             lease: None,
             bind,
+            publish: false,
+            misses: 0,
         };
         mapping.link = mapping.observe();
         Some(mapping)
@@ -1931,7 +1940,8 @@ impl ReceiverMapping {
     /// held on the link the machine has.
     fn published(&self) -> Option<SocketAddrV4> {
         let lease = self.lease.as_ref()?;
-        (self.link == Some(lease.link) && lease.live(Instant::now())).then_some(lease.external)
+        (self.publish && self.link == Some(lease.link) && lease.live(Instant::now()))
+            .then_some(lease.external)
     }
 
     /// Bring the lease in line with the link the machine has now.
@@ -1941,9 +1951,21 @@ impl ReceiverMapping {
     /// as expiry-bound when it can no longer be reached); or there is no lease
     /// yet and one is asked for.
     async fn settle(&mut self) -> Option<ReleaseFact> {
-        let now = self.observe();
-        if now != self.link {
-            self.link = now;
+        let observed = self.observe();
+        // A read that finds no gateway at all is the shape a transient interface
+        // blip takes. Acting on the first one would tear down a healthy lease and
+        // take a new external port for no reason, so it takes two in a row.
+        if observed.is_none() && self.link.is_some() {
+            self.misses = self.misses.saturating_add(1);
+            if self.misses < 2 {
+                return None;
+            }
+        } else {
+            self.misses = 0;
+        }
+        if observed != self.link {
+            self.link = observed;
+            self.publish = false;
             if let Some(held) = self.lease.take() {
                 let fact = lease_driver::release(&held).await.unwrap_or(ReleaseFact::ExpiryBound);
                 return Some(fact);
@@ -1959,32 +1981,46 @@ impl ReceiverMapping {
             }
         }
         let Some(held) = self.lease.clone() else {
+            self.publish = false;
             self.lease = lease_driver::acquire(&link).await.ok();
+            self.publish = self.lease.is_some();
             return None;
         };
+        if Instant::now() < held.due_at {
+            return None;
+        }
         match lease_driver::renew(&held).await {
-            // Still held: same external address, and the gateway's new lifetime
-            // takes over the one we were counting down.
-            Ok(lease_driver::Renewal::Held(refreshed)) => {
+            // Still held (or the gateway moved the port): both are a lease this
+            // daemon may publish. A moved port is not given back -- the old one no
+            // longer exists on the gateway, and a zero-lifetime request is keyed
+            // on our internal port, which now maps to the lease we just adopted.
+            Ok(lease_driver::Renewal::Held(refreshed))
+            | Ok(lease_driver::Renewal::Moved(refreshed)) => {
                 self.lease = Some(refreshed);
+                self.publish = true;
             }
-            // The gateway moved this internal port to another external port. The
-            // old port no longer exists on the gateway, so there is nothing to
-            // give back -- and a zero-lifetime request is keyed on our internal
-            // port, which the gateway now maps to the NEW lease: sending it would
-            // delete the mapping we just adopted. Adopt it instead.
-            Ok(lease_driver::Renewal::Moved(moved)) => {
-                self.lease = Some(moved);
-            }
-            // A refusal, a malformed reply or a timeout all mean the same thing:
-            // this daemon cannot show it still holds the address. It stops being
-            // published and is given back, and the next round asks again.
-            Ok(lease_driver::Renewal::Refused(_)) | Err(_) => {
+            // The gateway said, in words, that it no longer holds this mapping.
+            // That is the one case where giving it back is both meaningful and
+            // ours to do.
+            Ok(lease_driver::Renewal::Refused(_)) => {
+                self.publish = false;
                 let fact = lease_driver::release(&held)
                     .await
                     .unwrap_or(ReleaseFact::ExpiryBound);
                 self.lease = None;
                 return Some(fact);
+            }
+            // No reply after retransmitting, or a malformed one: neither says the
+            // mapping is gone. Withdraw the candidate, keep the gateway entry, and
+            // ask again on the next tick -- sending a zero-lifetime request here
+            // would delete a mapping on the strength of one lost packet.
+            Ok(lease_driver::Renewal::Unreachable) | Err(_) => {
+                self.publish = false;
+                self.lease = Some(Lease {
+                    due_at: Instant::now() + lease_driver::renew_after(held.lifetime)
+                        .unwrap_or(std::time::Duration::from_secs(5)),
+                    ..held
+                });
             }
         }
         None
@@ -2085,8 +2121,18 @@ async fn renew_registration(
     loop {
         // Work first, then wait: the lease is settled on the link the machine
         // has now, and only an address still held on that link is published.
+        //
+        // Every await in here races the stop signal. A gateway call that hangs
+        // must not run out the shutdown budget: if it did, the task would be cut
+        // off mid-flight and the lease would stay on the gateway until it
+        // expired.
         if let Some(mapping) = &mut mapping {
-            if let Some(fact) = mapping.settle().await {
+            let settled = tokio::select! {
+                biased;
+                _ = &mut stop => break,
+                settled = mapping.settle() => settled,
+            };
+            if let Some(fact) = settled {
                 log::info!("iroh receiver mapping release={}", fact.label());
             }
         }
@@ -2108,17 +2154,12 @@ async fn renew_registration(
             renewal_budget(remaining)
         };
         let generation = registration_generation(&cfg, &mut sequence);
-        match register(
-            &directory,
-            &dial,
-            &cfg,
-            data.addr(),
-            mapped,
-            generation,
-            budget,
-        )
-        .await
-        {
+        let registered = tokio::select! {
+            biased;
+            _ = &mut stop => break,
+            result = register(&directory, &dial, &cfg, data.addr(), mapped, generation, budget) => result,
+        };
+        match registered {
             Ok(deadline) => {
                 if let Ok(mut when) = expires.lock() {
                     *when = deadline;
@@ -2133,26 +2174,20 @@ async fn renew_registration(
             _ = tokio::time::sleep(RENEW) => {},
         }
     }
-    // The withdrawal takes a number after every write that preceded it, so the
-    // directory refuses any of them that is still on the wire when this lands.
-    let generation = registration_generation(&cfg, &mut sequence);
-    let withdrew = register(
-        &directory,
-        &dial,
-        &cfg,
-        data.addr(),
-        None,
-        generation,
-        IO,
-    )
-    .await;
+    // Leave in an order that keeps the gateway entry honest: give the lease back
+    // first -- one packet, and the only thing that frees the mapping before it
+    // expires -- then withdraw the registration. Both stay inside whatever the
+    // caller's budget has left.
     if let Some(fact) = match &mut mapping {
         Some(mapping) => mapping.release().await,
         None => None,
     } {
         log::info!("iroh receiver mapping release={} exit", fact.label());
     }
-    if let Err(err) = withdrew {
+    // The withdrawal takes a number after every write that preceded it, so the
+    // directory refuses any of them that is still on the wire when this lands.
+    let generation = registration_generation(&cfg, &mut sequence);
+    if let Err(err) = register(&directory, &dial, &cfg, data.addr(), None, generation, IO).await {
         log::info!("iroh directory mapping withdrawal failed: {err}");
     }
 }
@@ -2481,10 +2516,28 @@ pub(crate) fn run_daemon(path: &Path) -> Result<()> {
             DIRECTORY_CONNECT,
         )
         .await?;
-        let mapping = cfg
-            .gateway_port_mapping
-            .then(|| ReceiverMapping::new(&data))
-            .flatten();
+        // Say which of the two "no mapping" states this is: an operator who turned
+        // the switch on and sees no candidate line has nothing else to go on.
+        let mapping = if cfg.gateway_port_mapping {
+            match ReceiverMapping::new(&data) {
+                Some(mapping) => {
+                    log::info!(
+                        "iroh receiver mapping enabled bind={} link={:?}",
+                        mapping.bind,
+                        mapping.link.map(|link| format!("{} via {}", link.source, link.gateway))
+                    );
+                    Some(mapping)
+                }
+                None => {
+                    log::info!(
+                        "iroh receiver mapping off: no non-loopback UDP socket to map (switch is on)"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let mapping_enabled = mapping.is_some();
         let shutdown = mapping_shutdown(mapping_enabled)?;
         tokio::pin!(shutdown);
@@ -2721,12 +2774,18 @@ pub(crate) fn run_daemon(path: &Path) -> Result<()> {
             if let Some(stop) = stop.take() {
                 let _ = stop.send(());
             }
+            // One budget whether a signal started this or the accept loop simply
+            // ended: a plain exit must not drop the renewal task on the floor and
+            // leave a mapping on the gateway for the rest of its lifetime.
             let left = stopped_at
                 .map(|at| at + SHUTDOWN_BUDGET)
-                .map(|deadline| deadline.saturating_duration_since(tokio::time::Instant::now()))
-                .unwrap_or_default();
+                .unwrap_or_else(|| tokio::time::Instant::now() + SHUTDOWN_BUDGET)
+                .saturating_duration_since(tokio::time::Instant::now());
             if timeout(left, renewal).await.is_err() {
-                log::info!("iroh receiver mapping release=deadline_exit");
+                // Say what actually happened: the task was cut off, nothing more.
+                // Whether the lease was given back is only ever reported by the
+                // `release=` line the task itself logs.
+                log::info!("iroh receiver mapping shutdown=cut_off");
             }
         }
         // Whatever ended the loop, the connections this daemon owned are closed
