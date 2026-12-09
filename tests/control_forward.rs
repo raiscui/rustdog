@@ -128,6 +128,10 @@ impl HttpServer {
             while !thread_stop.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((mut socket, _)) => {
+                        // macOS/BSD 会把监听 socket 的 O_NONBLOCK 继承给 accept 出来的
+                        // socket (Linux 不会); 不显式清掉, 这里 1 MiB 的 write_all 会
+                        // 在 327 KB 处报 EAGAIN (os error 35)。
+                        let _ = socket.set_nonblocking(false);
                         let body = thread_body.clone();
                         thread::spawn(move || serve_http(&mut socket, &body));
                     }
@@ -228,6 +232,7 @@ impl WebSocketEchoServer {
             while !thread_stop.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((socket, _)) => {
+                        let _ = socket.set_nonblocking(false);
                         thread::spawn(move || serve_websocket(socket));
                     }
                     Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
@@ -707,6 +712,7 @@ fn forward_should_not_tear_down_when_the_remote_half_closes_first() {
         // 那种连接读到 0 字节, 直接跳过。
         for socket in listener.incoming() {
             let Ok(mut socket) = socket else { return };
+            let _ = socket.set_nonblocking(false);
             let total = Arc::clone(&received_handle);
             thread::spawn(move || {
                 let mut first = [0_u8; 1024];
