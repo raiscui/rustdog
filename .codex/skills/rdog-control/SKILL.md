@@ -412,8 +412,8 @@ do not reset or restart a shared daemon to clear the snapshot.
    (Windows 用 `%USERPROFILE%\.rdog\auth.toml`), 或让控制端和被控端使用同一组凭据。
    控制端可用成对的 `RDOG_AUTH_USER` / `RDOG_AUTH_PASSWORD` 代替文件; 值必须与被控机正在
    使用的 `auth.toml` 一致。不要在聊天或日志里贴凭据。
-2. `rdog peers` 用 Zenoh 组播找路由器, 再查会话上的 daemon liveliness; 可重复的 `--entry-point`
-   直接查询指定路由器。如果组播不可用且不知道入口, 先试 `--broadcast`; 广播也不通时,
+2. `rdog peers` 用 Zenoh 组播找路由器, 再通过已认证的会话查 daemon liveliness; 可重复的
+   `--entry-point` 直接查询指定路由器。如果组播不可用且不知道入口, 先试 `--broadcast`; 广播也不通时,
    用 `--subnet <IPv4 CIDR>` 并行发送单播身份探测。两者使用 `[zenoh.discovery].probe_listen`
    的 UDP 端口, 不用组播, 也**不是** Zenoh 控制端口; 自定义了探测端口才加 `--port`。
    新 daemon 默认开启此应答器, 只暴露身份和监听入口, 不接受控制; 用
@@ -421,6 +421,8 @@ do not reset or restart a shared daemon to clear the snapshot.
    `--json` 返回按 `namespace` / `name` 排序的数组; `last_seen` 为本次本机观察的 Unix 秒。
    UDP 探测身份未经认证。`--probe` 只向显式提供的 `--entry-point` 发认证 `@ping` 测 RTT,
    不会自动登录广播或子网应答器。未发现时返回 `[]` 并退出 0; 这不是目标已停机的证明。
+   裸 `peers` 收到组播 Hello 但无法查询任何发现的路由器时, 会非零退出并报告连接错误;
+   `--broadcast` / `--subnet` 一个探测包都发不出去时, 也会非零退出。
 3. 通过可信配置或已知设备记录核对发现的 namespace、name 和入口, 再交给 `control` 或 `forward`。
    不要在组播已知不可用的网段上省略 `--entry-point`。如果回执出现 `Unable to connect` 或对端在握手时关连接,
    先核对监听、入口和凭据, 不要关闭认证来绕过。

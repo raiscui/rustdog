@@ -205,6 +205,8 @@ async fn query_endpoints(
 ) -> io::Result<()> {
     let mut endpoints = endpoints.into_iter();
     let mut pending = JoinSet::new();
+    let mut queried = false;
+    let mut scout_query_failure = None;
     loop {
         while pending.len() < MAX_IN_FLIGHT {
             let Some((endpoint, explicit)) = endpoints.next() else {
@@ -228,6 +230,7 @@ async fn query_endpoints(
         let (endpoint, explicit, result) = result.map_err(io::Error::other)?;
         match result {
             Ok(identities) => {
+                queried = true;
                 let address = parse_network_locator(&endpoint).map(|(_, address)| address.ip());
                 for identity in identities {
                     let peer = observe(peers, identity, address);
@@ -238,7 +241,18 @@ async fn query_endpoints(
                 }
             }
             Err(err) if explicit => eprintln!("Zenoh {endpoint}: {err}"),
-            Err(err) => log::debug!("Zenoh {endpoint}: {err}"),
+            Err(err) => {
+                log::debug!("Zenoh {endpoint}: {err}");
+                scout_query_failure.get_or_insert((endpoint, err));
+            }
+        }
+    }
+    if !queried {
+        if let Some((endpoint, err)) = scout_query_failure {
+            return Err(io::Error::new(
+                err.kind(),
+                format!("Zenoh 发现失败，未能查询任何组播发现的路由器 (例如 {endpoint}: {err})"),
+            ));
         }
     }
     Ok(())

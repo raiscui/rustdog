@@ -762,6 +762,68 @@ fn peers_should_return_empty_json_when_no_daemon_is_listening() {
     assert_eq!(output.stdout, b"[]\n");
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn peers_should_report_authentication_failure_for_a_scouted_router() {
+    let name = unique_name("scouted");
+    let env = [
+        ("RDOG_ZENOH__SCOUT_INTERFACES", "127.0.0.1"),
+        ("RDOG_ZENOH__UNIXPIPE__ENABLED", "false"),
+        ("RDOG_ZENOH__DISCOVERY__ENABLED", "false"),
+    ];
+    let (daemon, config, endpoint, buffer) =
+        start_zenoh_daemon_with_combined_output_and_env(&name, allocate_tcp_port(), &env);
+    let mut daemon = ChildGuard::new(daemon);
+    let peers = |credentials| {
+        let mut command = Command::new(rdog_binary_path());
+        command
+            .env("HOME", test_isolated_home())
+            .envs(env)
+            .env_remove("RDOG_AUTH_USER")
+            .env_remove("RDOG_AUTH_PASSWORD")
+            .args(["peers", "--json"]);
+        if let Some((user, password)) = credentials {
+            command
+                .env("RDOG_AUTH_USER", user)
+                .env("RDOG_AUTH_PASSWORD", password);
+        }
+        command.output().expect("rdog peers should run")
+    };
+
+    let ready = wait_until_output_contains(
+        &mut daemon,
+        &buffer,
+        "zenoh router daemon ready",
+        Duration::from_secs(8),
+    );
+    if let Err(err) = ready {
+        let _ = fs::remove_file(config);
+        panic!("scouting fixture should be ready: {err}");
+    }
+    let authenticated = peers(None);
+    let rejected = peers(Some(("wrong-user", "wrong-test-password")));
+    daemon.stop();
+    let _ = fs::remove_file(config);
+
+    assert!(authenticated.status.success(), "{authenticated:?}");
+    let rows: Vec<serde_json::Value> = serde_json::from_slice(&authenticated.stdout).unwrap();
+    assert!(
+        rows.iter().any(|row| {
+            row["namespace"] == "lab"
+                && row["name"] == name
+                && row["entry_points"] == serde_json::json!([endpoint])
+        }),
+        "{authenticated:?}"
+    );
+    assert!(!rejected.status.success(), "{rejected:?}");
+    assert!(rejected.stdout.is_empty(), "{rejected:?}");
+    let error = String::from_utf8_lossy(&rejected.stderr);
+    assert!(
+        error.contains(&endpoint) && error.contains("RDOG_AUTH_USER"),
+        "{error}"
+    );
+}
+
 #[test]
 fn peers_should_discover_identity_without_credentials_by_subnet() {
     let subnet_name = unique_name("subnet");

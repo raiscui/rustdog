@@ -139,16 +139,26 @@ fn probe_targets(
     request[..MAGIC.len()].copy_from_slice(MAGIC);
     request[MAGIC.len()..HEADER_LEN].copy_from_slice(&rand::random::<[u8; 16]>());
     let mut sent = HashSet::new();
+    let mut send_failure = None;
     for target in targets {
         match send(&socket, &request, (target, port)) {
             Ok(_) => {
                 sent.insert(target);
             }
-            Err(err) => log::debug!("Zenoh LAN discovery {target}:{port}: {err}"),
+            Err(err) => {
+                log::debug!("Zenoh LAN discovery {target}:{port}: {err}");
+                send_failure.get_or_insert((target, err));
+            }
         }
     }
     if sent.is_empty() {
-        return Ok(Vec::new());
+        return match send_failure {
+            Some((target, err)) => Err(io::Error::new(
+                err.kind(),
+                format!("Zenoh LAN discovery: 向 {target}:{port} 发送探测失败: {err}"),
+            )),
+            None => Ok(Vec::new()),
+        };
     }
 
     let deadline = Instant::now()
@@ -262,10 +272,27 @@ mod tests {
             assert_eq!(peers[0].0, Ipv4Addr::LOCALHOST);
             assert_eq!(peers[0].1.name, "fixture.test");
         }
-        assert!(probe_targets([unreachable], port, true, |_, _, _| {
-            Err(ErrorKind::HostUnreachable.into())
-        })
-        .unwrap()
-        .is_empty());
+    }
+
+    #[test]
+    fn subnet_and_broadcast_distinguish_no_reply_from_total_send_failure() {
+        let quiet = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = quiet.local_addr().unwrap().port();
+        for broadcast in [false, true] {
+            let targets = [Ipv4Addr::LOCALHOST];
+            let peers = probe_targets(targets, port, broadcast, |socket, request, target| {
+                socket.send_to(request, target)
+            })
+            .unwrap();
+            assert!(peers.is_empty(), "broadcast={broadcast}");
+            let result = probe_targets(targets, port, broadcast, |_, _, _| {
+                Err(ErrorKind::HostUnreachable.into())
+            });
+            assert_eq!(
+                result.err().map(|err| err.kind()),
+                Some(ErrorKind::HostUnreachable),
+                "broadcast={broadcast}"
+            );
+        }
     }
 }
