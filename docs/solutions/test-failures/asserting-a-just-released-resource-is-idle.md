@@ -1,0 +1,102 @@
+---
+title: 断言「刚释放的资源此刻空闲」是竞态断言 — 端口/路径/PID 都不再受你控制
+date: 2026-12-10
+last_updated: 2026-12-10
+module: tests
+component: test_ports / control_forward e2e
+problem_type: test_failure
+severity: medium
+status: active
+tags:
+  - testing
+  - race
+  - port-allocation
+  - flake
+  - assertion
+  - resource-ownership
+verified_by:
+  - "RAI-1530: main 8b20c35 / 9633540 / a9b7f95 上 `forward_should_carry_http_both_ways` 偶发红, 基线约 1/30 轮; 失败断言是 `assert!(!is_listening(listen_port))`"
+  - "修法落地后 main 同款夹具: 整套连跑 40 轮 0 失败 + 冷启 (每轮 cargo clean -p rustdog) 5 轮 0 失败"
+related_solutions:
+  - docs/solutions/best-practices/parallel-test-global-state-single-lock.md
+  - docs/solutions/test-failures/tty-term-dumb-environment-deterministic-failure.md
+root_cause: "allocate_tcp_port 用 bind 探针拿号后立刻 drop socket, 号已回到内核可分配池; 之后任何进程/线程都可能占它, 此时断言「这个号空闲」等于赌两次事件之间的时序"
+resolution_type: "断言可观测的事实而不是资源状态: 只断「此刻没人应答」, 且被占时换号重试 (有界); 需要独占就由测试自己全程持有该资源, 不要把「释放后回来抢」当成断言对象"
+---
+
+# 断言「刚释放的资源此刻空闲」是竞态断言
+
+## Problem
+
+`tests/control_forward.rs` 的反向对照要证明「转发建立之前, 这个本地端口不可达」, 写成了:
+
+```rust
+let listen_port = allocate_tcp_port();
+assert!(!is_listening(listen_port), "listen port {listen_port} should be free before the forward starts");
+```
+
+`allocate_tcp_port` 的实现是**bind 探针**: 绑定 `127.0.0.1:port` 成功后立刻 drop 监听 socket, 再把号返回。
+所以 `is_listening` 执行时, 这个号**早已回到内核的可分配池**——本进程的其它线程、别的测试二进制、
+机器上任何进程都可能在这两步之间把它拿走。红的时候失败信息是这句"端口应该空闲", 而产品根本没有错。
+
+指纹: 整套跑时偶发 (实测约 1/30 轮), 单跑该用例几乎不红, 重跑即过; 报错内容是**前置条件**不是行为结论。
+RAI-1530 前两轮把它误判成「冷启首轮就绪超 5s」, 冷启 5 轮全绿也没能证实 —— 因为断言错的不是时延。
+
+## 为什么这是竞态断言, 不是产品缺陷
+
+- 分配器返回的是**号码**, 不是**所有权**。从 drop 的那一刻起, 断言的对象就不再受测试控制。
+- 同一个形态的其它载体还有: 临时目录路径 ("这个路径此刻不存在")、PID ("这个 pid 已经不被占用")、
+  文件句柄/socket 的 fd 号、以及任何"用完就关"的东西。
+- 它与「共享状态要加锁」不是同一类问题: 锁能串行化**你的**访问, 但拦不住**别人**在你释放之后来抢。
+
+## 正确修法
+
+1. **只断言可观测的事实**。反向对照真正要的是「此刻连上去没人应答」, 不是「号空闲」:
+   探测一次 connect, 失败即成立。
+2. **被占就换号重试, 有界**。有人应答说明这个号被别人抢走了 —— 那是环境噪音, 不是被测行为。
+   换一个新的号再试 (本仓实现: 5 次), 五次都被人抢走才 panic, panic 里带端口号与每次 connect 的实际结果。
+3. **需要独占就自己全程持有**。若断言的对象必须由一个资源代表 (例如"这个路径在启动前不存在"),
+   就由测试先创建/持有它, 断言改成对**自己的**那个实例下结论, 不要"create 再 remove 再断言不存在"。
+
+`forward_should_carry_http_both_ways` 走的是第 1+2 条: 这个号稍后要由 forward 客户端 bind,
+测试没法全程持有它, 所以把"空闲"换成"没人应答 + 被占换号", 判定收敛到 helper 的最后一次探测里
+(不要再补一次 connect 断言, 那只是又开一个新窗口)。
+
+```rust
+fn allocate_quiet_listen_port() -> u16 {
+    const ATTEMPTS: usize = 5;
+    for attempt in 1..=ATTEMPTS {
+        let port = allocate_tcp_port();
+        match probe_connect(port) {
+            Err(_) => return port,          // 没人应答: 反向对照成立
+            Ok(()) => { /* 有人抢到这个号: 换一个 */ }
+        }
+    }
+    panic!("连续 {ATTEMPTS} 次分配到的端口在转发建立前就有人应答");
+}
+```
+
+## 可复用判据
+
+1. 断言里出现「空闲 / 不存在 / 没被占用」这类**否定式状态**时, 先问: 我此刻还拥有这个资源吗?
+   不拥有 → 这条断言在赌时序, 改成断言可观测结果, 或自己持有资源。
+2. 这种红的信息永远是"前置条件不满足", 而产品的行为断言不会这么说 —— 看到失败信息描述前置条件,
+   先怀疑夹具而不是被测对象。
+3. 重试必须**有界**且把每次尝试的原因写进 panic; 无界重试会把真缺陷转成偶发。
+4. 别用「把预算加大」来治它: 竞态断言的失败概率与预算无关 (RAI-1530 第一轮就是这么误判的)。
+
+## Verification
+
+- 修前: `main` `8b20c35` / `9633540` / `a9b7f95` 上该用例偶发红, 基线约 1/30 轮。
+- 修后 (同款夹具, RAI-1530): 整套连跑 **40 轮 0 失败**, 冷启 (每轮 `cargo clean -p rustdog` 后立刻整套跑)
+  **5 轮 0 失败**; 每轮 16 passed / 0 failed。
+- 全仓检索同一形态: 只有这一处是"断言端口空闲"; 其它 `free_tcp_port()` helper 是 bind 后立刻**自己使用**
+  该号 (窗口更窄, 但仍属同一类赌时序, 未在本票改动)。
+
+## 与相邻纪律的关系
+
+- [`parallel-test-global-state-single-lock`](../best-practices/parallel-test-global-state-single-lock.md):
+  那条讲**进程内共享状态** (env / tracing subscriber / singleton store) 要串行化; 本条讲**释放后不再归你**
+  的资源 —— 加锁解决不了, 只能改成观测式断言或自己持有。两条都要遵守, 不要相互替代。
+- [`tty-term-dumb-environment-deterministic-failure`](./tty-term-dumb-environment-deterministic-failure.md):
+  那条讲"环境决定性的确定性失败"; 本条是"真竞态", 指纹相反 (重跑会翻)。

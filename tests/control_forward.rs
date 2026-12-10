@@ -187,12 +187,40 @@ fn run_forward_expecting_exit(daemon_port: u16, remote: &str, flags: &[&str]) ->
     )
 }
 
-fn is_listening(port: u16) -> bool {
+fn probe_connect(port: u16) -> std::io::Result<()> {
     TcpStream::connect_timeout(
         &format!("127.0.0.1:{port}").parse().expect("addr"),
         Duration::from_millis(200),
     )
-    .is_ok()
+    .map(|_| ())
+}
+
+fn is_listening(port: u16) -> bool {
+    probe_connect(port).is_ok()
+}
+
+/// 反向对照要的本地端口: 「转发还没建立时, 这个号上没人应答」。
+///
+/// 这条**不能**写成「这个端口此刻空闲」。`allocate_tcp_port` 的 bind 探针拿到号就 drop 了
+/// socket, 号已经回到内核可分配池 —— 从那一刻到断言之间, 任何进程都可能占它, 断言空闲
+/// 等于赌时序 (`main` `a9b7f95` 上 `forward_should_carry_http_both_ways` 的偶发红就是这个,
+/// RAI-1530)。也没法「整个用例期间自己持有它」: 这个号稍后要由 forward 客户端 bind。
+///
+/// 所以只断言能观测到的那件事: 探测「没人应答」; 万一有人应答 (说明这个号被别人占了),
+/// 换号重试 —— 有界, 且不把别人的占用算成本用例的失败。探测结果写进 panic 消息。
+fn allocate_quiet_listen_port() -> u16 {
+    const ATTEMPTS: usize = 5;
+    let mut last = String::new();
+    for attempt in 1..=ATTEMPTS {
+        let port = allocate_tcp_port();
+        match probe_connect(port) {
+            // 没人应答 = 反向对照成立, 就用这个号。
+            Err(err) if !matches!(err.kind(), std::io::ErrorKind::Interrupted) => return port,
+            Ok(()) => last = format!("attempt {attempt}: 127.0.0.1:{port} 已有服务应答 (connect ok)"),
+            Err(err) => last = format!("attempt {attempt}: 127.0.0.1:{port} 探测被中断: {err}"),
+        }
+    }
+    panic!("连续 {ATTEMPTS} 次分配到的端口在转发建立前就有人在应答, 最后一次: {last}");
 }
 
 fn wait_until<F: FnMut() -> bool>(timeout: Duration, mut check: F) -> bool {
@@ -660,12 +688,9 @@ fn forward_should_carry_http_both_ways() {
     let mut daemon = ChildGuard::new(spawn_control_daemon(daemon_port));
     assert_daemon_ready(daemon_port);
 
-    let listen_port = allocate_tcp_port();
-    // ② 反向对照: 转发还没建立时, 这个端口必须没人 listen。
-    assert!(
-        !is_listening(listen_port),
-        "listen port {listen_port} should be free before the forward starts"
-    );
+    // ② 反向对照: 转发还没建立时, 这个号上没人应答。判定在 helper 的最后一次探测里完成
+    // (有人应答就换号重试) —— 这里再断一次只是又开一个新的竞态窗口, 不做。
+    let listen_port = allocate_quiet_listen_port();
 
     let (mut forward, receipt) =
         spawn_forward(daemon_port, &format!("127.0.0.1:{}", server.port), listen_port, &[]);
