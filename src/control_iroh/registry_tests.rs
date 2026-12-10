@@ -74,6 +74,94 @@ fn ip(addr: &str) -> TransportAddr {
 }
 
 #[test]
+fn directory_list_includes_every_live_registration() {
+    let owner = endpoint_id(2);
+    let mut registry = registry(owner);
+    registry.owners.insert("lab/second".into(), endpoint_id(3));
+    registry.owners.insert("lab/offline".into(), endpoint_id(4));
+    registry.owners.insert("lab/expired".into(), endpoint_id(5));
+    assert!(matches!(
+        register_at(
+            &mut registry,
+            owner,
+            7,
+            vec![ip("10.42.0.2:7000"), TransportAddr::Relay(relay_url())],
+        ),
+        DirectoryReply::Registered
+    ));
+    for (name, generation, expires) in [
+        ("lab/second", None, false),
+        ("lab/expired", Some(8), true),
+    ] {
+        let peer = registry.owners[name];
+        assert!(matches!(
+            registry.request(
+                peer,
+                DirectoryRequest::Register {
+                    name: name.into(),
+                    addr: EndpointAddr::from_parts(
+                        peer,
+                        [
+                            ip("10.42.0.3:7000"),
+                            ip("10.43.0.3:7000"),
+                            TransportAddr::Relay(relay_url()),
+                        ],
+                    ),
+                    generation,
+                },
+            ),
+            DirectoryReply::Registered
+        ));
+        if expires {
+            registry.leases.get_mut(name).unwrap().1 = Instant::now();
+        }
+    }
+    let reply = registry.request(endpoint_id(9), DirectoryRequest::List);
+    let wire = serde_json::to_value(&reply).unwrap();
+    assert_eq!(wire["status"], "list");
+    let DirectoryReply::List { entries } = reply else {
+        panic!("authorized directory list");
+    };
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].name, "lab/daemon");
+    assert_eq!(entries[0].endpoint_id, owner);
+    assert_eq!(entries[0].relay, relay_url());
+    assert_eq!(
+        entries[0].candidates,
+        ["10.42.0.2:7000".parse::<SocketAddr>().unwrap()]
+    );
+    assert_eq!(entries[0].generation, Some(7));
+    assert_eq!(entries[1].name, "lab/second");
+    assert_eq!(entries[1].endpoint_id, endpoint_id(3));
+    assert_eq!(entries[1].candidates.len(), 2);
+    assert!(wire["entries"][1]["generation"].is_null());
+    assert!(entries
+        .iter()
+        .all(|entry| (1..=LEASE.as_millis() as u64).contains(&entry.lease_remaining_ms)));
+}
+
+#[test]
+fn directory_list_requires_lookup_permission_even_for_a_registration_owner() {
+    let owner = endpoint_id(2);
+    let mut registry = registry(owner);
+    let wire = serde_json::json!({"op": "list"});
+    let request = serde_json::from_value(wire).unwrap();
+    assert!(matches!(
+        registry.request(owner, request),
+        DirectoryReply::Rejected { reason } if reason == "iroh_lookup_denied"
+    ));
+}
+
+#[test]
+fn directory_list_returns_an_empty_array_without_live_registrations() {
+    let reply = registry(endpoint_id(2)).request(endpoint_id(9), DirectoryRequest::List);
+    assert_eq!(
+        serde_json::to_value(reply).unwrap(),
+        serde_json::json!({"status": "list", "entries": []})
+    );
+}
+
+#[test]
 fn a_registration_carries_every_interface_the_daemon_binds() {
     let owner = endpoint_id(2);
     let mut registry = registry(owner);

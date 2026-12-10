@@ -41,15 +41,23 @@ async fn exchange<T: Serialize + DeserializeOwned, U: Serialize + DeserializeOwn
         let conn = client.connect(addr, TEST_ALPN).await.unwrap();
         assert_eq!(conn.remote_id(), target.id());
         let (mut send, mut recv) = conn.open_bi().await.unwrap();
-        super::frame_put(&mut send, request).await.unwrap();
-        super::frame_get(&mut recv).await.unwrap()
+        super::frame_put(&mut send, request, super::MAX_DIRECTORY)
+            .await
+            .unwrap();
+        super::frame_get(&mut recv, super::MAX_DIRECTORY)
+            .await
+            .unwrap()
     };
     let inbound = async {
         let conn = target.accept().await.unwrap().await.unwrap();
         let (mut send, mut recv) = conn.accept_bi().await.unwrap();
-        let request = super::frame_get(&mut recv).await.unwrap();
+        let request = super::frame_get(&mut recv, super::MAX_DIRECTORY)
+            .await
+            .unwrap();
         let response = accept(conn.remote_id(), request);
-        super::frame_put(&mut send, &response).await.unwrap();
+        super::frame_put(&mut send, &response, super::MAX_DIRECTORY)
+            .await
+            .unwrap();
         send.stopped().await.unwrap();
     };
     timeout(super::CONNECT, async { tokio::join!(outbound, inbound).0 })

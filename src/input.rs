@@ -254,6 +254,7 @@ pub enum Command {
     },
 
     /// List reachable Rustdog daemons.
+    #[clap(group(clap::ArgGroup::new("peers_probe_target").args(["entry_point", "directory"])))]
     Peers {
         /// Query this Zenoh router directly (repeatable).
         #[clap(long = "entry-point")]
@@ -271,8 +272,16 @@ pub enum Command {
         #[clap(long, value_parser = clap::value_parser!(u16).range(1..))]
         port: Option<u16>,
 
-        /// Send an authenticated @ping over explicit --entry-point routes and report RTT.
-        #[clap(long, requires = "entry_point")]
+        /// Directory URL from the iroh profile (HTTPS relay or iroh://IP:PORT).
+        #[clap(long, requires = "iroh_config", conflicts_with_all = ["subnet", "broadcast", "port"])]
+        directory: Option<String>,
+
+        /// iroh client profile with the directory identity and reader key.
+        #[clap(long, requires = "directory")]
+        iroh_config: Option<PathBuf>,
+
+        /// Ping peers from --directory or explicit --entry-point routes and report RTT.
+        #[clap(long, requires = "peers_probe_target")]
         probe: bool,
 
         /// Print a JSON array instead of a text list.

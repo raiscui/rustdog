@@ -42,6 +42,9 @@ use crate::{
 
 pub(crate) mod admission;
 
+mod peers;
+pub(crate) use peers::run_peers;
+
 #[cfg(test)]
 mod mapping_tests;
 
@@ -166,6 +169,7 @@ const DIRECTORY_CONNECT: Duration = Duration::from_secs(8);
 const LEASE: Duration = Duration::from_secs(15);
 const RENEW: Duration = Duration::from_secs(5);
 const MAX_DIRECTORY: usize = 2048;
+const MAX_DIRECTORY_LIST: usize = 4 * 1024 * 1024;
 const MAX_SESSIONS: usize = 16;
 const MAX_DIRECT_PROBES: usize = 4;
 const DENIED: &str = "iroh_target_denied";
@@ -383,6 +387,16 @@ impl ClientConfig {
     fn check_frame_budget(&self) -> Result<()> {
         frame_budget(self.frame_timeout_ms).map(|_| ())
     }
+
+    fn ping_direct_budget(&self) -> Result<Duration> {
+        self.check_frame_budget()?;
+        let direct_budget = self.direct_connect_budget()?;
+        let path = self.path()?;
+        if self.probe_direct_via_relay && (!self.routable || path != Route::Direct) {
+            return Err("iroh probe_direct_via_relay requires routable mode and path=direct".into());
+        }
+        Ok(direct_budget)
+    }
 }
 
 #[derive(Deserialize, Clone, Copy, PartialEq, Eq)]
@@ -420,6 +434,16 @@ enum DirectoryRequest {
         generation: Option<u64>,
     },
     Lookup { name: String },
+    List,
+}
+
+impl DirectoryRequest {
+    fn reply_limit(&self) -> usize {
+        match self {
+            Self::List => MAX_DIRECTORY_LIST,
+            _ => MAX_DIRECTORY,
+        }
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -427,7 +451,19 @@ enum DirectoryRequest {
 enum DirectoryReply {
     Registered,
     Found { addr: EndpointAddr },
+    List { entries: Vec<DirectoryEntry> },
     Rejected { reason: String },
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct DirectoryEntry {
+    name: String,
+    endpoint_id: EndpointId,
+    relay: RelayUrl,
+    candidates: Vec<SocketAddr>,
+    generation: Option<u64>,
+    lease_remaining_ms: u64,
 }
 
 fn profile<T: DeserializeOwned>(path: &Path) -> Result<T> {
@@ -1847,14 +1883,14 @@ async fn directory_endpoint(
     endpoint_on(key, bind, &[DIRECTORY_ALPN], transport, routable).await
 }
 
-async fn frame_get<T: DeserializeOwned>(read: &mut RecvStream) -> Result<T> {
-    let bytes = timeout(IO, read.read_to_end(MAX_DIRECTORY)).await??;
+async fn frame_get<T: DeserializeOwned>(read: &mut RecvStream, limit: usize) -> Result<T> {
+    let bytes = timeout(IO, read.read_to_end(limit)).await??;
     Ok(serde_json::from_slice(&bytes)?)
 }
 
-async fn frame_put<T: Serialize>(write: &mut SendStream, value: &T) -> Result<()> {
+async fn frame_put<T: Serialize>(write: &mut SendStream, value: &T, limit: usize) -> Result<()> {
     let buf = serde_json::to_vec(value)?;
-    if buf.len() > MAX_DIRECTORY {
+    if buf.len() > limit {
         return Err("iroh directory frame too large".into());
     }
     timeout(IO, write.write_all(&buf)).await??;
@@ -1887,8 +1923,8 @@ async fn directory_call(
     let call = async {
         let conn = timeout(budget, ep.connect(dial.addr.clone(), DIRECTORY_ALPN)).await??;
         let (mut send, mut read) = timeout(IO, conn.open_bi()).await??;
-        frame_put(&mut send, &request).await?;
-        let reply = frame_get(&mut read).await?;
+        frame_put(&mut send, &request, MAX_DIRECTORY).await?;
+        let reply = frame_get(&mut read, request.reply_limit()).await?;
         // The lane logs `iroh_path=` for its own dial; the directory hop reports
         // what carried it too — but only once the reply is in hand, because a path
         // printed ahead of the result would leave a `relay` reading behind for a
@@ -1941,6 +1977,13 @@ impl Registry {
         let reject = |reason: &str| DirectoryReply::Rejected {
             reason: reason.into(),
         };
+        if matches!(
+            request,
+            DirectoryRequest::Lookup { .. } | DirectoryRequest::List
+        ) && !self.readers.contains(&peer)
+        {
+            return reject("iroh_lookup_denied");
+        }
         match request {
             DirectoryRequest::Register {
                 name,
@@ -1997,15 +2040,30 @@ impl Registry {
                 DirectoryReply::Registered
             }
             DirectoryRequest::Lookup { name } => {
-                if !self.readers.contains(&peer) {
-                    return reject("iroh_lookup_denied");
-                }
                 match self.leases.get(&name) {
                     Some((addr, expires)) if *expires > Instant::now() => {
                         DirectoryReply::Found { addr: addr.clone() }
                     }
                     _ => reject("iroh_target_not_registered"),
                 }
+            }
+            DirectoryRequest::List => {
+                let now = Instant::now();
+                let mut entries: Vec<_> = self
+                    .leases
+                    .iter()
+                    .filter(|(_, (_, expires))| *expires > now)
+                    .map(|(name, (addr, expires))| DirectoryEntry {
+                        name: name.clone(),
+                        endpoint_id: addr.id,
+                        relay: self.relay.clone(),
+                        candidates: addr.ip_addrs().copied().collect(),
+                        generation: self.generations.get(name).copied(),
+                        lease_remaining_ms: (*expires - now).as_millis() as u64,
+                    })
+                    .collect();
+                entries.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+                DirectoryReply::List { entries }
             }
         }
     }
@@ -2110,9 +2168,10 @@ pub(crate) fn run_rendezvous(path: &Path) -> Result<()> {
                         let outcome = async {
                             let conn = timeout(IO, incoming).await??;
                             let (mut send, mut read) = timeout(IO, conn.accept_bi()).await??;
-                            let request = frame_get(&mut read).await?;
+                            let request: DirectoryRequest = frame_get(&mut read, MAX_DIRECTORY).await?;
+                            let limit = request.reply_limit();
                             let reply = registry.lock().map_err(|_| "iroh directory lock failed")?.request(conn.remote_id(), request);
-                            frame_put(&mut send, &reply).await?;
+                            frame_put(&mut send, &reply, limit).await?;
                             timeout(IO, send.stopped()).await??;
                             Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
                         }.await;
@@ -3150,12 +3209,7 @@ pub(crate) fn run_control(path: &Path, name: &str, line: &str) -> Result<()> {
         return Err("iroh target must be NAMESPACE/NAME".into());
     }
     let cfg: ClientConfig = profile(path)?;
-    cfg.check_frame_budget()?;
-    let direct_budget = cfg.direct_connect_budget()?;
-    cfg.path()?;
-    if cfg.probe_direct_via_relay && (!cfg.routable || cfg.path()? != Route::Direct) {
-        return Err("iroh probe_direct_via_relay requires routable mode and path=direct".into());
-    }
+    let direct_budget = cfg.ping_direct_budget()?;
     let key = identity(&cfg.key_file)?;
     let bind = bind_addr(cfg.bind, cfg.routable)?;
     runtime()?.block_on(async {
@@ -3170,6 +3224,7 @@ pub(crate) fn run_control(path: &Path, name: &str, line: &str) -> Result<()> {
                 direct_budget,
                 line,
                 request.request_id,
+                |reply| println!("{}", reply.line),
             )
             .await?;
             return Ok(());
@@ -3178,10 +3233,16 @@ pub(crate) fn run_control(path: &Path, name: &str, line: &str) -> Result<()> {
             connect_with_path(&key, Some(bind), &addr, &cfg, direct_budget, false).await?;
         log::info!("iroh_path={}", actual.label());
         let reply = exchange_ping(&conn, &cfg, line, request.request_id).await;
-        publish_ping_and_close(data, reply, |reply| println!("{reply}"))
+        publish_ping_and_close(data, reply, |reply| println!("{}", reply.line))
             .await
             .map(|_| ())
     })
+}
+
+struct PingReply {
+    line: String,
+    path: Option<Route>,
+    rtt: Duration,
 }
 
 async fn exchange_ping(
@@ -3189,7 +3250,8 @@ async fn exchange_ping(
     cfg: &ClientConfig,
     line: &str,
     request_id: Option<u64>,
-) -> Result<String> {
+) -> Result<PingReply> {
+    let started = Instant::now();
     let reply = match timeout(IO, conn.open_bi()).await {
         Ok(Ok((send, read))) => {
             let mut transport =
@@ -3206,6 +3268,8 @@ async fn exchange_ping(
         Ok(Err(err)) => Err(io::Error::other(err)),
         Err(err) => Err(io::Error::other(err)),
     };
+    let rtt = started.elapsed();
+    let path = route(conn, cfg.routable).ok();
     if denied_close(conn).await {
         return Err(DENIED.into());
     }
@@ -3226,7 +3290,11 @@ async fn exchange_ping(
     if value["pong"].as_bool() != Some(true) {
         return Err("invalid iroh pong".into());
     }
-    Ok(reply)
+    Ok(PingReply {
+        line: reply,
+        path,
+        rtt,
+    })
 }
 
 async fn publish_ping_and_close<T>(
@@ -4566,7 +4634,8 @@ async fn direct_ping_probe(
     budget: Duration,
     line: &str,
     request_id: Option<u64>,
-) -> Result<(String, Option<BulkPrewarmTuple>)> {
+    publish: impl FnOnce(&PingReply),
+) -> Result<(PingReply, Option<BulkPrewarmTuple>)> {
     if !addr.relay_urls().any(|url| *url == cfg.relay.url) {
         return Err("iroh directory has no configured relay candidate".into());
     }
@@ -4603,7 +4672,7 @@ async fn direct_ping_probe(
     };
     let outcome = with_probe_reverse(probe, accept_direct_probe_reverse(&data, addr.id)).await;
     if cfg.probe_direct_via_relay {
-        return publish_ping_and_close(data, outcome, |(reply, _)| println!("{reply}")).await;
+        return publish_ping_and_close(data, outcome, |(reply, _)| publish(reply)).await;
     }
     close_direct_probe(data, addr.id).await;
     outcome
@@ -5288,6 +5357,31 @@ async fn lookup_peer(
     existing: Option<&RelayClientLock>,
 ) -> Result<EndpointAddr> {
     let dial = cfg.directory.dial(cfg.routable)?;
+    let lookup = query_directory(
+        cfg,
+        key,
+        bind,
+        &dial,
+        DirectoryRequest::Lookup {
+            name: name.to_owned(),
+        },
+        existing,
+    )
+    .await?;
+    let DirectoryReply::Found { addr } = lookup else {
+        return Err("iroh directory did not find the target".into());
+    };
+    Ok(addr)
+}
+
+async fn query_directory(
+    cfg: &ClientConfig,
+    key: &SecretKey,
+    bind: SocketAddr,
+    dial: &DirectoryDial,
+    request: DirectoryRequest,
+    existing: Option<&RelayClientLock>,
+) -> Result<DirectoryReply> {
     let _lock = dial
         .relay
         .as_ref()
@@ -5296,21 +5390,16 @@ async fn lookup_peer(
         .transpose()?;
     let directory =
         directory_endpoint(key.clone(), Some(bind), dial.relay.as_ref(), cfg.routable).await?;
-    let lookup = directory_call(
+    let reply = directory_call(
         &directory,
-        &dial,
-        DirectoryRequest::Lookup {
-            name: name.to_owned(),
-        },
+        dial,
+        request,
         cfg.routable,
         DIRECTORY_CONNECT,
     )
     .await;
     directory.close().await;
-    let DirectoryReply::Found { addr } = lookup? else {
-        return Err("iroh directory did not find the target".into());
-    };
-    Ok(addr)
+    reply
 }
 
 /// 已经知道对端地址之后的那一段: 连接、准入握手、租约续期、跑 body、关连接。
@@ -5358,12 +5447,18 @@ where
             hold: probe_hold,
             probe_lock,
         } = if cfg.bulk_prewarm {
-            let (_, tuple) =
-                direct_ping_probe(key.clone(), bind, &addr, &cfg, direct_budget, "@ping", None)
-                    .await
-                    .map_err(|err| {
-                        BulkPrewarmError(BULK_PREWARM_TUPLE_UNAVAILABLE, err.to_string())
-                    })?;
+            let (_, tuple) = direct_ping_probe(
+                key.clone(),
+                bind,
+                &addr,
+                &cfg,
+                direct_budget,
+                "@ping",
+                None,
+                |_| {},
+            )
+            .await
+            .map_err(|err| BulkPrewarmError(BULK_PREWARM_TUPLE_UNAVAILABLE, err.to_string()))?;
             let tuple = tuple.ok_or_else(|| {
                 BulkPrewarmError(
                     BULK_PREWARM_TUPLE_UNAVAILABLE,
