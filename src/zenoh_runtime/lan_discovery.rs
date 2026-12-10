@@ -40,6 +40,15 @@ impl Responder {
         name: &str,
         zenoh_listen: &[String],
     ) -> io::Result<Self> {
+        Self::start_with_socket(UdpSocket::bind(listen)?, namespace, name, zenoh_listen)
+    }
+
+    fn start_with_socket(
+        socket: UdpSocket,
+        namespace: &str,
+        name: &str,
+        zenoh_listen: &[String],
+    ) -> io::Result<Self> {
         let mut endpoints = zenoh_listen
             .iter()
             .filter_map(|endpoint| {
@@ -62,7 +71,6 @@ impl Responder {
                 "Zenoh LAN discovery identity exceeds packet limit",
             ));
         }
-        let socket = UdpSocket::bind(listen)?;
         socket.set_read_timeout(Some(STOP_POLL))?;
 
         let stop = Arc::new(AtomicBool::new(false));
@@ -109,14 +117,22 @@ pub(super) fn probe(
     port: u16,
     broadcast: bool,
 ) -> io::Result<Vec<(Ipv4Addr, Identity)>> {
+    probe_targets(targets, port, broadcast.then_some(Ipv4Addr::BROADCAST))
+}
+
+fn probe_targets(
+    targets: impl IntoIterator<Item = Ipv4Addr>,
+    port: u16,
+    broadcast_destination: Option<Ipv4Addr>,
+) -> io::Result<Vec<(Ipv4Addr, Identity)>> {
     let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
-    socket.set_broadcast(broadcast)?;
+    socket.set_broadcast(broadcast_destination.is_some())?;
     let mut request = [0; PACKET_BYTES];
     request[..MAGIC.len()].copy_from_slice(MAGIC);
     request[MAGIC.len()..HEADER_LEN].copy_from_slice(&rand::random::<[u8; 16]>());
     let mut sent = HashSet::new();
-    if broadcast {
-        socket.send_to(&request, (Ipv4Addr::BROADCAST, port))?;
+    if let Some(destination) = broadcast_destination {
+        socket.send_to(&request, (destination, port))?;
     } else {
         for target in targets {
             match socket.send_to(&request, (target, port)) {
@@ -132,7 +148,7 @@ pub(super) fn probe(
     }
 
     let deadline = Instant::now()
-        + if broadcast {
+        + if broadcast_destination.is_some() {
             BROADCAST_WINDOW
         } else {
             SUBNET_WINDOW
@@ -146,7 +162,7 @@ pub(super) fn probe(
                 if (HEADER_LEN..=PACKET_BYTES).contains(&len)
                     && packet[..HEADER_LEN] == request[..HEADER_LEN]
                     && source.port() == port
-                    && (broadcast || sent.contains(source.ip())) =>
+                    && (broadcast_destination.is_some() || sent.contains(source.ip())) =>
             {
                 if let Ok(identity) = serde_json::from_slice(&packet[HEADER_LEN..len]) {
                     peers.push((*source.ip(), identity));
@@ -178,4 +194,32 @@ fn retry_receive(err: &io::Error) -> bool {
         err.kind(),
         ErrorKind::Interrupted | ErrorKind::ConnectionReset
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn broadcast_collects_responder_identities_without_a_host_broadcast_route() {
+        let listen = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0);
+        let socket = UdpSocket::bind(listen).unwrap();
+        let port = socket.local_addr().unwrap().port();
+        let _responder = Responder::start_with_socket(
+            socket,
+            "test",
+            "fixture.test",
+            &["udp/127.0.0.1:17460".to_owned()],
+        )
+        .unwrap();
+        let peers = probe_targets([], port, Some(Ipv4Addr::LOCALHOST)).unwrap();
+        assert_eq!(peers.len(), 1);
+        let (source, identity) = &peers[0];
+        assert_eq!(*source, Ipv4Addr::LOCALHOST);
+        assert_eq!(identity.namespace, "test");
+        assert_eq!(identity.name, "fixture.test");
+        assert_eq!(identity.build, crate::build_info::BUILD_SHA);
+        assert_eq!(identity.zenoh_listen, ["udp/127.0.0.1:17460"]);
+        assert!(identity.relay.is_none());
+    }
 }
