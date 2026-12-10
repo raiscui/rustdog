@@ -3,8 +3,10 @@
 //! 外部调用者继续通过本模块访问稳定interface;session、unixpipe与local-default
 //! 的实现细节分别收敛在内部深模块中。
 
+pub(crate) mod lan_discovery;
 mod listen_plan;
 mod local_default;
+pub(crate) mod peers;
 #[cfg(unix)]
 pub(crate) mod process_lease;
 mod session;

@@ -220,6 +220,7 @@ pub fn run_zenoh_router(
             request_timeout_ms: config.zenoh.request_timeout_ms,
             startup_guard_window_ms: config.zenoh.startup_guard_window_ms,
             key_input_events: config.zenoh.key_input_events,
+            discovery: config.zenoh.discovery,
             observation: config.observation,
             file_transfer: config.file_transfer,
             coding: config.coding,

@@ -405,6 +405,39 @@ do not reset or restart a shared daemon to clear the snapshot.
 直接依据本 skill 和 daemon 的结构化响应继续;禁止执行 `find /`、`locate` 或其他
 无界搜索来寻找文档。只有用户明确提供了可读的绝对路径时才读取额外资料。
 
+## 跨机局域网
+
+1. 先确认被控机的 Zenoh daemon 正在监听控制端可达的网卡地址和端口。两端各自生成的
+   `~/.rdog/auth.toml` 不通用: 通过安全渠道把目标机的文件放到控制端的 `~/.rdog/auth.toml`
+   (Windows 用 `%USERPROFILE%\.rdog\auth.toml`), 或让控制端和被控端使用同一组凭据。
+   控制端可用成对的 `RDOG_AUTH_USER` / `RDOG_AUTH_PASSWORD` 代替文件; 值必须与被控机正在
+   使用的 `auth.toml` 一致。不要在聊天或日志里贴凭据。
+2. `rdog peers` 用 Zenoh 组播找路由器, 再查会话上的 daemon liveliness; 可重复的 `--entry-point`
+   直接查询指定路由器。如果组播不可用且不知道入口, 先试 `--broadcast`; 广播也不通时,
+   用 `--subnet <IPv4 CIDR>` 并行发送单播身份探测。两者使用 `[zenoh.discovery].probe_listen`
+   的 UDP 端口, 不用组播, 也**不是** Zenoh 控制端口; 自定义了探测端口才加 `--port`。
+   新 daemon 默认开启此应答器, 只暴露身份和监听入口, 不接受控制; 用
+   `[zenoh.discovery].enabled = false` 可关闭。旧 daemon 仍可走 `--entry-point`。
+   `--json` 返回按 `namespace` / `name` 排序的数组; `last_seen` 为本次本机观察的 Unix 秒。
+   UDP 探测身份未经认证。`--probe` 只向显式提供的 `--entry-point` 发认证 `@ping` 测 RTT,
+   不会自动登录广播或子网应答器。未发现时返回 `[]` 并退出 0; 这不是目标已停机的证明。
+3. 通过可信配置或已知设备记录核对发现的 namespace、name 和入口, 再交给 `control` 或 `forward`。
+   不要在组播已知不可用的网段上省略 `--entry-point`。如果回执出现 `Unable to connect` 或对端在握手时关连接,
+   先核对监听、入口和凭据, 不要关闭认证来绕过。
+
+```bash
+rdog peers --entry-point udp/192.168.50.61:17460 --json
+rdog peers --broadcast --json
+rdog peers --subnet 192.168.50.0/24 --json
+rdog control --namespace lab --entry-point udp/192.168.50.61:17460 razer.lab "@ping"
+rdog forward --namespace lab --entry-point udp/192.168.50.61:17460 razer.lab 18080 18080
+curl --noproxy '*' http://127.0.0.1:18080/
+```
+
+发现键定义见 `src/zenoh_identity.rs::build_alive_key_with_root`, 默认 UDP 端口见
+`src/config.rs::DEFAULT_LAN_DISCOVERY_PORT`, 单播范围与探测预算分别见
+`src/zenoh_runtime/peers.rs` 和 `src/zenoh_runtime/lan_discovery.rs`。
+
 ## Port Forward (remote loopback -> local loopback)
 
 远端绑在 loopback 上的调试面 (Chrome CDP、dev HTTP API、本地 MCP) 用一条转发搬到本机:

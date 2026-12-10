@@ -274,6 +274,15 @@ fn run(opts: input::Opts) -> Result<(), String> {
                 &record_cli::default_artifacts_dir(),
             )?;
         }
+        Command::Peers {
+            entry_point,
+            subnet,
+            broadcast,
+            port,
+            probe,
+            json,
+        } => zenoh_runtime::peers::run(entry_point, subnet.as_deref(), broadcast, port, probe, json)
+            .map_err(|err| err.to_string())?,
         Command::Forward {
             url,
             transport,

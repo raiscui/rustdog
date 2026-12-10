@@ -253,6 +253,33 @@ pub enum Command {
         pty_command: Vec<String>,
     },
 
+    /// List reachable Rustdog daemons.
+    Peers {
+        /// Query this Zenoh router directly (repeatable).
+        #[clap(long = "entry-point")]
+        entry_point: Vec<String>,
+
+        /// Probe an IPv4 LAN CIDR (/22 or narrower) instead of using multicast.
+        #[clap(long, conflicts_with = "broadcast")]
+        subnet: Option<String>,
+
+        /// Discover daemons using an IPv4 LAN broadcast instead of multicast.
+        #[clap(long)]
+        broadcast: bool,
+
+        /// UDP identity port for --broadcast or --subnet.
+        #[clap(long, value_parser = clap::value_parser!(u16).range(1..))]
+        port: Option<u16>,
+
+        /// Send an authenticated @ping over explicit --entry-point routes and report RTT.
+        #[clap(long, requires = "entry_point")]
+        probe: bool,
+
+        /// Print a JSON array instead of a text list.
+        #[clap(long)]
+        json: bool,
+    },
+
     /// Map a remote loopback service onto this machine (`rdog forward`).
     ///
     /// specs/rdog-port-forward-plan.md: 监听在本机进程, 每条并发连接按 stream_id
@@ -286,7 +313,7 @@ pub enum Command {
         #[clap(long)]
         ttl: Option<String>,
 
-        /// 允许拨非 loopback 目标 (daemon 侧仍需 `[forward].allow_non_loopback_dial`)。
+        /// 声明要拨非 loopback 目标; 是否允许由 daemon 的 `[forward].dial_policy` 决定。
         #[clap(long = "allow-remote-host")]
         allow_remote_host: bool,
 

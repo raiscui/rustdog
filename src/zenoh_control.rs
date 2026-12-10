@@ -81,6 +81,7 @@ pub struct ZenohDaemonRuntimeConfig {
     pub request_timeout_ms: u64,
     pub startup_guard_window_ms: u64,
     pub key_input_events: KeyInputEventsConfig,
+    pub discovery: crate::config::LanDiscoveryConfig,
     pub observation: ObservationConfig,
     pub file_transfer: crate::config::FileTransferConfig,
     pub coding: crate::coding::model::CodingConfig,
@@ -424,6 +425,26 @@ pub fn run_router_daemon(config: ZenohDaemonRuntimeConfig, shell: &str) -> io::R
             }
         });
     }
+
+    let _discovery = if config.discovery.enabled {
+        match zenoh_runtime::lan_discovery::Responder::start(
+            config.discovery.probe_listen,
+            &config.namespace,
+            &config.daemon_name,
+            &listen_endpoints,
+        ) {
+            Ok(responder) => Some(responder),
+            Err(err) => {
+                log::warn!(
+                    "Zenoh LAN discovery 监听 {} 失败: {err}; 不影响控制, 同机多实例可分别配置 [zenoh.discovery].probe_listen",
+                    config.discovery.probe_listen
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
 
     // 就绪 sentinel 放在 mailbox 订阅声明之后: e2e 都拿这一行判「可以投递」, 所以它必须
     // 表示「订阅已声明」而不是「router 起来了」。它之前的那几步 (queryable/通配 sub) 少一步,

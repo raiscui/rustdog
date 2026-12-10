@@ -454,10 +454,32 @@ pub struct ZenohConfig {
     pub request_timeout_ms: u64,
     pub startup_guard_window_ms: u64,
     pub key_input_events: KeyInputEventsConfig,
+    pub discovery: LanDiscoveryConfig,
     /// 本机 fast path 的 unixpipe 配置。
     /// macOS / Linux 默认 `enabled = true`,Windows 编译期强制 `false`。
     /// 客户端可以借此走本机 FIFO link,避免 UDP loopback 的协议开销。
     pub unixpipe: UnixpipeConfig,
+}
+
+pub(crate) const DEFAULT_LAN_DISCOVERY_PORT: u16 = 7450;
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct LanDiscoveryConfig {
+    pub enabled: bool,
+    pub probe_listen: std::net::SocketAddrV4,
+}
+
+impl Default for LanDiscoveryConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            probe_listen: std::net::SocketAddrV4::new(
+                std::net::Ipv4Addr::UNSPECIFIED,
+                DEFAULT_LAN_DISCOVERY_PORT,
+            ),
+        }
+    }
 }
 
 /// `@key` 成功执行后,对外发布 Zenoh 键盘事件的配置。
@@ -577,6 +599,7 @@ impl Default for ZenohConfig {
             request_timeout_ms: 3_000,
             startup_guard_window_ms: 1_000,
             key_input_events: KeyInputEventsConfig::default(),
+            discovery: LanDiscoveryConfig::default(),
             unixpipe: UnixpipeConfig::default(),
         }
     }

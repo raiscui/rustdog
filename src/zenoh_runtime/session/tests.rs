@@ -61,7 +61,7 @@ fn assert_authentication_after_dictionary_cleanup(
     let router = open_router_session_tls(&endpoints, Some(&dictionary), None, Some("127.0.0.1"))
         .expect("router should accept the complete startup dictionary");
     dictionary.close().unwrap();
-    let client = open_session_auth(
+    let config = session_config(
         "client",
         &endpoints,
         &[],
@@ -70,7 +70,11 @@ fn assert_authentication_after_dictionary_cleanup(
         None,
         None,
     )
-    .expect("client should authenticate after the startup dictionary is removed");
+    .expect("client config should accept explicit credentials");
+    let client = zenoh::open(config)
+        .wait()
+        .map_err(client_open_error)
+        .expect("client should authenticate after the startup dictionary is removed");
     assert!(client
         .info()
         .routers_zid()

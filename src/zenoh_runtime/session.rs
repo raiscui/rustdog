@@ -13,10 +13,13 @@ use zenoh::{config::WhatAmI, scouting::Hello, Config, Session, Wait};
 use super::unixpipe::{unixpipe_base_path_alive, unixpipe_locator, unixpipe_socket_path};
 
 pub fn open_client_session(connect_endpoints: &[String]) -> io::Result<Session> {
-    // 惰性凭证 (issue #82): auth.toml / 成对 env 有就带。usrpwd 是协商式
-    // 扩展, daemon 未启用验证时忽略 — 客户端无需感知对端开关。
+    let config = client_session_config(connect_endpoints)?;
+    zenoh::open(config).wait().map_err(client_open_error)
+}
+
+pub(super) fn client_session_config(connect_endpoints: &[String]) -> io::Result<Config> {
     let credentials = client_credentials_cached();
-    open_session_auth(
+    session_config(
         "client",
         connect_endpoints,
         &[],
@@ -50,7 +53,7 @@ pub fn open_router_session_tls(
     if let Some(path) = users_file {
         crate::auth_credentials::validate_zenoh_dictionary(path)?;
     }
-    open_session_auth(
+    let config = session_config(
         "router",
         &[],
         listen_endpoints,
@@ -58,7 +61,10 @@ pub fn open_router_session_tls(
         users_file,
         tls_listen,
         scout_interfaces,
-    )
+    )?;
+    zenoh::open(config)
+        .wait()
+        .map_err(|err| to_open_session_error(err, listen_endpoints))
 }
 
 /// daemon 侧 TLS listen 注入 (键路径以 zenoh 1.8 DEFAULT_CONFIG 为准)。
@@ -222,7 +228,7 @@ fn json5_string(value: &str) -> io::Result<String> {
 ///
 /// client 凭证注入 user/password; daemon 侧注入 users_file (usrpwd) 与
 /// TLS listen 材料 (transport/link/tls/*)。
-fn open_session_auth(
+fn session_config(
     mode: &str,
     connect_endpoints: &[String],
     listen_endpoints: &[String],
@@ -230,7 +236,7 @@ fn open_session_auth(
     users_file: Option<&std::path::Path>,
     tls_listen: Option<&TlsListenConfig>,
     scout_interfaces: Option<&str>,
-) -> io::Result<Session> {
+) -> io::Result<Config> {
     let mut config = Config::default();
     config
         .insert_json5("mode", &json5_string(mode)?)
@@ -287,9 +293,33 @@ fn open_session_auth(
             .map_err(to_io_error)?;
     }
 
-    zenoh::open(config)
+    Ok(config)
+}
+
+fn router_scout_config() -> io::Result<Config> {
+    let mut config = Config::default();
+    config
+        .insert_json5("mode", r#""client""#)
+        .map_err(to_io_error)?;
+    let scout_interfaces = crate::config::load_client_scout_interfaces()?;
+    insert_scout_interfaces(&mut config, scout_interfaces.as_deref(), default_scout_ips)?;
+    Ok(config)
+}
+
+pub(super) fn scout_peer_endpoints(timeout: Duration) -> io::Result<Vec<String>> {
+    let scout = zenoh::scout(WhatAmI::Router, router_scout_config()?)
         .wait()
-        .map_err(|err| to_open_session_error(err, listen_endpoints))
+        .map_err(to_io_error)?;
+    let deadline = Instant::now() + timeout;
+    let mut endpoints = Vec::new();
+    while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+        match scout.recv_timeout(remaining) {
+            Ok(Some(hello)) => endpoints.extend(prioritize_hello_locators(&hello)),
+            Ok(None) => break,
+            Err(err) => return Err(to_io_error(err)),
+        }
+    }
+    Ok(endpoints)
 }
 
 fn autodiscover_router_endpoints(discovery_timeout: Duration) -> io::Result<Vec<String>> {
@@ -301,14 +331,7 @@ fn autodiscover_router_endpoints(discovery_timeout: Duration) -> io::Result<Vec<
     // 3 秒 scouting 窗口会先被这些慢连接耗尽,还没轮到真正可达的 LAN IP。
     // 因此我们先自己 scout 一次,把 locator 排序后再显式 open。
     // ------------------------------------------------------------
-    let mut config = Config::default();
-    config
-        .insert_json5("mode", r#""client""#)
-        .map_err(to_io_error)?;
-    let scout_interfaces = crate::config::load_client_scout_interfaces()?;
-    insert_scout_interfaces(&mut config, scout_interfaces.as_deref(), default_scout_ips)?;
-
-    let scout = zenoh::scout(WhatAmI::Router, config)
+    let scout = zenoh::scout(WhatAmI::Router, router_scout_config()?)
         .wait()
         .map_err(to_io_error)?;
     let deadline = Instant::now() + discovery_timeout;
@@ -473,6 +496,20 @@ fn json_string_list(values: &[String]) -> String {
 
 fn to_io_error(err: impl std::fmt::Display) -> io::Error {
     io::Error::other(err.to_string())
+}
+
+pub(super) fn client_open_error(err: impl std::fmt::Display) -> io::Error {
+    let message = err.to_string();
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("unable to connect")
+        || lower.contains("received a close message")
+        || lower.contains("closed by peer")
+    {
+        return io::Error::other(format!(
+            "{message}\n提示: 确认目标 daemon 正在监听、入口可达且凭据一致。通过安全渠道复制目标机的 ~/.rdog/auth.toml 到控制端, 或将控制端 RDOG_AUTH_USER / RDOG_AUTH_PASSWORD 设为目标机使用的同一组凭据。"
+        ));
+    }
+    io::Error::other(message)
 }
 
 fn to_open_session_error(err: impl std::fmt::Display, listen_endpoints: &[String]) -> io::Error {
