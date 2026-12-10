@@ -419,9 +419,10 @@ do not reset or restart a shared daemon to clear the snapshot.
    新 daemon 默认开启此应答器, 只暴露身份和监听入口, 不接受控制; 用
    `[zenoh.discovery].enabled = false` 可关闭。旧 daemon 仍可走 `--entry-point`。
    `--json` 返回按 `namespace` / `name` 排序的数组; `last_seen` 为本次本机观察的 Unix 秒。
-   `--probe` 另用正常凭据发 `@ping` 测 RTT。未发现时返回 `[]` 并退出 0; 这不是目标已停机的证明。
-3. 将发现的 namespace、name 和入口用于 `control` 或 `forward`; 不要在组播已知不可用的网段
-   上省略 `--entry-point`。如果回执出现 `Unable to connect` 或对端在握手时关连接,
+   UDP 探测身份未经认证。`--probe` 只向显式提供的 `--entry-point` 发认证 `@ping` 测 RTT,
+   不会自动登录广播或子网应答器。未发现时返回 `[]` 并退出 0; 这不是目标已停机的证明。
+3. 通过可信配置或已知设备记录核对发现的 namespace、name 和入口, 再交给 `control` 或 `forward`。
+   不要在组播已知不可用的网段上省略 `--entry-point`。如果回执出现 `Unable to connect` 或对端在握手时关连接,
    先核对监听、入口和凭据, 不要关闭认证来绕过。
 
 ```bash

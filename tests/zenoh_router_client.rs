@@ -781,7 +781,7 @@ fn peers_should_discover_identity_without_credentials_by_subnet_or_broadcast() {
         )
     };
     let (mut daemon_a, config_a, entry_a, output_a) = start(&subnet_name, &subnet_port);
-    let (mut daemon_b, config_b, _, output_b) = start(&broadcast_name, &broadcast_port);
+    let (mut daemon_b, config_b, entry_b, output_b) = start(&broadcast_name, &broadcast_port);
     let result = (|| {
         for (daemon, output) in [(&mut daemon_a, &output_a), (&mut daemon_b, &output_b)] {
             wait_until_output_contains(daemon, output, "zenoh router daemon ready", Duration::from_secs(8))?;
@@ -799,6 +799,23 @@ fn peers_should_discover_identity_without_credentials_by_subnet_or_broadcast() {
         Ok::<_, String>([
             discover(&["--subnet", "127.0.0.1/32", "--port", &subnet_port])?,
             discover(&["--broadcast", "--port", &broadcast_port])?,
+            Command::new(rdog_binary_path())
+                .env("HOME", test_isolated_home())
+                .env_remove("RDOG_AUTH_USER")
+                .env_remove("RDOG_AUTH_PASSWORD")
+                .args([
+                    "peers",
+                    "--json",
+                    "--subnet",
+                    "127.0.0.1/32",
+                    "--port",
+                    &subnet_port,
+                    "--entry-point",
+                    &entry_b,
+                    "--probe",
+                ])
+                .output()
+                .map_err(|err| err.to_string())?,
         ])
     })();
     stop_child(&mut daemon_a);
@@ -806,14 +823,14 @@ fn peers_should_discover_identity_without_credentials_by_subnet_or_broadcast() {
     let _ = fs::remove_file(config_a);
     let _ = fs::remove_file(config_b);
 
-    let [subnet, broadcast] = result.expect("two discovery daemons should report ready");
-    for (output, name) in [(&subnet, subnet_name), (&broadcast, broadcast_name)] {
+    let [subnet, broadcast, mixed] = result.expect("two discovery daemons should report ready");
+    for (output, name) in [(&subnet, &subnet_name), (&broadcast, &broadcast_name)] {
         assert!(output.status.success(), "{output:?}");
         let rows: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(rows.len(), 1, "{output:?}");
         let row = &rows[0];
         assert_eq!(row["namespace"], "lab");
-        assert_eq!(row["name"], name);
+        assert_eq!(row["name"], name.as_str());
         assert!(row["build"].is_string(), "{row}");
         assert!(row["last_seen"].is_u64(), "{row}");
         assert!(row["relay"].is_null(), "{row}");
@@ -822,6 +839,14 @@ fn peers_should_discover_identity_without_credentials_by_subnet_or_broadcast() {
     let rows: Vec<serde_json::Value> = serde_json::from_slice(&subnet.stdout).unwrap();
     assert_eq!(rows[0]["address"], "127.0.0.1");
     assert_eq!(rows[0]["entry_points"], serde_json::json!([entry_a]));
+
+    assert!(mixed.status.success(), "{mixed:?}");
+    let rows: Vec<serde_json::Value> = serde_json::from_slice(&mixed.stdout).unwrap();
+    assert_eq!(rows.len(), 2, "{mixed:?}");
+    assert_eq!(rows[0]["name"], broadcast_name);
+    assert!(rows[0]["rtt_ms"].is_u64(), "{mixed:?}");
+    assert_eq!(rows[1]["name"], subnet_name);
+    assert!(rows[1].get("rtt_ms").is_none(), "{mixed:?}");
 }
 
 #[test]

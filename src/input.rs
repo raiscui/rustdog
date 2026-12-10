@@ -271,8 +271,8 @@ pub enum Command {
         #[clap(long, value_parser = clap::value_parser!(u16).range(1..))]
         port: Option<u16>,
 
-        /// Send an authenticated @ping to each discovered daemon and report RTT.
-        #[clap(long)]
+        /// Send an authenticated @ping over explicit --entry-point routes and report RTT.
+        #[clap(long, requires = "entry_point")]
         probe: bool,
 
         /// Print a JSON array instead of a text list.

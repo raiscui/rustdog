@@ -34,6 +34,8 @@ struct Peer {
     last_seen: u64,
     entry_points: BTreeSet<String>,
     relay: Option<String>,
+    #[serde(skip)]
+    probe_endpoint: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     rtt_ms: Option<u64>,
 }
@@ -228,9 +230,11 @@ async fn query_endpoints(
             Ok(identities) => {
                 let address = parse_network_locator(&endpoint).map(|(_, address)| address.ip());
                 for identity in identities {
-                    observe(peers, identity, address)
-                        .entry_points
-                        .insert(endpoint.clone());
+                    let peer = observe(peers, identity, address);
+                    peer.entry_points.insert(endpoint.clone());
+                    if explicit {
+                        peer.probe_endpoint.get_or_insert_with(|| endpoint.clone());
+                    }
                 }
             }
             Err(err) if explicit => eprintln!("Zenoh {endpoint}: {err}"),
@@ -300,7 +304,7 @@ async fn ping_peers(peers: &mut [Peer]) -> io::Result<()> {
     for batch in peers.chunks_mut(MAX_IN_FLIGHT) {
         let mut pending = JoinSet::new();
         for (index, peer) in batch.iter().enumerate() {
-            let Some(endpoint) = peer.entry_points.first().cloned() else {
+            let Some(endpoint) = peer.probe_endpoint.clone() else {
                 continue;
             };
             let key = build_control_key(&peer.namespace, &peer.name);
