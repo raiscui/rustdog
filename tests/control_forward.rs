@@ -1312,11 +1312,12 @@ fn forward_should_carry_http_over_zenoh_session_bridge() {
         .spawn()
         .expect("zenoh forward should start");
 
-    // zenoh 路线的客户端是裸 `Child` (不是 `ForwardProcess`), 没有 stderr 抄本可带;
-    // 至少把预算与端口写进消息。
+    // zenoh 路线比 TCP 多一跳 (router + session bridge), 它的就绪预算本来就是 30s,
+    // 不跟 TCP 路线一起按 `STARTUP_BUDGET` 收紧; 客户端是裸 `Child` (不是 `ForwardProcess`),
+    // 没有 stderr 抄本可带, 至少把预算与端口写进消息。
     assert!(
-        wait_listening(listen_port, STARTUP_BUDGET),
-        "zenoh forward listener 127.0.0.1:{listen_port} never came up within {STARTUP_BUDGET:?}"
+        wait_listening(listen_port, Duration::from_secs(30)),
+        "zenoh forward listener 127.0.0.1:{listen_port} never came up within 30s"
     );
 
     let mut socket = TcpStream::connect(("127.0.0.1", listen_port)).expect("connect");
@@ -1446,7 +1447,7 @@ fn forward_should_admit_allow_hosts_and_name_the_policy_on_miss() {
             ("RDOG_FORWARD__ALLOW_HOSTS", &format!("[\"{miss_cidr}\"]")),
         ],
     ));
-    assert_forward_listening(&forward, miss_port);
+    assert_daemon_ready(miss_port);
 
     let stderr =
         run_forward_expecting_exit(miss_port, &format!("{remote_ip}:{}", server.port), &[]);
