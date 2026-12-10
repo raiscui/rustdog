@@ -5040,6 +5040,14 @@ impl IrohBulkLane {
         (self.issuer, self.conn.remote_id())
     }
 
+    /// 这条连接的路径台账是否见过一次"数据路径被选中为 relay"。
+    ///
+    /// 驱动用它在终态把本端 `path_class` 收成 `relay`: 边界采样可能全部落在迁移之前, 只有台账
+    /// 知道中间发生过什么 (§3.5)。
+    pub(crate) fn migrated_to_relay(&self) -> bool {
+        self.ledger.migrated_to_relay()
+    }
+
     pub(crate) fn negotiate_upload(&mut self, transfer_id: &str) -> Result<UploadPolicy> {
         if !self.upload_auto {
             return Ok(UploadPolicy::DirectOnly);

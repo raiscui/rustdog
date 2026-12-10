@@ -523,8 +523,10 @@ chunk in flight**: 每个被拒的边界保证的是"这一 chunk 之后不再�
 - `RelayReading` = 快照里未关闭的 relay path + 台账里已关闭 relay path 的最终统计, 按 `PathId@addr`
   去重; `Lagged` 过的台账让读数作废 (`null`), 不是少算一点;
 - 一次 `Selected` 落在 relay 上就 latch `migrated_to_relay`: 后续 chunk 边界的采样直接读成 `relay`
-  (门禁按 `iroh_direct_path_lost` 拒), 终态快照的 `path_class` 也被强制写成 `relay` —— 不再出现
-  "边界之间改走 relay、报告仍写 direct".
+  (门禁按 `iroh_direct_path_lost` 拒), **两端各自**的终态快照 `path_class` 也被强制写成 `relay`
+  (daemon 侧在 `finalize`, 客户端侧在括号右端 `close_bracket` 用交换端的迁移读数收口) —— 不再出现
+  "边界之间改走 relay、报告仍写 direct". 迁移存在而 relay 计数采不到时 verdict 是
+  `relay_sample_unavailable` (无结论), 不是 `relay_bytes_zero`.
 
 **要走真正的 pin, 只剩两条路**, 都不在本票范围:
 
