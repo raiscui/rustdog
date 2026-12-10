@@ -130,6 +130,11 @@ Issues 和 Wayfinder maps 使用 GitHub Issues。详见 `docs/agents/issue-track
   - 用途: 固定 replace 前 assert anchor + 原子写盘 + 行级标识插入的纪律, 与对拍/探测排障法
   - 何时阅读: 写脚本批量改源码前; "改过但行为不对"的排障起点
 
+- `docs/solutions/test-failures/asserting-a-just-released-resource-is-idle.md`
+  - 主题: 断言「刚释放的资源 (端口/路径/PID) 此刻空闲」是竞态断言 — 释放后它已不受你控制
+  - 用途: 固定「否定式资源状态断言 → 改成可观测事实 + 有界换号重试, 或自己全程持有该资源」的纪律, 以及「失败信息描述前置条件时先怀疑夹具」的判据; 与 parallel-test-global-state-single-lock 互链 (那条讲共享状态加锁, 这条讲释放后所有权失效)
+  - 何时阅读: 写「端口空闲 / 路径不存在 / pid 未被占用」类断言前; 整套偶发红而单跑不红的排障起点
+
 - `docs/solutions/conventions/zenoh-pub-sub-declaration-propagation.md`
   - 主题: zenoh 声明异步传播 — 无匹配订阅者的 pub 即丢
   - 用途: 固定"先 sub、留传播窗口、再触发对端 pub"的 e2e/集成时序契约与 daemon 侧投递日志纪律
