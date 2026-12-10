@@ -28,6 +28,14 @@ mod test_ports;
 
 use test_ports::allocate_tcp_port;
 
+/// daemon / forward 客户端**首次就绪**的等待上限。
+///
+/// 冷启首轮要把刚落盘的二进制映射起来再起 daemon (CI 上还叠着动态库与临时目录),
+/// 5s 有过一次实测踩线: `main` `8b20c35` 首轮 `forward_should_dial_remote_host_under_daemon_any_policy`
+/// 失败, 之后 55 轮暖机全绿 (RAI-1530)。这是**夹具预算**, 不是产品时延指标 ——
+/// 产品侧的行为预算 (例如「会话断后监听 5s 内关闭」) 仍按 5s 断言, 不在这里放宽。
+const STARTUP_BUDGET: Duration = Duration::from_secs(15);
+
 #[path = "support/rdog_binary.rs"]
 mod rdog_binary;
 
@@ -84,16 +92,37 @@ fn spawn_control_daemon_with_env(port: u16, extra: &[(&str, &str)]) -> Child {
         // 这里是夹具噪音。
         command.current_dir(test_isolated_home());
     }
+    // daemon 的 stderr 落到文件: 就绪等待失败时要把它带进 panic —— `8b20c35` / `9633540`
+    // 两次冷启失败只留下用例名, 就是因为这里把 stderr 丢进了 /dev/null (RAI-1530)。
+    let stderr = if std::env::var_os("RDOG_TEST_DAEMON_STDERR").is_some() {
+        Stdio::inherit()
+    } else {
+        Stdio::from(
+            std::fs::File::create(daemon_stderr_path(port)).expect("daemon stderr file"),
+        )
+    };
     command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(if std::env::var_os("RDOG_TEST_DAEMON_STDERR").is_some() {
-            Stdio::inherit()
-        } else {
-            Stdio::null()
-        })
+        .stderr(stderr)
         .spawn()
         .expect("daemon should start")
+}
+
+fn daemon_stderr_path(port: u16) -> PathBuf {
+    test_isolated_home().join(format!("daemon-{port}.stderr"))
+}
+
+fn daemon_stderr_tail(port: u16) -> String {
+    let Ok(text) = std::fs::read_to_string(daemon_stderr_path(port)) else {
+        return "<没有 stderr: 进程没起来就已经失败>".to_owned();
+    };
+    let tail: String = text.chars().rev().take(2_000).collect::<Vec<_>>().into_iter().rev().collect();
+    if tail.trim().is_empty() {
+        "<daemon stderr 为空>".to_owned()
+    } else {
+        tail
+    }
 }
 
 /// 本机的一个非 loopback IPv4。
@@ -179,6 +208,31 @@ fn wait_until<F: FnMut() -> bool>(timeout: Duration, mut check: F) -> bool {
 
 fn wait_listening(port: u16, timeout: Duration) -> bool {
     wait_until(timeout, || is_listening(port))
+}
+
+/// 等 daemon 就绪; 失败时把它的 stderr 尾巴带进 panic。
+///
+/// 就绪预算是 `STARTUP_BUDGET` (15s): 冷启首轮要加载刚落盘的二进制, 5s 有过实测踩线。
+/// 失败信息必须自带原因 —— 空断言让 RAI-1530 的两次失败只留下了用例名。
+fn assert_daemon_ready(port: u16) {
+    if wait_listening(port, STARTUP_BUDGET) {
+        return;
+    }
+    panic!(
+        "daemon never listened on 127.0.0.1:{port} within {STARTUP_BUDGET:?}\ndaemon stderr tail:\n{}",
+        daemon_stderr_tail(port)
+    );
+}
+
+/// 等 forward 客户端把本地监听立起来; 失败时带上客户端自己的 stderr 抄本。
+fn assert_forward_listening(forward: &ForwardProcess, port: u16) {
+    if wait_listening(port, STARTUP_BUDGET) {
+        return;
+    }
+    panic!(
+        "forward listener 127.0.0.1:{port} never came up within {STARTUP_BUDGET:?}\nclient stderr:\n{}",
+        forward.diagnostics()
+    );
 }
 
 fn wait_not_listening(port: u16, timeout: Duration) -> bool {
@@ -604,10 +658,7 @@ fn forward_should_carry_http_both_ways() {
     let server = HttpServer::start(body.clone());
     let daemon_port = allocate_tcp_port();
     let mut daemon = ChildGuard::new(spawn_control_daemon(daemon_port));
-    assert!(
-        wait_listening(daemon_port, Duration::from_secs(5)),
-        "control daemon never listened"
-    );
+    assert_daemon_ready(daemon_port);
 
     let listen_port = allocate_tcp_port();
     // ② 反向对照: 转发还没建立时, 这个端口必须没人 listen。
@@ -622,10 +673,7 @@ fn forward_should_carry_http_both_ways() {
         !forward.forward_id.is_empty(),
         "forward receipt should carry a forward_id: {receipt}"
     );
-    assert!(
-        wait_listening(listen_port, Duration::from_secs(5)),
-        "forward listener never came up: {receipt}"
-    );
+    assert_forward_listening(&forward, listen_port);
 
     let mut socket = TcpStream::connect(("127.0.0.1", listen_port)).expect("connect");
     socket
@@ -679,13 +727,13 @@ fn forward_should_carry_websocket_frames() {
     let server = WebSocketEchoServer::start();
     let daemon_port = allocate_tcp_port();
     let mut daemon = ChildGuard::new(spawn_control_daemon(daemon_port));
-    assert!(wait_listening(daemon_port, Duration::from_secs(5)));
+    assert_daemon_ready(daemon_port);
 
     let listen_port = allocate_tcp_port();
     let (mut forward, receipt) =
         spawn_forward(daemon_port, &format!("127.0.0.1:{}", server.port), listen_port, &[]);
     assert!(!forward.forward_id.is_empty(), "receipt: {receipt}");
-    assert!(wait_listening(listen_port, Duration::from_secs(5)));
+    assert_forward_listening(&forward, listen_port);
 
     let mut socket = TcpStream::connect(("127.0.0.1", listen_port)).expect("connect");
     let key = "dGhlIHNhbXBsZSBub25jZQ==";
@@ -755,12 +803,12 @@ fn forward_should_propagate_half_close() {
     let server = HttpServer::start(b"payload".to_vec());
     let daemon_port = allocate_tcp_port();
     let mut daemon = ChildGuard::new(spawn_control_daemon(daemon_port));
-    assert!(wait_listening(daemon_port, Duration::from_secs(5)));
+    assert_daemon_ready(daemon_port);
 
     let listen_port = allocate_tcp_port();
     let (mut forward, _) =
         spawn_forward(daemon_port, &format!("127.0.0.1:{}", server.port), listen_port, &[]);
-    assert!(wait_listening(listen_port, Duration::from_secs(5)));
+    assert_forward_listening(&forward, listen_port);
 
     let mut socket = TcpStream::connect(("127.0.0.1", listen_port)).expect("connect");
     socket
@@ -826,13 +874,13 @@ fn forward_should_not_tear_down_when_the_remote_half_closes_first() {
 
     let daemon_port = allocate_tcp_port();
     let mut daemon = ChildGuard::new(spawn_control_daemon(daemon_port));
-    assert!(wait_listening(daemon_port, Duration::from_secs(5)));
+    assert_daemon_ready(daemon_port);
 
     let listen_port = allocate_tcp_port();
     let (mut forward, receipt) =
         spawn_forward(daemon_port, &format!("127.0.0.1:{server_port}"), listen_port, &[]);
     assert!(!forward.forward_id.is_empty(), "receipt: {receipt}");
-    assert!(wait_listening(listen_port, Duration::from_secs(5)));
+    assert_forward_listening(&forward, listen_port);
 
     let mut socket = TcpStream::connect(("127.0.0.1", listen_port)).expect("connect");
     socket
@@ -876,12 +924,12 @@ fn forward_should_not_starve_the_control_plane() {
     let server = HttpServer::start(body);
     let daemon_port = allocate_tcp_port();
     let mut daemon = ChildGuard::new(spawn_control_daemon(daemon_port));
-    assert!(wait_listening(daemon_port, Duration::from_secs(5)));
+    assert_daemon_ready(daemon_port);
 
     let listen_port = allocate_tcp_port();
     let (mut forward, _) =
         spawn_forward(daemon_port, &format!("127.0.0.1:{}", server.port), listen_port, &[]);
-    assert!(wait_listening(listen_port, Duration::from_secs(5)));
+    assert_forward_listening(&forward, listen_port);
 
     let slow_stop = Arc::new(AtomicBool::new(false));
     let mut slow_readers = Vec::new();
@@ -950,12 +998,12 @@ fn forward_listener_should_close_when_the_control_session_dies() {
     let server = HttpServer::start(b"x".to_vec());
     let daemon_port = allocate_tcp_port();
     let mut daemon = ChildGuard::new(spawn_control_daemon(daemon_port));
-    assert!(wait_listening(daemon_port, Duration::from_secs(5)));
+    assert_daemon_ready(daemon_port);
 
     let listen_port = allocate_tcp_port();
     let (mut forward, _) =
         spawn_forward(daemon_port, &format!("127.0.0.1:{}", server.port), listen_port, &[]);
-    assert!(wait_listening(listen_port, Duration::from_secs(5)));
+    assert_forward_listening(&forward, listen_port);
 
     daemon.kill().expect("kill daemon");
     assert!(
@@ -979,7 +1027,7 @@ fn forward_listener_should_close_when_the_control_session_dies() {
 fn forward_should_reject_non_loopback_dial_without_explicit_allow() {
     let daemon_port = allocate_tcp_port();
     let mut daemon = ChildGuard::new(spawn_control_daemon(daemon_port));
-    assert!(wait_listening(daemon_port, Duration::from_secs(5)));
+    assert_daemon_ready(daemon_port);
 
     let listen_port = allocate_tcp_port();
     let output = Command::new(rdog_binary_path())
@@ -1077,7 +1125,7 @@ fn forward_should_report_local_port_in_use() {
     let listen_port = holder.local_addr().expect("addr").port();
     let daemon_port = allocate_tcp_port();
     let mut daemon = ChildGuard::new(spawn_control_daemon(daemon_port));
-    assert!(wait_listening(daemon_port, Duration::from_secs(5)));
+    assert_daemon_ready(daemon_port);
 
     let output = Command::new(rdog_binary_path())
         .args([
@@ -1105,12 +1153,12 @@ fn forward_list_and_close_should_manage_the_session() {
     let server = HttpServer::start(b"x".to_vec());
     let daemon_port = allocate_tcp_port();
     let mut daemon = ChildGuard::new(spawn_control_daemon(daemon_port));
-    assert!(wait_listening(daemon_port, Duration::from_secs(5)));
+    assert_daemon_ready(daemon_port);
 
     let listen_port = allocate_tcp_port();
     let (mut forward, _) =
         spawn_forward(daemon_port, &format!("127.0.0.1:{}", server.port), listen_port, &[]);
-    assert!(wait_listening(listen_port, Duration::from_secs(5)));
+    assert_forward_listening(&forward, listen_port);
 
     let mut socket = TcpStream::connect(("127.0.0.1", listen_port)).expect("connect");
     socket
@@ -1264,9 +1312,11 @@ fn forward_should_carry_http_over_zenoh_session_bridge() {
         .spawn()
         .expect("zenoh forward should start");
 
+    // zenoh 路线的客户端是裸 `Child` (不是 `ForwardProcess`), 没有 stderr 抄本可带;
+    // 至少把预算与端口写进消息。
     assert!(
-        wait_listening(listen_port, Duration::from_secs(30)),
-        "zenoh forward listener never came up"
+        wait_listening(listen_port, STARTUP_BUDGET),
+        "zenoh forward listener 127.0.0.1:{listen_port} never came up within {STARTUP_BUDGET:?}"
     );
 
     let mut socket = TcpStream::connect(("127.0.0.1", listen_port)).expect("connect");
@@ -1300,7 +1350,7 @@ fn forward_should_dial_remote_host_under_daemon_any_policy() {
         daemon_port,
         &[("RDOG_FORWARD__DIAL_POLICY", "any")],
     ));
-    assert!(wait_listening(daemon_port, Duration::from_secs(5)));
+    assert_daemon_ready(daemon_port);
 
     let listen_port = allocate_tcp_port();
     let (mut forward, receipt) =
@@ -1309,7 +1359,7 @@ fn forward_should_dial_remote_host_under_daemon_any_policy() {
         receipt.contains("dial_policy=daemon_any"),
         "回执必须写清是 daemon 的 any 策略放行的: {receipt}"
     );
-    assert!(wait_listening(listen_port, Duration::from_secs(5)));
+    assert_forward_listening(&forward, listen_port);
 
     let body = read_http_body(listen_port, "/hello");
     assert_eq!(body, r#"{"path":"/hello","ok":true}"#);
@@ -1328,7 +1378,7 @@ fn forward_should_keep_legacy_allow_non_loopback_dial_working() {
         daemon_port,
         &[("RDOG_FORWARD__ALLOW_NON_LOOPBACK_DIAL", "true")],
     ));
-    assert!(wait_listening(daemon_port, Duration::from_secs(5)));
+    assert_daemon_ready(daemon_port);
 
     let listen_port = allocate_tcp_port();
     let (mut forward, receipt) =
@@ -1337,7 +1387,7 @@ fn forward_should_keep_legacy_allow_non_loopback_dial_working() {
         receipt.contains("dial_policy=daemon_any"),
         "老配置必须映射成 any, 且不需要客户端开关: {receipt}"
     );
-    assert!(wait_listening(listen_port, Duration::from_secs(5)));
+    assert_forward_listening(&forward, listen_port);
     assert_eq!(
         read_http_body(listen_port, "/legacy"),
         r#"{"path":"/legacy","ok":true}"#
@@ -1365,7 +1415,7 @@ fn forward_should_admit_allow_hosts_and_name_the_policy_on_miss() {
             ),
         ],
     ));
-    assert!(wait_listening(daemon_port, Duration::from_secs(5)));
+    assert_daemon_ready(daemon_port);
 
     let listen_port = allocate_tcp_port();
     let (mut forward, receipt) =
@@ -1374,7 +1424,7 @@ fn forward_should_admit_allow_hosts_and_name_the_policy_on_miss() {
         receipt.contains("dial_policy=daemon_allow_hosts"),
         "命中白名单的回执要写清依据: {receipt}"
     );
-    assert!(wait_listening(listen_port, Duration::from_secs(5)));
+    assert_forward_listening(&forward, listen_port);
     assert_eq!(
         read_http_body(listen_port, "/hit"),
         r#"{"path":"/hit","ok":true}"#
@@ -1396,7 +1446,7 @@ fn forward_should_admit_allow_hosts_and_name_the_policy_on_miss() {
             ("RDOG_FORWARD__ALLOW_HOSTS", &format!("[\"{miss_cidr}\"]")),
         ],
     ));
-    assert!(wait_listening(miss_port, Duration::from_secs(5)));
+    assert_forward_listening(&forward, miss_port);
 
     let stderr =
         run_forward_expecting_exit(miss_port, &format!("{remote_ip}:{}", server.port), &[]);
@@ -1438,10 +1488,7 @@ fn forward_capabilities_should_report_the_daemon_dial_policy() {
     for (label, env, marker) in cases {
         let daemon_port = allocate_tcp_port();
         let mut daemon = ChildGuard::new(spawn_control_daemon_with_env(daemon_port, env));
-        assert!(
-            wait_listening(daemon_port, Duration::from_secs(5)),
-            "{label}: daemon never listened"
-        );
+        assert_daemon_ready(daemon_port);
 
         let output = Command::new(rdog_binary_path())
             .args([
@@ -1477,7 +1524,7 @@ fn forward_capabilities_should_report_the_daemon_dial_policy() {
 fn forward_should_reject_policy_before_resolving_the_target() {
     let daemon_port = allocate_tcp_port();
     let mut daemon = ChildGuard::new(spawn_control_daemon(daemon_port));
-    assert!(wait_listening(daemon_port, Duration::from_secs(5)));
+    assert_daemon_ready(daemon_port);
 
     // `.invalid` 是 RFC 2606 保留的必然 NXDOMAIN; 旧实现会先解析、再报 host_invalid。
     let stderr = run_forward_expecting_exit(daemon_port, "no-such-host.invalid:80", &[]);
@@ -1496,7 +1543,7 @@ fn forward_should_reject_policy_before_resolving_the_target() {
         any_port,
         &[("RDOG_FORWARD__DIAL_POLICY", "any")],
     ));
-    assert!(wait_listening(any_port, Duration::from_secs(5)));
+    assert_daemon_ready(any_port);
     let stderr = run_forward_expecting_exit(any_port, "no-such-host.invalid:80", &[]);
     assert!(
         stderr.contains("forward_remote_host_invalid"),
