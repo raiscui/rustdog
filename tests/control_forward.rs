@@ -12,7 +12,7 @@ use std::{
     process::{Child, Command, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
+        Arc, Condvar, Mutex, OnceLock,
     },
     thread,
     time::{Duration, Instant},
@@ -27,6 +27,49 @@ use child_guard::ChildGuard;
 mod test_ports;
 
 use test_ports::allocate_tcp_port;
+
+/// 同时**真起进程**的用例数上限。
+///
+/// 这套用例每个都 spawn 一个真 daemon + 一个真 forward 客户端。默认并行 (`--test-threads`
+/// = CPU 数) 时会有十几个 daemon 同时启动, 小机器上就是资源争抢 —— 表现成「预算内监听没起来」
+/// 这类夹具失败 (`main` `5fc127c` 上 30 轮 1 红, RAI-1530)。这里只**限并发**, 不加锁也没有
+/// 共享状态要串行化 (与 `parallel-test-global-state-single-lock` 不是同一件事)。
+///
+/// 为什么是 4: 本机 (16 核) 上 `--test-threads` 1/2/4/8/16 各跑 20 轮**没有一次失败**, 单轮耗时
+/// 5.0s / 2.75s / 1.91s / 1.49s / 1.41s —— 读数定不出「失败阈值」, 只能定「代价」: 4 并发比
+/// 不限并发多 0.5s, 却把 spawned 进程数从「2 × CPU 数」压到 8 个。所以这是**保守上限**而不是
+/// 实测阈值; 真正验证它是否治住 flake, 只能在出事的那台机器上看。
+const MAX_CONCURRENT_PROCESS_TESTS: usize = 4;
+
+/// 占一个真进程名额, drop 时归还。
+struct ProcessSlot(());
+
+impl Drop for ProcessSlot {
+    fn drop(&mut self) {
+        let (lock, condvar) = slot_gate();
+        let mut active = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        *active -= 1;
+        condvar.notify_one();
+    }
+}
+
+fn slot_gate() -> &'static (Mutex<usize>, Condvar) {
+    static GATE: OnceLock<(Mutex<usize>, Condvar)> = OnceLock::new();
+    GATE.get_or_init(|| (Mutex::new(0), Condvar::new()))
+}
+
+/// 取一个真进程名额; 名额满时阻塞等待 (不是失败)。
+fn process_slot() -> ProcessSlot {
+    let (lock, condvar) = slot_gate();
+    let mut active = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    while *active >= MAX_CONCURRENT_PROCESS_TESTS {
+        active = condvar
+            .wait(active)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+    }
+    *active += 1;
+    ProcessSlot(())
+}
 
 /// daemon / forward 客户端**首次就绪**的等待上限。
 ///
@@ -724,6 +767,8 @@ fn content_length(head: &str) -> Option<usize> {
 /// ① HTTP 往返 + ② 反向对照: 不开转发时同一个端口不可达。
 #[test]
 fn forward_should_carry_http_both_ways() {
+    // 真进程名额: 同时最多 MAX_CONCURRENT_PROCESS_TESTS 个用例在起 daemon/forward。
+    let _slot = process_slot();
     let body: Vec<u8> = (0..=255u8).cycle().take(1 << 20).collect();
     let server = HttpServer::start(body.clone());
     let daemon_port = allocate_tcp_port();
@@ -789,6 +834,8 @@ fn forward_should_carry_http_both_ways() {
 /// ③ CDP 形态: websocket 握手 + 双向文本帧 + close。
 #[test]
 fn forward_should_carry_websocket_frames() {
+    // 真进程名额: 同时最多 MAX_CONCURRENT_PROCESS_TESTS 个用例在起 daemon/forward。
+    let _slot = process_slot();
     let server = WebSocketEchoServer::start();
     let daemon_port = allocate_tcp_port();
     let mut daemon = ChildGuard::new(spawn_control_daemon(daemon_port));
@@ -864,6 +911,8 @@ fn write_client_frame(socket: &mut TcpStream, payload: &[u8]) {
 /// ④ 半关闭: 客户端 `shutdown(SHUT_WR)` 之后仍要收完整个响应。
 #[test]
 fn forward_should_propagate_half_close() {
+    // 真进程名额: 同时最多 MAX_CONCURRENT_PROCESS_TESTS 个用例在起 daemon/forward。
+    let _slot = process_slot();
     let server = HttpServer::start(b"payload".to_vec());
     let daemon_port = allocate_tcp_port();
     let mut daemon = ChildGuard::new(spawn_control_daemon(daemon_port));
@@ -900,6 +949,8 @@ fn forward_should_propagate_half_close() {
 /// ④b 反向半关闭: 服务端先 FIN, 客户端还在上传 —— 响应不能丢, 上传也不能被提前掐断。
 #[test]
 fn forward_should_not_tear_down_when_the_remote_half_closes_first() {
+    // 真进程名额: 同时最多 MAX_CONCURRENT_PROCESS_TESTS 个用例在起 daemon/forward。
+    let _slot = process_slot();
     let listener = TcpListener::bind("127.0.0.1:0").expect("server bind");
     let server_port = listener.local_addr().expect("addr").port();
     let received = Arc::new(Mutex::new(0_usize));
@@ -982,6 +1033,8 @@ fn forward_should_not_tear_down_when_the_remote_half_closes_first() {
 /// ⑤ 饱和对照: 慢读者把转发压满时, 另一条连接上的 `@ping` 仍要在预算内回 pong。
 #[test]
 fn forward_should_not_starve_the_control_plane() {
+    // 真进程名额: 同时最多 MAX_CONCURRENT_PROCESS_TESTS 个用例在起 daemon/forward。
+    let _slot = process_slot();
     let body: Vec<u8> = (0..=255u8).cycle().take(2 << 20).collect();
     let server = HttpServer::start(body);
     let daemon_port = allocate_tcp_port();
@@ -1056,6 +1109,8 @@ fn forward_should_not_starve_the_control_plane() {
 /// ⑥ 会话断: daemon 被杀后本地监听必须关掉, 客户端进程退出。
 #[test]
 fn forward_listener_should_close_when_the_control_session_dies() {
+    // 真进程名额: 同时最多 MAX_CONCURRENT_PROCESS_TESTS 个用例在起 daemon/forward。
+    let _slot = process_slot();
     let server = HttpServer::start(b"x".to_vec());
     let daemon_port = allocate_tcp_port();
     let mut daemon = ChildGuard::new(spawn_control_daemon(daemon_port));
@@ -1085,6 +1140,8 @@ fn forward_listener_should_close_when_the_control_session_dies() {
 /// ⑦ 策略对照: 非 loopback 目标不带开关 → 拒绝 + 原因码; 带开关但 daemon 不许 → 同样拒绝。
 #[test]
 fn forward_should_reject_non_loopback_dial_without_explicit_allow() {
+    // 真进程名额: 同时最多 MAX_CONCURRENT_PROCESS_TESTS 个用例在起 daemon/forward。
+    let _slot = process_slot();
     let daemon_port = allocate_tcp_port();
     let mut daemon = ChildGuard::new(spawn_control_daemon(daemon_port));
     assert_daemon_ready(daemon_port);
@@ -1137,6 +1194,8 @@ fn forward_should_reject_non_loopback_dial_without_explicit_allow() {
 /// ⑧ 老 daemon: 不认识 `@forward` 时必须报 unsupported 并退出, 不许挂住。
 #[test]
 fn forward_should_report_unsupported_for_an_old_daemon() {
+    // 真进程名额: 同时最多 MAX_CONCURRENT_PROCESS_TESTS 个用例在起 daemon/forward。
+    let _slot = process_slot();
     let listener = TcpListener::bind("127.0.0.1:0").expect("stub bind");
     let stub_port = listener.local_addr().expect("addr").port();
     let stub = thread::spawn(move || {
@@ -1181,6 +1240,8 @@ fn forward_should_report_unsupported_for_an_old_daemon() {
 /// ⑨ 本地端口占用: 在拨号之前就报, 且不建立会话。
 #[test]
 fn forward_should_report_local_port_in_use() {
+    // 真进程名额: 同时最多 MAX_CONCURRENT_PROCESS_TESTS 个用例在起 daemon/forward。
+    let _slot = process_slot();
     let holder = TcpListener::bind("127.0.0.1:0").expect("holder bind");
     let listen_port = holder.local_addr().expect("addr").port();
     let daemon_port = allocate_tcp_port();
@@ -1210,6 +1271,8 @@ fn forward_should_report_local_port_in_use() {
 /// ⑩ `--list` / `--close`: 列表给出 addr/字节/连接数; close 后监听关闭且状态文件清理。
 #[test]
 fn forward_list_and_close_should_manage_the_session() {
+    // 真进程名额: 同时最多 MAX_CONCURRENT_PROCESS_TESTS 个用例在起 daemon/forward。
+    let _slot = process_slot();
     let server = HttpServer::start(b"x".to_vec());
     let daemon_port = allocate_tcp_port();
     let mut daemon = ChildGuard::new(spawn_control_daemon(daemon_port));
@@ -1313,6 +1376,8 @@ startup_guard_window_ms = 1000
 
 #[test]
 fn forward_should_carry_http_over_zenoh_session_bridge() {
+    // 真进程名额: 同时最多 MAX_CONCURRENT_PROCESS_TESTS 个用例在起 daemon/forward。
+    let _slot = process_slot();
     let server = HttpServer::start(b"zenoh-payload".to_vec());
     let (mut daemon, router_port, daemon_name) = spawn_zenoh_router_daemon();
     // daemon 的日志走 stderr; ready marker 只有在这里能看见。
@@ -1403,6 +1468,8 @@ fn forward_should_carry_http_over_zenoh_session_bridge() {
 /// `dial_policy = "any"`: 客户端**不再需要** `--allow-remote-host`, 直接建立转发。
 #[test]
 fn forward_should_dial_remote_host_under_daemon_any_policy() {
+    // 真进程名额: 同时最多 MAX_CONCURRENT_PROCESS_TESTS 个用例在起 daemon/forward。
+    let _slot = process_slot();
     let remote_ip = require_non_loopback_ipv4();
     let server = HttpServer::start_on(&format!("{remote_ip}:0"), b"daemon-any".to_vec());
     let daemon_port = allocate_tcp_port();
@@ -1430,6 +1497,8 @@ fn forward_should_dial_remote_host_under_daemon_any_policy() {
 /// 旧开关 `allow_non_loopback_dial = true` 仍然工作, 等价 `dial_policy = "any"`。
 #[test]
 fn forward_should_keep_legacy_allow_non_loopback_dial_working() {
+    // 真进程名额: 同时最多 MAX_CONCURRENT_PROCESS_TESTS 个用例在起 daemon/forward。
+    let _slot = process_slot();
     let remote_ip = require_non_loopback_ipv4();
     let server = HttpServer::start_on(&format!("{remote_ip}:0"), b"legacy".to_vec());
     let daemon_port = allocate_tcp_port();
@@ -1458,6 +1527,8 @@ fn forward_should_keep_legacy_allow_non_loopback_dial_working() {
 /// `allow_hosts` 命中放行、不命中拒绝, 且拒绝原因码点名的是白名单策略本身。
 #[test]
 fn forward_should_admit_allow_hosts_and_name_the_policy_on_miss() {
+    // 真进程名额: 同时最多 MAX_CONCURRENT_PROCESS_TESTS 个用例在起 daemon/forward。
+    let _slot = process_slot();
     let remote_ip = require_non_loopback_ipv4();
     let server = HttpServer::start_on(&format!("{remote_ip}:0"), b"allow-hosts".to_vec());
 
@@ -1525,6 +1596,8 @@ fn forward_should_admit_allow_hosts_and_name_the_policy_on_miss() {
 /// `@capabilities.port_forward` 在三种策略下各给出正确读数。
 #[test]
 fn forward_capabilities_should_report_the_daemon_dial_policy() {
+    // 真进程名额: 同时最多 MAX_CONCURRENT_PROCESS_TESTS 个用例在起 daemon/forward。
+    let _slot = process_slot();
     let cases: [(&str, &[(&str, &str)], &str); 3] = [
         ("loopback_only", &[], r#""dial_policy":"loopback_only""#),
         (
@@ -1579,6 +1652,8 @@ fn forward_capabilities_should_report_the_daemon_dial_policy() {
 /// 也不该把拒绝原因变成 `forward_remote_host_invalid`。
 #[test]
 fn forward_should_reject_policy_before_resolving_the_target() {
+    // 真进程名额: 同时最多 MAX_CONCURRENT_PROCESS_TESTS 个用例在起 daemon/forward。
+    let _slot = process_slot();
     let daemon_port = allocate_tcp_port();
     let mut daemon = ChildGuard::new(spawn_control_daemon(daemon_port));
     assert_daemon_ready(daemon_port);

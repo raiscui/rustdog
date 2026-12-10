@@ -112,6 +112,25 @@ for attempt in 1..=ATTEMPTS {
 - 全仓检索同一形态: 只有这一处是"断言端口空闲"; 其它 `free_tcp_port()` helper 是 bind 后立刻**自己使用**
   该号 (窗口更窄, 但仍属同一类赌时序, 未在本票改动)。
 
+## 同类问题: 并行用例里 spawn 真进程要限并发
+
+同一套用例的第二次红了另一个形态: `forward_should_carry_websocket_frames` 红在
+「forward 监听在 15s 预算内没起来」(`main` `5fc127c` 上 30 轮 1 红)。29(本仓实测 16) 个用例
+每个都 spawn 一个真 daemon + 一个真 forward 客户端, 默认并行 (`--test-threads` = CPU 数) 时
+十几个 daemon 同时启动 —— 小机器上就是资源争抢, 表现成"预算内没就绪"。
+
+判据与做法:
+
+- **夹具预算 (15s) 不是这类问题的解**: 争抢严重时预算再大也只是把红往后推, 而且掩盖真实的
+  资源不足。先限**同时启动**的数量, 再看预算够不够。
+- 用**读数**定上限: 先量 `--test-threads=1/2/4/8` 各自 20 轮的失败率与单轮耗时; 本仓实测该机器上
+  各档 0 失败、耗时 5.0s / 2.75s / 1.91s / 1.49s —— 读数只能定"代价", 定不出"失败阈值"时, 就取
+  一个**保守上限**并写明它保守 (本仓取 4: 峰值 8 个 spawned 进程, 只比不限并发慢 0.5s)。
+- 实现形态是**模块级信号量** (Mutex + Condvar, 每个用例开场占一个名额、drop 归还), 只限并发,
+  不串行化断言 —— 与 `parallel-test-global-state-single-lock` 的"共享状态要加锁"是两件事。
+- 诚实边界: 该机器上复现不了的 flake, 只能靠"原理上把并发压到机器吃得下的水平"来治; 是否真治住
+  得在出事的机器上看。
+
 ## 与相邻纪律的关系
 
 - [`parallel-test-global-state-single-lock`](../best-practices/parallel-test-global-state-single-lock.md):
