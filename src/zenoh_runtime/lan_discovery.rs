@@ -117,38 +117,42 @@ pub(super) fn probe(
     port: u16,
     broadcast: bool,
 ) -> io::Result<Vec<(Ipv4Addr, Identity)>> {
-    probe_targets(targets, port, broadcast.then_some(Ipv4Addr::BROADCAST))
+    let targets = (!broadcast).then_some(targets);
+    let destinations = broadcast
+        .then_some(Ipv4Addr::BROADCAST)
+        .into_iter()
+        .chain(targets.into_iter().flatten());
+    probe_targets(destinations, port, broadcast, |socket, bytes, target| {
+        socket.send_to(bytes, target)
+    })
 }
 
 fn probe_targets(
     targets: impl IntoIterator<Item = Ipv4Addr>,
     port: u16,
-    broadcast_destination: Option<Ipv4Addr>,
+    broadcast: bool,
+    send: impl Fn(&UdpSocket, &[u8], (Ipv4Addr, u16)) -> io::Result<usize>,
 ) -> io::Result<Vec<(Ipv4Addr, Identity)>> {
     let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
-    socket.set_broadcast(broadcast_destination.is_some())?;
+    socket.set_broadcast(broadcast)?;
     let mut request = [0; PACKET_BYTES];
     request[..MAGIC.len()].copy_from_slice(MAGIC);
     request[MAGIC.len()..HEADER_LEN].copy_from_slice(&rand::random::<[u8; 16]>());
     let mut sent = HashSet::new();
-    if let Some(destination) = broadcast_destination {
-        socket.send_to(&request, (destination, port))?;
-    } else {
-        for target in targets {
-            match socket.send_to(&request, (target, port)) {
-                Ok(_) => {
-                    sent.insert(target);
-                }
-                Err(err) => log::debug!("Zenoh LAN discovery {target}:{port}: {err}"),
+    for target in targets {
+        match send(&socket, &request, (target, port)) {
+            Ok(_) => {
+                sent.insert(target);
             }
+            Err(err) => log::debug!("Zenoh LAN discovery {target}:{port}: {err}"),
         }
-        if sent.is_empty() {
-            return Ok(Vec::new());
-        }
+    }
+    if sent.is_empty() {
+        return Ok(Vec::new());
     }
 
     let deadline = Instant::now()
-        + if broadcast_destination.is_some() {
+        + if broadcast {
             BROADCAST_WINDOW
         } else {
             SUBNET_WINDOW
@@ -162,7 +166,7 @@ fn probe_targets(
                 if (HEADER_LEN..=PACKET_BYTES).contains(&len)
                     && packet[..HEADER_LEN] == request[..HEADER_LEN]
                     && source.port() == port
-                    && (broadcast_destination.is_some() || sent.contains(source.ip())) =>
+                    && (broadcast || sent.contains(source.ip())) =>
             {
                 if let Ok(identity) = serde_json::from_slice(&packet[HEADER_LEN..len]) {
                     peers.push((*source.ip(), identity));
@@ -200,19 +204,30 @@ fn retry_receive(err: &io::Error) -> bool {
 mod tests {
     use super::*;
 
-    #[test]
-    fn broadcast_collects_responder_identities_without_a_host_broadcast_route() {
+    fn start_fixture() -> (Responder, u16) {
         let listen = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0);
         let socket = UdpSocket::bind(listen).unwrap();
         let port = socket.local_addr().unwrap().port();
-        let _responder = Responder::start_with_socket(
+        let responder = Responder::start_with_socket(
             socket,
             "test",
             "fixture.test",
             &["udp/127.0.0.1:17460".to_owned()],
         )
         .unwrap();
-        let peers = probe_targets([], port, Some(Ipv4Addr::LOCALHOST)).unwrap();
+        (responder, port)
+    }
+
+    #[test]
+    fn broadcast_collects_responder_identities_without_a_host_broadcast_route() {
+        let (_responder, port) = start_fixture();
+        let peers = probe_targets(
+            [Ipv4Addr::LOCALHOST],
+            port,
+            true,
+            |socket, request, target| socket.send_to(request, target),
+        )
+        .unwrap();
         assert_eq!(peers.len(), 1);
         let (source, identity) = &peers[0];
         assert_eq!(*source, Ipv4Addr::LOCALHOST);
@@ -221,5 +236,36 @@ mod tests {
         assert_eq!(identity.build, crate::build_info::BUILD_SHA);
         assert_eq!(identity.zenoh_listen, ["udp/127.0.0.1:17460"]);
         assert!(identity.relay.is_none());
+    }
+
+    #[test]
+    fn subnet_and_broadcast_still_discover_peers_after_a_destination_send_fails() {
+        let unreachable = Ipv4Addr::new(192, 0, 2, 1);
+        let (_responder, port) = start_fixture();
+        for broadcast in [false, true] {
+            let sent_bad = std::cell::Cell::new(false);
+            let peers = probe_targets(
+                [unreachable, Ipv4Addr::LOCALHOST],
+                port,
+                broadcast,
+                |socket, request, target| {
+                    if target.0 == unreachable {
+                        sent_bad.set(true);
+                        return Err(ErrorKind::HostUnreachable.into());
+                    }
+                    socket.send_to(request, target)
+                },
+            )
+            .unwrap();
+            assert!(sent_bad.get());
+            assert_eq!(peers.len(), 1);
+            assert_eq!(peers[0].0, Ipv4Addr::LOCALHOST);
+            assert_eq!(peers[0].1.name, "fixture.test");
+        }
+        assert!(probe_targets([unreachable], port, true, |_, _, _| {
+            Err(ErrorKind::HostUnreachable.into())
+        })
+        .unwrap()
+        .is_empty());
     }
 }
