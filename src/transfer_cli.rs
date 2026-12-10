@@ -75,6 +75,14 @@ pub(crate) trait LineExchange {
         None
     }
 
+    /// 这条连接上数据路径是否**曾**被切到 relay (传输层的路径事件台账)。
+    ///
+    /// 没有事件订阅的交换端返回 `false`: 拿不到迁移证据时不额外收紧结论, 由
+    /// `bulk_path_pin=false` 那一格如实声明"边界之间看不见"。
+    fn migrated_to_relay(&self) -> bool {
+        false
+    }
+
     /// 这条链路承载文件的那条连接, 它的直连地址是哪条探测给的 (`forward` / `reverse`)。
     ///
     /// `None` = 这条传输没有这个维度 (TCP / WebSocket / Zenoh) 或还没读到; 有 iroh 准入 lane 的
@@ -667,6 +675,11 @@ impl BulkPathRecorder {
         self.bracket
             .observe(observation.as_ref().and_then(|seen| seen.relay.as_ref()));
         self.relay_after = observation.and_then(|seen| seen.relay);
+        // 边界之间发生过迁移: 本端这一半**不许**再写 `direct` —— 字节可能已经走过 relay, 而
+        // 之前每次采样都是直连。与 daemon 侧的收尾是同一条规则 (§3.5)。
+        if exchange_peer.migrated_to_relay() {
+            self.path_class = PathClass::Relay;
+        }
     }
 
     /// 门禁判定: 用当前采样与"这条尝试曾否直连"查表 (§3.1)。
@@ -981,6 +994,10 @@ impl LineExchange for IrohExchange<'_> {
 
     fn observe_path(&self) -> Option<PathObservation> {
         Some(self.lane.borrow().observe())
+    }
+
+    fn migrated_to_relay(&self) -> bool {
+        self.lane.borrow().migrated_to_relay()
     }
 
     fn address_source(&self) -> Option<AddressSource> {
@@ -2078,6 +2095,8 @@ mod tests {
         end_failure_evidence: Option<Value>,
         /// `@put-file` 直接失败 (open 没被接受)。
         fail_open: bool,
+        /// 这条连接上发生过"数据路径被切到 relay" (传输层台账的读数, 不是边界采样)。
+        migrated: bool,
     }
 
     impl LoopbackPeer {
@@ -2093,7 +2112,14 @@ mod tests {
                 poison_after_chunk: None,
                 end_failure_evidence: None,
                 fail_open: false,
+                migrated: false,
             }
+        }
+
+        /// 模拟"边界采样全是直连, 但边界之间切过一次 relay"。
+        fn with_migration(mut self) -> Self {
+            self.migrated = true;
+            self
         }
 
         fn with_observations(mut self, observations: Vec<PathObservation>) -> Self {
@@ -2134,6 +2160,10 @@ mod tests {
     }
 
     impl LineExchange for LoopbackPeer {
+        fn migrated_to_relay(&self) -> bool {
+            self.migrated
+        }
+
         fn request(&self, line: &str) -> Result<Reply, ExchangeError> {
             self.seen_lines.lock().unwrap().push(line.to_string());
             if line.starts_with("@file-chunk:") {
@@ -2597,6 +2627,47 @@ mod tests {
         assert_eq!(value["relay_sample_available"], false);
         assert!(value["relay_tx_after"].is_null());
         assert!(value["concurrency_suspected"].is_null());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_client_half_never_reports_direct_after_a_migration() {
+        // 每个 chunk 边界都读到直连, 边界之间数据路径被切到 relay: 本端这一半**不许**写
+        // `direct`. 只靠边界采样时正是"静默改路后仍报 direct"的样子 —— 这里用交换端报告的
+        // 迁移读数把那一格钉住 (传输层的台账在生产上来自 `PathEvent::Selected`)。
+        let dir = scratch_dir("client-migration");
+        let local = dir.join("source.bin");
+        std::fs::write(&local, vec![3u8; 24]).unwrap();
+        let remote = dir.join("landed.bin");
+        let out = dir.join("bulk-path.json");
+
+        let peer = LoopbackPeer::new(8)
+            .with_observations(vec![PathObservation {
+                class: PathClass::Direct,
+                direct_addr: Some("127.0.0.1:4444".to_string()),
+                relay: None,
+            }])
+            .with_migration();
+        let mut recorder = BulkPathRecorder::new(
+            "attempt".to_string(),
+            PathCapability::PATH_AWARE_CHECKED_PER_CHUNK,
+            Some(out.clone()),
+        );
+        run_put_default_ids(
+            &peer,
+            &mut recorder,
+            &local,
+            &remote.to_string_lossy(),
+            false,
+        )
+        .unwrap();
+
+        let value: Value = serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
+        assert_eq!(value["endpoint"], "client");
+        assert_eq!(value["path_class"], "relay", "{value}");
+        // 没有 relay 字节读数时 verdict 是 `relay_sample_unavailable` (不是"零", 也不是
+        // "测到了 relay 字节"): 这一格只承诺"本端不写 direct"。
+        assert_eq!(value["verdict"], "relay_sample_unavailable", "{value}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

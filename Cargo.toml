@@ -37,6 +37,9 @@ igd-next = { version = "=0.17.1", default-features = false, features = ["aio_tok
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pemfile = "2.2.0"
 tokio = { version = "1.51.0", features = ["rt-multi-thread", "macros", "signal", "time"] }
+# iroh 的 `PathEventStream` 只实现 `Stream`; 消费连接路径事件流需要 `StreamExt::next`
+# (iroh 自己的文档也用 `n0_future::StreamExt`)。版本与 iroh 1.4.1 依赖树一致。
+n0-future = "0.3.2"
 enigo = "0.6.1"
 base64 = "0.22.1"
 image = { version = "0.25", default-features = false, features = ["jpeg"] }

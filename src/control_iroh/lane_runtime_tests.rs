@@ -548,10 +548,12 @@ fn serve_real_daemon_lane(
         let transport = ControlTransport::Iroh(IrohLineTransport::new(send, read, CONNECT));
         let probe = conn.clone();
         let peer = conn.remote_id();
+        let ledger = RelayLedger::start(&conn);
         let _ = tokio::task::spawn_blocking(move || {
             let sampler = PathSampler::Lane {
                 conn: &probe,
                 routable: false,
+                ledger: Some(&ledger),
             };
             let mut gate = BulkPathGate::new(ADMITTED_LANE_PATH_CAPABILITY);
             serve_admitted(transport, peer, "loopback", admission, &sampler, &mut gate)
