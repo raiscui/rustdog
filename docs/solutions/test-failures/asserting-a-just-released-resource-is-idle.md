@@ -115,9 +115,9 @@ for attempt in 1..=ATTEMPTS {
 ## 同类问题: 并行用例里 spawn 真进程要限并发
 
 同一套用例的第二次红了另一个形态: `forward_should_carry_websocket_frames` 红在
-「forward 监听在 15s 预算内没起来」(`main` `5fc127c` 上 30 轮 1 红)。29(本仓实测 16) 个用例
-每个都 spawn 一个真 daemon + 一个真 forward 客户端, 默认并行 (`--test-threads` = CPU 数) 时
-十几个 daemon 同时启动 —— 小机器上就是资源争抢, 表现成"预算内没就绪"。
+「forward 监听在 15s 预算内没起来」(`main` `5fc127c` 上 30 轮 1 红)。`tests/control_forward.rs`
+的 16 个用例每个都 spawn 一个真 daemon + 一个真 forward 客户端, 默认并行 (`--test-threads`
+= CPU 数) 时十几个 daemon 同时启动 —— 小机器上就是资源争抢, 表现成"预算内没就绪"。
 
 判据与做法:
 
