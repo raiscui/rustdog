@@ -55,6 +55,15 @@ mod rdog_binary;
 
 use rdog_binary::rdog_binary_path;
 
+/// daemon 首次就绪 (端口真正开始监听) 的等待上限 —— 这是**夹具预算**, 不是产品时延指标。
+///
+/// 负载 CI runner 上进程冷启 (落盘二进制 + 动态库 + 临时目录) 会超过 3s:
+/// 2026-12-10 PR #242 的 macOS job 上 `recording_auto_stop_survives_owner_disconnect_and_reconnect`
+/// 报了 `daemon never started listening`, 而同 job 另 5 条 recording 用例通过 —— 是就绪预算
+/// 太短, 不是被测行为坏。这里对齐 RAI-1530/#239 给 forward 真进程用例定的 15s。
+/// 产品侧的行为预算 (会话断后关闭 5s、auto-stop 探测等) 不在这里放宽 (RAI-1610)。
+const STARTUP_BUDGET: Duration = Duration::from_secs(15);
+
 fn is_port_listening(port: u16) -> bool {
     let probe = TcpStream::connect_timeout(
         &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
@@ -128,6 +137,14 @@ fn spawn_recording_child(
     port: u16,
     recording_root: &std::path::Path,
 ) -> Child {
+    // daemon 的 stdout/stderr 落到 recording_root 下的文件: 就绪等待失败时要把它带进
+    // panic —— 只报「never listening」会让负载 CI 上的冷启失败失去原因 (RAI-1530/#239
+    // 同形, RAI-1610 补到这里)。daemon 日志走 stderr (见 src/main.rs 的 LogTarget::Stderr),
+    // stdout 在这个模式里为空; 两份都收, panic 里各带一段尾巴。
+    let stdout = std::fs::File::create(recording_root.join("daemon.stdout"))
+        .expect("daemon stdout file should create");
+    let stderr = std::fs::File::create(recording_root.join("daemon.stderr"))
+        .expect("daemon stderr file should create");
     match Command::new(binary)
         .arg("daemon")
         .env("RDOG_ZENOH__ENABLED", "false")
@@ -140,8 +157,8 @@ fn spawn_recording_child(
         .env("RDOG_INBOUND__MODE", "control")
         .env("RDOG_RECORDING_DIR", &recording_root)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stdout(Stdio::from(stdout))
+        .stderr(Stdio::from(stderr))
         .spawn()
     {
         Ok(child) => child,
@@ -150,6 +167,35 @@ fn spawn_recording_child(
             panic!("daemon should start: {error}");
         }
     }
+}
+
+/// 读一段末尾输出: 就绪等待失败时用它把 daemon 最后几行带进 panic。
+fn output_tail(path: &std::path::Path) -> String {
+    let Ok(text) = fs::read_to_string(path) else {
+        return "<没有输出: 进程没起来就已经失败>".to_owned();
+    };
+    let tail: String = text
+        .chars()
+        .rev()
+        .take(2_000)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    if tail.trim().is_empty() {
+        "<空>".to_owned()
+    } else {
+        tail
+    }
+}
+
+/// daemon 就绪失败的原因抄本: stdout / stderr 各一段尾巴。
+fn daemon_output_tail(recording_root: &std::path::Path) -> String {
+    format!(
+        "stdout tail:\n{}\nstderr tail:\n{}",
+        output_tail(&recording_root.join("daemon.stdout")),
+        output_tail(&recording_root.join("daemon.stderr")),
+    )
 }
 
 /// Spawn a TCP control daemon wired to a unique recording dir.
@@ -174,6 +220,7 @@ fn spawn_recording_daemon() -> (RecordingDaemon, u16, PathBuf) {
         port
     ));
     fs::create_dir_all(&recording_root).expect("recording root should create");
+    let started = Instant::now();
     let child = spawn_recording_child(&rdog_binary_path(), port, &recording_root);
 
     let mut daemon = RecordingDaemon {
@@ -182,10 +229,13 @@ fn spawn_recording_daemon() -> (RecordingDaemon, u16, PathBuf) {
         recording_root: recording_root.clone(),
     };
 
-    assert!(
-        wait_until_port_is_busy(&mut daemon.child, port, Duration::from_secs(3)),
-        "daemon never started listening on port {port}",
-    );
+    if !wait_until_port_is_busy(&mut daemon.child, port, STARTUP_BUDGET) {
+        panic!(
+            "daemon never started listening on port {port} within {STARTUP_BUDGET:?} (waited {:?})\n{}",
+            started.elapsed(),
+            daemon_output_tail(&recording_root),
+        );
+    }
     assert!(
         wait_until_daemon_answers(port, Duration::from_secs(20)),
         "daemon never answered a @ping probe on port {port}",
