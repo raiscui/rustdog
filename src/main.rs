@@ -279,10 +279,19 @@ fn run(opts: input::Opts) -> Result<(), String> {
             subnet,
             broadcast,
             port,
+            directory,
+            iroh_config,
             probe,
             json,
-        } => zenoh_runtime::peers::run(entry_point, subnet.as_deref(), broadcast, port, probe, json)
-            .map_err(|err| err.to_string())?,
+        } => {
+            if let (Some(directory), Some(profile)) = (directory, iroh_config) {
+                control_iroh::run_peers(&profile, &directory, json, probe)
+                    .map_err(|err| err.to_string())?;
+            } else {
+                zenoh_runtime::peers::run(entry_point, subnet.as_deref(), broadcast, port, probe, json)
+                    .map_err(|err| err.to_string())?;
+            }
+        }
         Command::Forward {
             url,
             transport,

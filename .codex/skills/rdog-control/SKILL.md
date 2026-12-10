@@ -438,6 +438,21 @@ curl --noproxy '*' http://127.0.0.1:18080/
 `src/config.rs::DEFAULT_LAN_DISCOVERY_PORT`, 单播范围与探测预算分别见
 `src/zenoh_runtime/peers.rs` 和 `src/zenoh_runtime/lan_discovery.rs`。
 
+## 跨机 iroh 云目录
+
+已配置 iroh client profile 和目录读者密钥时，用一条命令列出该云目录中的全部有效注册：
+
+```bash
+rdog peers --directory https://relay.example.com:7001 --iroh-config client.json --json
+rdog peers --directory https://relay.example.com:7001 --iroh-config client.json --json --probe
+```
+
+URL 用 profile 的 `directory.relay.url`；直接拨号的 profile 用 `iroh://IP:PORT`。
+只列在这个目录注册且租约未过期的主机，不扫描 LAN，也不保证条目仍可连接或已授权控制。
+不探测时 `[]` 表示目录返回空列表，目录不可达则非零退出并指出 URL。需要验证连接时才加
+`--probe`：每台主机一次 `@ping`，报告观测到的 `direct` / `relay` 和 RTT；读不到路径则为
+`unknown`，没有有效 pong 就没有 RTT。字段契约见 [iroh 只读目录协议](../../../specs/rdog-crossnet-p1-readonly.md#枚举目录注册项)。
+
 ## Port Forward (remote loopback -> local loopback)
 
 远端绑在 loopback 上的调试面 (Chrome CDP、dev HTTP API、本地 MCP) 用一条转发搬到本机:

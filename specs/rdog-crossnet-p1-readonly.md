@@ -12,6 +12,25 @@
 
 这是 #114 的单进程、静态名称所有权验证。不实现全局唯一性、分布式仲裁、同一密钥被多个进程复用时的实例 fencing、注销协议或生产离线语义。
 
+### 枚举目录注册项
+
+`{"op":"list"}` 返回 `{"status":"list","entries":[...]}`。每项含 `name`、`endpoint_id`、`relay`、
+`candidates`、`generation` 和 `lease_remaining_ms`，字段定义见
+[DirectoryEntry](../src/control_iroh.rs)。目录按名称返回此刻所有未过期的租约，不包含仅配置了所有者但
+尚未注册的名称。没有记录 generation 的旧注册项返回 `null`。`List` 和 `Lookup` 共用读者白名单；
+拒绝返回 `iroh_lookup_denied`。空目录返回 `entries:[]`，不是错误。
+
+`rdog peers --directory <url> --iroh-config <profile>` 只列这一个目录的已注册主机。`<url>` 与
+profile 中的目录拨号方式一致：通过 relay 时用 `directory.relay.url`，直接拨号时用
+`iroh://IP:PORT`。目录身份和 relay 的受信任证书仍来自 profile，命令不会因为 URL 变更而替换它们。
+默认表格显示短 endpoint ID 和距最近一次注册或续租的时间，`--json` 返回数组；目录不可达时
+非零退出并指出 URL。
+
+`--probe` 用目录返回的地址和 profile 的路径策略逐项发一次 `@ping`。收到有效 pong 才报告
+应用层 RTT，路径来自该次 ping 的 iroh 连接观测，而不是目录拨号方式或 profile 期望值；
+拿不到路径时为 `unknown`。未收到有效 pong 时 RTT 为 `null`，该项附带错误，但不从列表移除。
+能列出名称不代表有权探测或能够连到该主机。
+
 ## 会话准入
 
 目录查找、relay 接入、daemon 的目标授权分别判定。允许查找或使用 relay 不等于有权向目标发请求。daemon 在 iroh 握手完成后根据 `Connection::remote_id()` 和本目标名单判定，不信任请求里自行声明的身份。拒绝发生在解析应用帧之前，使用 `DENIED_CODE` / `DENIED`，没有成功 pong。获准会话也只接受一条通过既有 parser 的 `ControlCommand::Ping`。回复由既有 ping handler 和 `ControlPeerSession` 经 `ControlTransport::Iroh` 发送；没有通用 dispatcher、shell、文件或其他命令接入。
