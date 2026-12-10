@@ -7,7 +7,6 @@ use std::{
 
 use serde::Serialize;
 use tokio::task::JoinSet;
-use tracing::instrument::WithSubscriber;
 use zenoh::config::EndPoint;
 
 use super::{
@@ -51,20 +50,14 @@ pub(crate) fn run(
     json: bool,
 ) -> io::Result<()> {
     let lan_probe = broadcast || subnet.is_some();
-    if port.is_some() && !lan_probe {
+    let scout = entry_points.is_empty() && !lan_probe;
+    if port.is_some() && !lan_probe && !entry_points.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "--port 需要 --broadcast 或 --subnet",
+            "--port 只用于 UDP 身份发现，不能单独配合 --entry-point",
         ));
     }
-    let mut endpoints = BTreeMap::new();
-    if entry_points.is_empty() && !lan_probe {
-        endpoints.extend(
-            scout_peer_endpoints(DISCOVERY_WINDOW)?
-                .into_iter()
-                .map(|endpoint| (endpoint, false)),
-        );
-    }
+    let mut endpoints = BTreeSet::new();
     for endpoint in entry_points {
         endpoint.parse::<EndPoint>().map_err(|err| {
             io::Error::new(
@@ -72,12 +65,32 @@ pub(crate) fn run(
                 format!("无效的 --entry-point {endpoint}: {err}"),
             )
         })?;
-        endpoints.insert(endpoint, true);
+        endpoints.insert(endpoint);
     }
 
+    let scouted_ips = if scout {
+        scout_peer_endpoints(DISCOVERY_WINDOW)?
+            .iter()
+            .filter_map(|endpoint| match parse_network_locator(endpoint) {
+                Some((_, SocketAddr::V4(address))) if is_probe_ip(address.ip()) => {
+                    Some(*address.ip())
+                }
+                _ => None,
+            })
+            .collect::<BTreeSet<_>>()
+    } else {
+        BTreeSet::new()
+    };
+    let mut targets = subnet
+        .map(subnet_hosts)
+        .transpose()?
+        .into_iter()
+        .flatten()
+        .chain(scouted_ips)
+        .peekable();
+    let udp_probe = broadcast || targets.peek().is_some();
     let mut peers = PeerList::new();
-    if lan_probe {
-        let targets = subnet.map(subnet_hosts).transpose()?.into_iter().flatten();
+    if udp_probe {
         let port = port.unwrap_or(DEFAULT_LAN_DISCOVERY_PORT);
         for (source, identity) in lan_discovery::probe(targets, port, broadcast)? {
             if validate_daemon_name(&identity.name).is_err()
@@ -112,13 +125,19 @@ pub(crate) fn run(
         .worker_threads(1)
         .enable_all()
         .build()?;
-    runtime.block_on(query_endpoints(endpoints, &mut peers))?;
+    runtime.block_on(query_endpoints(endpoints, &mut peers, active_probe))?;
     let mut peers = peers.into_values().collect::<Vec<_>>();
     if active_probe {
         runtime.block_on(ping_peers(&mut peers))?;
     }
+    let no_reply = udp_probe && peers.is_empty();
     if json {
+        if no_reply {
+            eprintln!("UDP 身份探测无人应答");
+        }
         println!("{}", serde_json::to_string(&peers)?);
+    } else if no_reply {
+        println!("UDP 身份探测无人应答");
     } else {
         print_table(peers, active_probe);
     }
@@ -196,69 +215,60 @@ fn subnet_hosts(cidr: &str) -> io::Result<impl Iterator<Item = Ipv4Addr>> {
     let skip_boundary = u32::from(prefix < 31);
     Ok((network + skip_boundary..=broadcast - skip_boundary)
         .map(Ipv4Addr::from)
-        .filter(|ip| !ip.is_multicast() && !ip.is_broadcast() && !ip.is_unspecified()))
+        .filter(is_probe_ip))
+}
+
+fn is_probe_ip(ip: &Ipv4Addr) -> bool {
+    !ip.is_multicast() && !ip.is_broadcast() && !ip.is_unspecified()
 }
 
 async fn query_endpoints(
-    endpoints: BTreeMap<String, bool>,
+    endpoints: BTreeSet<String>,
     peers: &mut PeerList,
+    active_probe: bool,
 ) -> io::Result<()> {
     let mut endpoints = endpoints.into_iter();
     let mut pending = JoinSet::new();
-    let mut queried = false;
-    let mut scout_query_failure = None;
+    let mut probe_failure = None;
     loop {
         while pending.len() < MAX_IN_FLIGHT {
-            let Some((endpoint, explicit)) = endpoints.next() else {
+            let Some(endpoint) = endpoints.next() else {
                 break;
             };
             pending.spawn(async move {
-                let probe = query_endpoint(&endpoint);
-                let result = if explicit {
-                    probe.await
-                } else {
-                    probe
-                        .with_subscriber(tracing::subscriber::NoSubscriber::default())
-                        .await
-                };
-                (endpoint, explicit, result)
+                let result = query_endpoint(&endpoint, active_probe).await;
+                (endpoint, result)
             });
         }
         let Some(result) = pending.join_next().await else {
             break;
         };
-        let (endpoint, explicit, result) = result.map_err(io::Error::other)?;
+        let (endpoint, result) = result.map_err(io::Error::other)?;
         match result {
             Ok(identities) => {
-                queried = true;
                 let address = parse_network_locator(&endpoint).map(|(_, address)| address.ip());
                 for identity in identities {
                     let peer = observe(peers, identity, address);
                     peer.entry_points.insert(endpoint.clone());
-                    if explicit {
-                        peer.probe_endpoint.get_or_insert_with(|| endpoint.clone());
-                    }
+                    peer.probe_endpoint.get_or_insert_with(|| endpoint.clone());
                 }
             }
-            Err(err) if explicit => eprintln!("Zenoh {endpoint}: {err}"),
-            Err(err) => {
-                log::debug!("Zenoh {endpoint}: {err}");
-                scout_query_failure.get_or_insert((endpoint, err));
+            Err(err) if active_probe && probe_failure.is_none() => {
+                probe_failure = Some(io::Error::new(err.kind(), format!("Zenoh {endpoint}: {err}")));
             }
+            Err(err) => eprintln!("Zenoh {endpoint}: {err}"),
         }
     }
-    if !queried {
-        if let Some((endpoint, err)) = scout_query_failure {
-            return Err(io::Error::new(
-                err.kind(),
-                format!("Zenoh 发现失败，未能查询任何组播发现的路由器 (例如 {endpoint}: {err})"),
-            ));
+    if let Some(err) = probe_failure {
+        if peers.values().all(|peer| peer.probe_endpoint.is_none()) {
+            return Err(err);
         }
+        eprintln!("{err}");
     }
     Ok(())
 }
 
-async fn open_session(endpoint: &str) -> io::Result<zenoh::Session> {
+async fn open_session(endpoint: &str, active_probe: bool) -> io::Result<zenoh::Session> {
     let mut config = client_session_config(&[endpoint.to_owned()])?;
     for (key, value) in [
         ("scouting/multicast/enabled", "false".to_owned()),
@@ -272,11 +282,21 @@ async fn open_session(endpoint: &str) -> io::Result<zenoh::Session> {
             .insert_json5(key, &value)
             .map_err(|err| io::Error::other(format!("Zenoh {key}: {err}")))?;
     }
-    zenoh::open(config).await.map_err(client_open_error)
+    zenoh::open(config).await.map_err(|err| {
+        if !active_probe {
+            return client_open_error(err);
+        }
+        io::Error::other(format!(
+            "{err}\n连接超时或不可达时, 请核对监听入口和网络。\n\
+             若日志显示握手被拒, 常见原因是两端 auth.toml 不是同一组, 也可能是目标未准入。\
+             请通过安全渠道把目标机的 auth.toml 放到客户端隔离 HOME 的 .rdog/ 下 \
+             (Windows 使用 USERPROFILE), 或使用与目标相同的 RDOG_AUTH_USER / RDOG_AUTH_PASSWORD。"
+        ))
+    })
 }
 
-async fn query_endpoint(endpoint: &str) -> io::Result<Vec<(String, String)>> {
-    let session = open_session(endpoint).await?;
+async fn query_endpoint(endpoint: &str, active_probe: bool) -> io::Result<Vec<(String, String)>> {
+    let session = open_session(endpoint, active_probe).await?;
     let replies = session
         .liveliness()
         .get(format!("{KEYEXPR_ROOT}/*/daemon/*/member/*/alive"))
@@ -340,7 +360,7 @@ async fn ping_peers(peers: &mut [Peer]) -> io::Result<()> {
 }
 
 async fn ping_peer(endpoint: &str, control_key: String) -> io::Result<(u64, Option<String>)> {
-    let session = open_session(endpoint).await?;
+    let session = open_session(endpoint, true).await?;
     let started = Instant::now();
     let replies = session
         .get(control_key)
