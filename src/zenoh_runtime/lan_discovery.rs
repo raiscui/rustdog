@@ -1,0 +1,181 @@
+use std::{
+    collections::HashSet,
+    io::{self, ErrorKind},
+    net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+use serde::{Deserialize, Serialize};
+
+const MAGIC: &[u8; 12] = b"rdog-peers/1";
+const HEADER_LEN: usize = MAGIC.len() + 16;
+const PACKET_BYTES: usize = 1024;
+const SUBNET_WINDOW: Duration = Duration::from_millis(250);
+const BROADCAST_WINDOW: Duration = Duration::from_secs(1);
+const STOP_POLL: Duration = Duration::from_millis(100);
+
+#[derive(Deserialize, Serialize)]
+pub(super) struct Identity {
+    pub namespace: String,
+    pub name: String,
+    pub build: String,
+    pub zenoh_listen: Vec<String>,
+    pub relay: Option<String>,
+}
+
+pub(crate) struct Responder {
+    stop: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl Responder {
+    pub(crate) fn start(
+        listen: SocketAddrV4,
+        namespace: &str,
+        name: &str,
+        zenoh_listen: &[String],
+    ) -> io::Result<Self> {
+        let mut endpoints = zenoh_listen
+            .iter()
+            .filter_map(|endpoint| {
+                let (protocol, address) = parse_network_locator(endpoint)?;
+                Some(format!("{protocol}/{address}"))
+            })
+            .collect::<Vec<_>>();
+        endpoints.sort_unstable();
+        endpoints.dedup();
+        let identity = serde_json::to_vec(&Identity {
+            namespace: namespace.to_owned(),
+            name: name.to_owned(),
+            build: crate::build_info::BUILD_SHA.to_owned(),
+            zenoh_listen: endpoints,
+            relay: None,
+        })?;
+        if HEADER_LEN + identity.len() > PACKET_BYTES {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "Zenoh LAN discovery identity exceeds packet limit",
+            ));
+        }
+        let socket = UdpSocket::bind(listen)?;
+        socket.set_read_timeout(Some(STOP_POLL))?;
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let handle = Arc::clone(&stop);
+        let worker = thread::Builder::new()
+            .name("rdog-discovery".into())
+            .spawn(move || {
+                let mut request = [0; u16::MAX as usize];
+                let mut reply = [0; PACKET_BYTES];
+                reply[HEADER_LEN..HEADER_LEN + identity.len()].copy_from_slice(&identity);
+                while !handle.load(Ordering::Relaxed) {
+                    match socket.recv_from(&mut request) {
+                        Ok((PACKET_BYTES, source)) if request.starts_with(MAGIC) => {
+                            reply[..HEADER_LEN].copy_from_slice(&request[..HEADER_LEN]);
+                            let _ = socket.send_to(&reply[..HEADER_LEN + identity.len()], source);
+                        }
+                        Ok(_) => (),
+                        Err(err) if timeout(&err) || retry_receive(&err) => (),
+                        Err(err) => {
+                            log::warn!("Zenoh LAN discovery responder stopped: {err}");
+                            break;
+                        }
+                    }
+                }
+            })?;
+        Ok(Self {
+            stop,
+            worker: Some(worker),
+        })
+    }
+}
+
+impl Drop for Responder {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+pub(super) fn probe(
+    targets: impl IntoIterator<Item = Ipv4Addr>,
+    port: u16,
+    broadcast: bool,
+) -> io::Result<Vec<(Ipv4Addr, Identity)>> {
+    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+    socket.set_broadcast(broadcast)?;
+    let mut request = [0; PACKET_BYTES];
+    request[..MAGIC.len()].copy_from_slice(MAGIC);
+    request[MAGIC.len()..HEADER_LEN].copy_from_slice(&rand::random::<[u8; 16]>());
+    let mut sent = HashSet::new();
+    if broadcast {
+        socket.send_to(&request, (Ipv4Addr::BROADCAST, port))?;
+    } else {
+        for target in targets {
+            match socket.send_to(&request, (target, port)) {
+                Ok(_) => {
+                    sent.insert(target);
+                }
+                Err(err) => log::debug!("Zenoh LAN discovery {target}:{port}: {err}"),
+            }
+        }
+        if sent.is_empty() {
+            return Ok(Vec::new());
+        }
+    }
+
+    let deadline = Instant::now()
+        + if broadcast {
+            BROADCAST_WINDOW
+        } else {
+            SUBNET_WINDOW
+        };
+    let mut packet = [0; u16::MAX as usize];
+    let mut peers = Vec::new();
+    while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+        socket.set_read_timeout(Some(remaining.max(Duration::from_millis(1))))?;
+        match socket.recv_from(&mut packet) {
+            Ok((len, SocketAddr::V4(source)))
+                if (HEADER_LEN..=PACKET_BYTES).contains(&len)
+                    && packet[..HEADER_LEN] == request[..HEADER_LEN]
+                    && source.port() == port
+                    && (broadcast || sent.contains(source.ip())) =>
+            {
+                if let Ok(identity) = serde_json::from_slice(&packet[HEADER_LEN..len]) {
+                    peers.push((*source.ip(), identity));
+                }
+            }
+            Ok(_) => (),
+            Err(err) if retry_receive(&err) => (),
+            Err(err) if timeout(&err) => break,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(peers)
+}
+
+pub(super) fn parse_network_locator(endpoint: &str) -> Option<(&str, SocketAddr)> {
+    let (protocol, address) = endpoint.split_once('/')?;
+    if !matches!(protocol, "udp" | "tcp" | "tls") {
+        return None;
+    }
+    Some((protocol, address.split(['#', '?']).next()?.parse().ok()?))
+}
+
+fn timeout(err: &io::Error) -> bool {
+    matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
+}
+
+fn retry_receive(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        ErrorKind::Interrupted | ErrorKind::ConnectionReset
+    )
+}

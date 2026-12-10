@@ -679,6 +679,152 @@ fn render_session_bridge_payload(session_id: &str, line: &str) -> String {
 }
 
 #[test]
+fn peers_should_list_each_authenticated_router_and_deduplicate_entries() {
+    let first = unique_name("peer-a");
+    let second = unique_name("peer-b");
+    let (mut daemon_a, config_a, entry_a, output_a) =
+        start_zenoh_daemon_with_combined_output(&first, allocate_tcp_port());
+    let (mut daemon_b, config_b, entry_b, output_b) =
+        start_zenoh_daemon_with_combined_output(&second, allocate_tcp_port());
+    let ready = |daemon: &mut Child, output: &Arc<Mutex<String>>| {
+        wait_until_output_contains(
+            daemon,
+            output,
+            "zenoh router daemon ready",
+            Duration::from_secs(8),
+        )
+    };
+    let result = (|| {
+        ready(&mut daemon_a, &output_a)?;
+        ready(&mut daemon_b, &output_b)?;
+        let peers = Command::new(rdog_binary_path())
+            .env("HOME", test_isolated_home())
+            .env_remove("RDOG_AUTH_USER")
+            .env_remove("RDOG_AUTH_PASSWORD")
+            .args([
+                "peers",
+                "--json",
+                "--probe",
+                "--entry-point",
+                &entry_b,
+                "--entry-point",
+                &entry_a,
+                "--entry-point",
+                &entry_b,
+            ])
+            .output()
+            .map_err(|err| err.to_string())?;
+        let wrong_auth = Command::new(rdog_binary_path())
+            .env("HOME", test_isolated_home())
+            .env("RDOG_AUTH_USER", "wrong-user")
+            .env("RDOG_AUTH_PASSWORD", "wrong-test-password")
+            .args(["control", "--entry-point", &entry_a, &first, "@ping"])
+            .output()
+            .map_err(|err| err.to_string())?;
+        Ok::<_, String>((peers, wrong_auth))
+    })();
+    stop_child(&mut daemon_a);
+    stop_child(&mut daemon_b);
+    let _ = fs::remove_file(config_a);
+    let _ = fs::remove_file(config_b);
+
+    let (peers, wrong_auth) = result.expect("two daemons should report ready");
+    assert!(peers.status.success(), "{peers:?}");
+    let rows: serde_json::Value = serde_json::from_slice(&peers.stdout).expect("peers JSON array");
+    let rows = rows.as_array().expect("peers array");
+    assert_eq!(rows.len(), 2, "{peers:?}");
+    for (row, name, entry) in [(&rows[0], first, entry_a), (&rows[1], second, entry_b)] {
+        assert_eq!(row["namespace"], "lab");
+        assert_eq!(row["name"], name);
+        assert_eq!(row["entry_points"], serde_json::json!([entry]));
+        assert!(row["build"].is_string(), "{row}");
+        assert!(row["rtt_ms"].is_u64(), "{row}");
+    }
+    assert!(!wrong_auth.status.success(), "{wrong_auth:?}");
+    let diagnostic = String::from_utf8_lossy(&wrong_auth.stderr);
+    assert!(diagnostic.contains("Unable to connect"), "{diagnostic}");
+    assert!(
+        diagnostic.contains("~/.rdog/auth.toml")
+            && diagnostic.contains("RDOG_AUTH_USER / RDOG_AUTH_PASSWORD"),
+        "{diagnostic}"
+    );
+}
+
+#[test]
+fn peers_should_return_empty_json_when_no_daemon_is_listening() {
+    let entrypoint = format!("tcp/127.0.0.1:{}", allocate_tcp_port());
+    let output = Command::new(rdog_binary_path())
+        .env("HOME", test_isolated_home())
+        .args(["peers", "--entry-point", &entrypoint, "--json"])
+        .output()
+        .expect("rdog peers should run");
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"[]\n");
+}
+
+#[test]
+fn peers_should_discover_identity_without_credentials_by_subnet_or_broadcast() {
+    let subnet_name = unique_name("subnet");
+    let broadcast_name = unique_name("broadcast");
+    let reserve_port = || std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+    let port_a = reserve_port();
+    let port_b = reserve_port();
+    let port_number = |socket: &std::net::UdpSocket| socket.local_addr().unwrap().port().to_string();
+    let subnet_port = port_number(&port_a);
+    let broadcast_port = port_number(&port_b);
+    drop((port_a, port_b));
+    let start = |name: &str, port: &str| {
+        start_zenoh_daemon_with_combined_output_and_env(
+            name,
+            allocate_tcp_port(),
+            &[("RDOG_ZENOH__DISCOVERY__PROBE_LISTEN", &format!("0.0.0.0:{port}"))],
+        )
+    };
+    let (mut daemon_a, config_a, entry_a, output_a) = start(&subnet_name, &subnet_port);
+    let (mut daemon_b, config_b, _, output_b) = start(&broadcast_name, &broadcast_port);
+    let result = (|| {
+        for (daemon, output) in [(&mut daemon_a, &output_a), (&mut daemon_b, &output_b)] {
+            wait_until_output_contains(daemon, output, "zenoh router daemon ready", Duration::from_secs(8))?;
+        }
+        let discover = |args: &[&str]| {
+            Command::new(rdog_binary_path())
+                .env("HOME", test_isolated_home())
+                .env("RDOG_AUTH_USER", "wrong-user")
+                .env("RDOG_AUTH_PASSWORD", "wrong-test-password")
+                .args(["peers", "--json"])
+                .args(args)
+                .output()
+                .map_err(|err| err.to_string())
+        };
+        Ok::<_, String>([
+            discover(&["--subnet", "127.0.0.1/32", "--port", &subnet_port])?,
+            discover(&["--broadcast", "--port", &broadcast_port])?,
+        ])
+    })();
+    stop_child(&mut daemon_a);
+    stop_child(&mut daemon_b);
+    let _ = fs::remove_file(config_a);
+    let _ = fs::remove_file(config_b);
+
+    let [subnet, broadcast] = result.expect("two discovery daemons should report ready");
+    for (output, name) in [(&subnet, subnet_name), (&broadcast, broadcast_name)] {
+        assert!(output.status.success(), "{output:?}");
+        let rows: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(rows.len(), 1, "{output:?}");
+        let row = &rows[0];
+        assert_eq!(row["namespace"], "lab");
+        assert_eq!(row["name"], name);
+        assert!(row["build"].is_string(), "{row}");
+        assert!(row["last_seen"].is_u64(), "{row}");
+        assert!(row["relay"].is_null(), "{row}");
+        assert!(row.get("rtt_ms").is_none(), "{row}");
+    }
+    let rows: Vec<serde_json::Value> = serde_json::from_slice(&subnet.stdout).unwrap();
+    assert_eq!(rows[0]["address"], "127.0.0.1");
+    assert_eq!(rows[0]["entry_points"], serde_json::json!([entry_a]));
+}
+
+#[test]
 fn control_should_use_single_positional_name_as_zenoh_target() {
     let daemon_name = unique_name("short");
     let listen_port = allocate_tcp_port();
