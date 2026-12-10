@@ -13,6 +13,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use n0_future::StreamExt;
+
 use iroh::{
     endpoint::{
         presets, Connection, ConnectionError, LocalTransportAddr, PortmapperConfig, RecvStream,
@@ -68,6 +70,9 @@ mod lane_runtime_tests;
 
 #[cfg(test)]
 mod direct_probe_tests;
+
+#[cfg(test)]
+mod relay_ledger_tests;
 
 #[cfg(test)]
 mod bulk_prewarm_tests;
@@ -663,12 +668,19 @@ const PATH_SAMPLE_STEP: Duration = Duration::from_millis(50);
 /// (relay / 读不出 / 先 direct 后掉 relay) 在回环里造不出来, 而它们正是门禁的
 /// 主体。把读数做成可按顺序钉住的, 而不是把判定逻辑抄第二份进测试。
 enum PathSampler<'a> {
-    Lane { conn: &'a Connection, routable: bool },
+    Lane {
+        conn: &'a Connection,
+        routable: bool,
+        /// 这条连接的路径事件台账; `None` = 没订阅 (结论只会更保守)。
+        ledger: Option<&'a RelayLedger>,
+    },
     #[cfg(test)]
     Script {
         readings: Mutex<Vec<PathClass>>,
         /// 每次 `relay_read()` 取一个读数; `None` = 这一读"读不到" (用来钉住"未采样不是零")。
         relay: Mutex<Vec<Option<RelayReading>>>,
+        /// 钉住"这条连接上发生过迁移": 生产侧由 [`RelayLedger`] 的 `SelectedRelay` 置位。
+        migrated: Mutex<bool>,
     },
 }
 
@@ -678,6 +690,142 @@ enum PathSampler<'a> {
 /// **未关闭**的 path, 一次在 `before` 时在场、`after` 前关掉的 relay path, 它的字节已经从快照里
 /// 消失 —— 那种读数是"少算了", 与前一次读数相减会得到一个假的零。所以在场集合对不上时整份读数作废
 /// (`None`), 不是拿剩下的 path 凑一个数。
+/// 一条连接生命周期内的 relay path 台账, 由 [`Connection::path_events`] 驱动 (RAI-501)。
+///
+/// 它回答两个 `paths()` 答不了的问题:
+///
+/// 1. **在括号内部开了又关的 relay path 走了多少字节**. `PathList` 只保留未关闭的 path, 这种 path
+///    在 `before` 与 `after` 两个快照里都不存在 —— §4.3 曾如实登记"这条检测不出来"。iroh 1.4.1 的
+///    [`PathEvent::Closed`] 把关闭时刻的最终统计内联交出, 所以现在这类字节可以入账, 而不是让整份
+///    读数作废。
+/// 2. **数据路径有没有被切到 relay**. `paths()` 是事后快照, 采样点之间的迁移它看不见; 事件流是
+///    连续的, `PathEvent::Selected` 落在 relay 上就说明排队与重传的字节可能已经改走 relay ——
+///    这正是 `bulk_path_pin=false` 至今无法否认的那一格 (§3.5)。
+///
+/// **它不是 pin**: 事件只能"事后知道并拒绝继续", 不能禁止迁移发生, 也拦不住迁移瞬间在途的字节。
+/// 所以台账让结论更保守 (`relay` 而不是 `direct`), 不让 `bulk_path_pin` 变真。
+pub(crate) struct RelayLedger {
+    state: Mutex<RelayLedgerState>,
+}
+
+#[derive(Default)]
+struct RelayLedgerState {
+    /// 已关闭 relay path 的最终 `(tx, rx)`, 键与 [`RelayReading::relay_paths`] 同一格式。
+    closed: std::collections::BTreeMap<String, (u64, u64)>,
+    /// 数据路径曾被选中为 relay。
+    migrated_to_relay: bool,
+    /// 事件流丢过事件 (`PathEvent::Lagged`)。丢掉的可能是关闭或迁移, 此后不能再断言"没有迁移",
+    /// 也不能断言"关闭的 path 都入了账" —— 读数因此只保留"至少看到了什么", 结算按作废处理。
+    lagged: bool,
+}
+
+/// 台账对一次事件的处理。与 iroh 的 `PathEvent` 一一对应, **测试直接喂这个**: `PathEvent` 的变体
+/// 都是 `#[non_exhaustive]` 且字段私有, 造不出来。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PathEventRecord {
+    Closed { key: String, tx: u64, rx: u64 },
+    SelectedRelay,
+    Lagged,
+}
+
+impl Default for RelayLedger {
+    fn default() -> Self {
+        Self {
+            state: Mutex::new(RelayLedgerState::default()),
+        }
+    }
+}
+
+impl RelayLedger {
+    /// 订阅这条连接的路径事件流并开始记账。
+    ///
+    /// 没有运行时 (同步测试、纯同步入口) 时不订阅: 台账保持空, 读数退回"只看当前快照"的老口径,
+    /// 结论只会更保守 (`null` 而不是 0), 不会变宽松。
+    pub(crate) fn start(conn: &Connection) -> Arc<Self> {
+        let ledger = Arc::new(Self::default());
+        let Ok(handle) = Handle::try_current() else {
+            return ledger;
+        };
+        let mut events = conn.path_events();
+        let sink = Arc::clone(&ledger);
+        handle.spawn(async move {
+            while let Some(event) = events.next().await {
+                sink.record(&event);
+            }
+        });
+        ledger
+    }
+
+    fn record(&self, event: &iroh::endpoint::PathEvent) {
+        use iroh::endpoint::PathEvent;
+        match event {
+            PathEvent::Closed {
+                id,
+                remote_addr,
+                last_stats,
+                ..
+            } => self.apply(PathEventRecord::Closed {
+                key: format!("{id:?}@{remote_addr}"),
+                tx: last_stats.udp_tx.bytes,
+                rx: last_stats.udp_rx.bytes,
+            }),
+            // 只有 relay 落选能证明"数据路径切到了 relay"; 直连被选中不撤销已经发生过的那次。
+            PathEvent::Selected { remote_addr, .. } if remote_addr.is_relay() => {
+                self.apply(PathEventRecord::SelectedRelay)
+            }
+            PathEvent::Lagged { .. } => self.apply(PathEventRecord::Lagged),
+            _ => {}
+        }
+    }
+
+    pub(crate) fn apply(&self, event: PathEventRecord) {
+        let mut state = self.state.lock().expect("relay ledger poisoned");
+        match event {
+            PathEventRecord::Closed { key, tx, rx } => {
+                state.closed.insert(key, (tx, rx));
+            }
+            PathEventRecord::SelectedRelay => state.migrated_to_relay = true,
+            PathEventRecord::Lagged => state.lagged = true,
+        }
+    }
+
+    /// 数据路径是否**曾**被选中为 relay。sticky: 一次迁移之后翻回直连也不复位 —— 迁移那一段时间
+    /// 里在途的字节已经无法从任何快照里归属。
+    pub(crate) fn migrated_to_relay(&self) -> bool {
+        self.state
+            .lock()
+            .expect("relay ledger poisoned")
+            .migrated_to_relay
+    }
+
+    /// 事件流丢过事件: 关闭的 path 可能没入账, 所以读数作废 (`None`), 不是"少算一点"。
+    pub(crate) fn lagged(&self) -> bool {
+        self.state.lock().expect("relay ledger poisoned").lagged
+    }
+
+    /// 已关闭 relay path 的 `(tx 合计, rx 合计, 键集合)`。
+    fn closed_totals(&self) -> (u64, u64, Vec<String>) {
+        let state = self.state.lock().expect("relay ledger poisoned");
+        let mut tx = 0;
+        let mut rx = 0;
+        let mut keys = Vec::with_capacity(state.closed.len());
+        for (key, (seen_tx, seen_rx)) in state.closed.iter() {
+            tx += *seen_tx;
+            rx += *seen_rx;
+            keys.push(key.clone());
+        }
+        (tx, rx, keys)
+    }
+
+    fn is_closed(&self, key: &str) -> bool {
+        self.state
+            .lock()
+            .expect("relay ledger poisoned")
+            .closed
+            .contains_key(key)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RelayReading {
     pub(crate) tx: u64,
@@ -692,11 +840,15 @@ pub(crate) struct RelayReading {
 }
 
 impl RelayReading {
-    /// 从一次 `Connection::paths()` 快照算本端 relay 累计字节。
+    /// 从一次 `Connection::paths()` 快照 + 连接台账算本端 relay 累计字节。
     ///
     /// `PathList` 是调用时刻的快照; 枚举本身不会失败, 失败的是"一条 path 都没有" (连接刚关/
     /// 还没选路) —— 那种情况没有可用的字节读数, 所以是 `None`, 不是 `Some(0)`。
-    fn read(paths: &iroh::endpoint::PathList<'_>) -> Option<Self> {
+    ///
+    /// 有台账时, 总数 = 当前未关闭的 relay path (快照读) + 已关闭 relay path 的最终统计 (台账读)。
+    /// 已经关闭的那条 id 不会重新出现在快照里, 所以两半不重不漏。台账丢过事件 (`Lagged`) 时整份
+    /// 作废: 那意味着可能有一条关闭的 relay path 的字节没入账, 少算出来的差值会被读成"零"。
+    fn read(paths: &iroh::endpoint::PathList<'_>, ledger: Option<&RelayLedger>) -> Option<Self> {
         let mut reading = Self {
             tx: 0,
             rx: 0,
@@ -708,12 +860,29 @@ impl RelayReading {
             if !path.is_relay() {
                 continue;
             }
+            let key = format!("{:?}@{}", path.id(), path.remote_addr());
+            // 台账里已有这条的**最终**统计: 不在快照与台账之间重复计一次。
+            if ledger.is_some_and(|ledger| ledger.is_closed(&key)) {
+                continue;
+            }
             let stats = path.stats();
             reading.tx += stats.udp_tx.bytes;
             reading.rx += stats.udp_rx.bytes;
-            reading
-                .relay_paths
-                .push(format!("{:?}@{}", path.id(), path.remote_addr()));
+            reading.relay_paths.push(key);
+        }
+        if let Some(ledger) = ledger {
+            if ledger.lagged() {
+                return None;
+            }
+            let (closed_tx, closed_rx, closed_keys) = ledger.closed_totals();
+            reading.tx += closed_tx;
+            reading.rx += closed_rx;
+            for key in closed_keys {
+                seen_any = true;
+                if !reading.relay_paths.contains(&key) {
+                    reading.relay_paths.push(key);
+                }
+            }
         }
         seen_any.then_some(reading)
     }
@@ -822,7 +991,17 @@ impl PathSampler<'_> {
 
     fn sample_with_attempts(&self, attempts: usize) -> PathClass {
         match self {
-            Self::Lane { conn, routable } => {
+            Self::Lane {
+                conn,
+                routable,
+                ledger,
+            } => {
+                // 采样点之间发生过的迁移, 快照看不见 —— 台账看见了就不能再报 `direct` (§3.5)。
+                // 这一条让"排队/重传的字节悄悄改走 relay、报告仍写 direct"不再成立: 下一次边界
+                // 采样会读到 `relay`, 门禁按 `iroh_direct_path_lost` 拒。
+                if ledger.is_some_and(|ledger| ledger.migrated_to_relay()) {
+                    return PathClass::Relay;
+                }
                 for attempt in 0..attempts {
                     if let Ok(observed) = route(conn, *routable) {
                         match observed {
@@ -851,6 +1030,18 @@ impl PathSampler<'_> {
         }
     }
 
+    /// 这条连接上数据路径是否曾被切到 relay (台账的 sticky 判定, §3.5)。
+    ///
+    /// `None` 台账 (无事件订阅 / 测试替身) 一律 `false`: 拿不到迁移证据时不额外收紧结论, 由
+    /// `bulk_path_pin=false` 那一格如实声明"边界之间看不见"。
+    fn migrated_to_relay(&self) -> bool {
+        match self {
+            Self::Lane { ledger, .. } => ledger.is_some_and(|ledger| ledger.migrated_to_relay()),
+            #[cfg(test)]
+            Self::Script { migrated, .. } => *migrated.lock().expect("migration flag poisoned"),
+        }
+    }
+
     /// 本端 relay 累计字节的**一次**读数 (§4.2 的括号端点)。
     ///
     /// `None` 是"读不到", 不是 0: 生产侧在读不到或在场集合对不上时给 `None` (见 `RelayReading`),
@@ -858,7 +1049,9 @@ impl PathSampler<'_> {
     /// 快照与 JSON —— 中间任何一层把它当 0 处理, `relay_bytes_zero` 就会在"没接仪表"时成立。
     fn relay_read(&self) -> Option<RelayReading> {
         match self {
-            Self::Lane { conn, .. } => RelayReading::read(&conn.paths()),
+            Self::Lane { conn, ledger, .. } => {
+                RelayReading::read(&conn.paths(), *ledger)
+            }
             #[cfg(test)]
             Self::Script { relay, .. } => {
                 let mut readings = relay.lock().expect("relay readings poisoned");
@@ -900,7 +1093,16 @@ impl PathSampler<'static> {
         Self::Script {
             readings: Mutex::new(readings),
             relay: Mutex::new(relay),
+            migrated: Mutex::new(false),
         }
+    }
+
+    /// 钉住"边界之间发生过一次迁到 relay 的选路"。
+    fn migrated(mut self) -> Self {
+        if let Self::Script { migrated, .. } = &mut self {
+            *migrated.lock().expect("migration flag poisoned") = true;
+        }
+        self
     }
 }
 
@@ -1167,7 +1369,12 @@ impl DaemonPathEvidence {
         sampler: &PathSampler,
         aborted: bool,
     ) -> Option<serde_json::Value> {
-        let attempt = self.attempts.remove(transfer_id)?;
+        let mut attempt = self.attempts.remove(transfer_id)?;
+        // 采样点之间发生过迁移: 这次尝试的路径类别**不许**再写 `direct`。字节可能已经走过 relay,
+        // 而这一步之前的所有边界读数都是直连 —— 保留 `direct` 正是"静默改路后仍报 direct"。
+        if sampler.migrated_to_relay() {
+            attempt.path_class = PathClass::Relay;
+        }
         let after = sampler.relay_read();
         // 对账用的是"本次见过的 relay path 并集"而不是 `before` 那一刻的集合 (见 `RelayBracket`)。
         let bracket = attempt.bracket.close(after.as_ref());
@@ -2820,10 +3027,14 @@ pub(crate) fn run_daemon(path: &Path) -> Result<()> {
                             let served = match admission {
                                 Some(state) => {
                                     let probe = conn.clone();
+                                    // 事件订阅必须在读写开始**之前**建立: 否则 open 到第一次
+                                    // 采样之间发生的那次迁移与那次关闭都收不到 (§4.2)。
+                                    let ledger = RelayLedger::start(&conn);
                                     tokio::task::spawn_blocking(move || {
                                         let sampler = PathSampler::Lane {
                                             conn: &probe,
                                             routable,
+                                            ledger: Some(&ledger),
                                         };
                                         let mut gate =
                                             BulkPathGate::new(ADMITTED_LANE_PATH_CAPABILITY);
@@ -4808,6 +5019,8 @@ pub(crate) struct IrohBulkLane {
     renewal_stop: Arc<AtomicBool>,
     renewal: Option<std::thread::JoinHandle<()>>,
     probe_attempted: bool,
+    /// 这条数据连接的路径事件台账 (RAI-501): 关闭的 relay path 的最终字节, 以及是否发生过迁移。
+    ledger: Arc<RelayLedger>,
 }
 
 impl IrohBulkLane {
@@ -4924,6 +5137,7 @@ impl IrohBulkLane {
         let sampler = PathSampler::Lane {
             conn: &self.conn,
             routable: self.routable,
+            ledger: Some(&self.ledger),
         };
         PathObservation {
             class: sampler.sample(),
@@ -5206,6 +5420,9 @@ where
         // 用的是一次性 TCP 替身, 照不到这一格, 所以真机第一次跑 `--put` 就炸。
         let probe = conn.clone();
         let routable = cfg.routable;
+        // 订阅要在这里 (异步侧) 建立: 闭包里是阻塞线程, 重新起订阅既晚于握手, 也得再拿一次
+        // 运行时句柄。台账 `'static`, 进闭包不会推迟流 I/O。
+        let ledger = RelayLedger::start(&conn);
         let outcome = tokio::task::spawn_blocking(move || {
             let session = uuid::Uuid::new_v4().to_string();
             if let Err(err) = admit_lane(&mut transport, &key, target, &session, ttl) {
@@ -5241,6 +5458,7 @@ where
                 renewal_stop,
                 renewal: Some(renewal),
                 probe_attempted: false,
+                ledger,
             };
             let value = body(&mut lane);
             lane.shutdown();

@@ -478,6 +478,60 @@ chunk in flight**: 每个被拒的边界保证的是"这一 chunk 之后不再�
 后者说明"边界上都查过"确实是可观测的进步. 现在这一版把两半分开记, 不再用一半冒充另一半.
 
 
+### 3.6 iroh 1.4.1 的迁移钩子: 有观测, 没有约束 (RAI-501 核查)
+
+§3.5 的第一条义务是「禁止路径迁移」. 这一节先回答它能不能在应用层做到 —— 结论是**观测可以,
+禁止不行**, 所以 `bulk_path_pin` 保持 `false`.
+
+**核查对象**: 锁定版本 `iroh = 1.4.1` 的源码 (`~/.cargo/registry/src/*/iroh-1.4.1/`), 不是记忆.
+相关面都在 `endpoint/connection.rs` 与 `socket/remote_map/remote_state/path_watcher.rs`.
+
+| API | 签名 | 它给出什么 |
+| --- | --- | --- |
+| `Connection::path_events` | `fn path_events(&self) -> PathEventStream` | 单条连接的路径事件流; `'static`, 可移进任务; 连接关闭时流结束 |
+| `Connection::paths_stream` | `fn paths_stream(&self) -> PathListStream<'_>` | 快照流, 首次 poll 立即给当前快照, 之后路径集合或选中路径变化时各给一次 |
+| `Connection::paths` | `fn paths(&self) -> PathList<'_>` | 调用时刻的快照, **不含已关闭的 path** |
+
+`PathEvent` 四个变体, 各自的触发条件 (源码文档 + `path_watcher.rs` 的 `State` 语义):
+
+| 事件 | 触发 | 对 bulk 的含义 |
+| --- | --- | --- |
+| `Opened { id, remote_addr, local_addr }` | 新 path 建立 (打洞成功出现直连; relay 重连出现新 `PathId`) | 直连出现 = 路径变好; 新 relay path = 可能开始承载数据 |
+| `Selected { id, remote_addr, local_addr }` | 这条 path 被选中承载应用数据. **主动迁移** (路径比较选了更好的 path) 与**被动迁移** (原 path 判死 / 直连丢包降级到 relay) 都以一条 `Selected` 出现 | 这是"数据路径此刻是什么"的唯一连续信号 |
+| `Closed { id, remote_addr, local_addr, last_stats }` | path 关闭; `last_stats` 是关闭时刻的最终统计 | 关闭的 path 不再出现在 `PathList`, 字节只能从这里拿到 |
+| `Lagged { missed }` | 消费者跟不上 (广播容量 8), 事件被丢弃; 当前状态仍可用 `paths()` 复原 | 丢过的可能是关闭或迁移, 此后不能再断言"没迁移" |
+
+**没有的东西** (逐条读源码确认, 不是没找到):
+
+- 没有「这条连接禁止迁移」的开关: `Connection`/`ConnectOptions`/`TransportConfig` 都不接受迁移策略;
+- 没有按 path 事后查询累计字节的入口: `Path::stats()` 只对**未关闭**的 path 有效, 关闭的只能靠流里的
+  `Closed.last_stats`;
+- relay 只在 endpoint 级配置 (`RelayMode` / `RelayMap`): 它能决定**用哪个 relay**, 不能规定
+  "直连还在时不许切到 relay".
+
+因此:
+
+1. **`bulk_path_pin` 仍为 `false`**, 不得因为这次接线改成 `true`. §3.5 的两条义务里, 「排队与重传的
+   字节计入 `relay_tx_bytes` / `relay_rx_bytes`」这一条**已经成立** (见下), 「禁止路径迁移」**不成立**.
+2. 能主张的新措辞是: **每个 chunk 边界读到的路径是直连, 且本次尝试内没有观测到任何一次把数据路径
+   切到 relay 的选路**. 不能主张"连接被钉在直连上".
+
+**RAI-501 实际落地的三件事** (`src/control_iroh.rs` 的 `RelayLedger`):
+
+- 两端在连接建立时 (daemon 的准入 lane、客户端的 `IrohBulkLane`) 各自订阅 `path_events()`, 台账只记
+  本端看到的事件, 不替对端填数;
+- `RelayReading` = 快照里未关闭的 relay path + 台账里已关闭 relay path 的最终统计, 按 `PathId@addr`
+  去重; `Lagged` 过的台账让读数作废 (`null`), 不是少算一点;
+- 一次 `Selected` 落在 relay 上就 latch `migrated_to_relay`: 后续 chunk 边界的采样直接读成 `relay`
+  (门禁按 `iroh_direct_path_lost` 拒), 终态快照的 `path_class` 也被强制写成 `relay` —— 不再出现
+  "边界之间改走 relay、报告仍写 direct".
+
+**要走真正的 pin, 只剩两条路**, 都不在本票范围:
+
+- **等价强制**: 给 bulk 单开一个 `RelayMode::Disabled` 的 endpoint (RAI-171 已验证过的形态) ——
+  没有 relay path 就无从迁移, 代价是彻底放弃 relay 兜底的连通性;
+- **上游支持**: 等 iroh 提供 per-connection 的迁移策略 (禁止降级 / 只允许指定 path), 再谈传输层 pin.
+
 ---
 
 ## 4. 请求级观测口径
@@ -599,13 +653,20 @@ schema 完全一致 (`endpoint:"daemon"`). 三个终态各挂一处, 除此之�
    后者把 `1000 → 100` 算成一个漂亮的 0, 而那个 0 会被读成"测到了零";
 4. 测试面显式给 `None` → `null`.
 
-**已知边界 (不假装解决)**: 一条 relay path 若在括号**内部**开了又关, 两端快照都看不到它, 这条
-检测不出来. 它需要订阅 `PathEvent::Closed` 并按连接累计关闭字节 (iroh 的 `PathList` 文档明说关闭
-的 path 不保留). 本版不做, 因此这里能主张的只是"括号两端可见的 relay 字节增量为 0",
-不是"这条连接上从未有字节经过 relay".
+**已知边界 (RAI-501 之后收窄, 未消失)**: 一条 relay path 若在括号**内部**开了又关, 两端 `paths()`
+快照都看不到它 —— `PathList` 只保留未关闭的 path. 2026-12-10 (RAI-501) 起由 [`RelayLedger`]
+(../src/control_iroh.rs) 订阅 `Connection::path_events()`, 把 `PathEvent::Closed` 内联的最终统计
+并入读数, 所以这类字节**现在入账**. 仍不成立的有两处, 都必须与结论一起引用:
 
-**第二条已知边界, 与门禁的采样窗口重合**: 一条 relay path 若整个生命周期都落在**两个 chunk 边界
-之间** (开了又关, 边界采样时都不在场), 并集里也不会出现它 —— 那次尝试仍会报 `relay_bytes_zero`.
+- 事件流丢过事件 (`PathEvent::Lagged`) 时整份读数作废 (`null`): 丢掉的可能是某条 path 的全部字节,
+  少算出来的差值会被读成"零";
+- 在这里能主张的仍然是"**本端可见的** relay 字节增量为 0", 不是"这条连接上从未有字节经过 relay":
+  台账是端点自报, 不是 relay 自证 (§4.1).
+
+**第二条已知边界, 与门禁的采样窗口重合 (RAI-501 之后仍然存在)**: 一条 relay path 若整个生命周期
+都落在**两个 chunk 边界之间** (开了又关, 边界采样时都不在场), 而台账又刚好丢了事件
+(`Lagged`, 例如订阅建立前就关掉了一条), 那次尝试仍会报 `relay_bytes_zero`. 台账把这条窗口收窄到
+"事件流丢过"这一种情形, 没有消除它.
 窗口就是一个块的间隔 (iroh lane 上上传 256 KiB / 下载 36 KiB), 且 `bulk_path_pin=false` 已经声明
 "边界之间的排队与重传看不见" (§3.5), 所以这条残余属于"已声明的能力边界"而不属于缺陷; 但它是本票
 唯一那个结论的**残余不确定度**, 验收读数里必须与结论一起引用, 不能只在评审对话里存在.
