@@ -76,6 +76,25 @@ fn allocate_quiet_listen_port() -> u16 {
 }
 ```
 
+### 探测过了还不够: 真正的 bind 发生在子进程里
+
+把"空闲断言"换成"探测没人应答"只关掉了**第一段**窗口。号要由被测的那个子进程 (本仓是
+`rdog forward`) 在**进程启动之后**才 bind —— 从探测到子进程 bind 之间又是一个窗口, 抢占的表现
+从"前置断言红"变成"客户端报 `local_port_in_use`"。夹具要把**分配 + 启动**当成一对来重试:
+
+```rust
+for attempt in 1..=ATTEMPTS {
+    let port = allocate_quiet_listen_port();
+    let (forward, receipt) = spawn_forward(.., port, ..);
+    if !forward.id.is_empty() { return (forward, receipt, port); }
+    if !diagnostics.contains("local_port_in_use") { return (forward, receipt, port); } // 真失败照报
+    // 被抢: 等子进程退出后换号重来
+}
+```
+
+判据: **只重试探测不重试使用, 窗口只是挪了个位置。**重试的边界要落在"资源被谁占用"这件事的
+整个区间上, 并且只在占用类错误上重试 —— 别的失败必须原样交回。
+
 ## 可复用判据
 
 1. 断言里出现「空闲 / 不存在 / 没被占用」这类**否定式状态**时, 先问: 我此刻还拥有这个资源吗?
