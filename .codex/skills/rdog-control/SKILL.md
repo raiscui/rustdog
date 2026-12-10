@@ -407,26 +407,27 @@ do not reset or restart a shared daemon to clear the snapshot.
 
 ## 跨机局域网
 
-1. 先确认被控机的 Zenoh daemon 正在监听控制端可达的网卡地址和端口。两端各自生成的
-   `~/.rdog/auth.toml` 不通用: 通过安全渠道把目标机的文件放到控制端的 `~/.rdog/auth.toml`
-   (Windows 用 `%USERPROFILE%\.rdog\auth.toml`), 或让控制端和被控端使用同一组凭据。
-   控制端可用成对的 `RDOG_AUTH_USER` / `RDOG_AUTH_PASSWORD` 代替文件; 值必须与被控机正在
-   使用的 `auth.toml` 一致。不要在聊天或日志里贴凭据。
-2. `rdog peers` 用 Zenoh 组播找路由器, 再查会话上的 daemon liveliness; 可重复的 `--entry-point`
-   直接查询指定路由器。如果组播不可用且不知道入口, 先试 `--broadcast`; 广播也不通时,
-   用 `--subnet <IPv4 CIDR>` 并行发送单播身份探测。两者使用 `[zenoh.discovery].probe_listen`
-   的 UDP 端口, 不用组播, 也**不是** Zenoh 控制端口; 自定义了探测端口才加 `--port`。
-   新 daemon 默认开启此应答器, 只暴露身份和监听入口, 不接受控制; 用
-   `[zenoh.discovery].enabled = false` 可关闭。旧 daemon 仍可走 `--entry-point`。
-   `--json` 返回按 `namespace` / `name` 排序的数组; `last_seen` 为本次本机观察的 Unix 秒。
-   UDP 探测身份未经认证。`--probe` 只向显式提供的 `--entry-point` 发认证 `@ping` 测 RTT,
-   不会自动登录广播或子网应答器。未发现时返回 `[]` 并退出 0; 这不是目标已停机的证明。
-3. 通过可信配置或已知设备记录核对发现的 namespace、name 和入口, 再交给 `control` 或 `forward`。
-   不要在组播已知不可用的网段上省略 `--entry-point`。如果回执出现 `Unable to connect` 或对端在握手时关连接,
-   先核对监听、入口和凭据, 不要关闭认证来绕过。
+1. **发现不需要凭据。** 裸 `rdog peers` 用 Zenoh 组播 Hello 取路由器的 IPv4 地址,
+   再向这些地址发送 UDP 身份探测, 不建立 Zenoh 会话。如果组播不可用, 先试 `--broadcast`;
+   广播也不通时用 `--subnet <IPv4 CIDR>`。三种模式都查询同一 `[zenoh.discovery].probe_listen`
+   UDP 应答器, 自定义了探测端口才加 `--port`。应答器只暴露身份和监听入口, 不接受控制;
+   用 `[zenoh.discovery].enabled = false` 可关闭。
+2. `--json` 返回按 `namespace` / `name` 排序的数组; `last_seen` 为本次本机观察的 Unix 秒。
+   没有发现候选, 或发出探测但未收到有效身份应答, 均退出 0; 后一种报「无人应答」
+   (`--json` 时写 stderr, stdout 仍是 `[]`)。尝试发送但所有发送都失败时非零退出。
+3. **控制和认证探测需要匹配凭据。** UDP 身份不可信; 通过可信配置或已知设备记录核对
+   namespace、name 和入口, 再交给 `control` 或 `forward`。旧 daemon 没有身份应答器时,
+   可用显式 `--entry-point` 通过认证会话查询 Zenoh liveliness。LAN `--probe` 要求显式
+   `--entry-point`, 只向该入口发认证 `@ping` 测 RTT, 不向 UDP 发现结果自动交凭据。
+4. 两台机各自生成的 `auth.toml` 不通用。通过安全渠道将目标机文件放到客户端隔离 HOME 的
+   `.rdog/` 下 (Windows 用 `%USERPROFILE%\.rdog\`), 或给客户端设置与目标相同的
+   `RDOG_AUTH_USER` / `RDOG_AUTH_PASSWORD`。连接超时或不可达先核对入口和网络;
+   握手被拒再核对凭据与目标准入。不要关闭认证绕过, 也不要在聊天或日志里贴凭据。
 
 ```bash
+rdog peers --json
 rdog peers --entry-point udp/192.168.50.61:17460 --json
+rdog peers --entry-point udp/192.168.50.61:17460 --probe --json
 rdog peers --broadcast --json
 rdog peers --subnet 192.168.50.0/24 --json
 rdog control --namespace lab --entry-point udp/192.168.50.61:17460 razer.lab "@ping"

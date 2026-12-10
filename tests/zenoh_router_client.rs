@@ -762,6 +762,86 @@ fn peers_should_return_empty_json_when_no_daemon_is_listening() {
     assert_eq!(output.stdout, b"[]\n");
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn peers_should_use_scouted_ipv4_for_identity_without_control_credentials() {
+    let name = unique_name("scouted");
+    let reserve = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let probe_port = reserve.local_addr().unwrap().port().to_string();
+    drop(reserve);
+    let quiet = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let quiet_port = quiet.local_addr().unwrap().port().to_string();
+    let probe_listen = format!("127.0.0.1:{probe_port}");
+    let env = [
+        ("RDOG_ZENOH__SCOUT_INTERFACES", "127.0.0.1"),
+        ("RDOG_ZENOH__UNIXPIPE__ENABLED", "false"),
+        ("RDOG_ZENOH__DISCOVERY__PROBE_LISTEN", probe_listen.as_str()),
+    ];
+    let (daemon, config, endpoint, buffer) =
+        start_zenoh_daemon_with_combined_output_and_env(&name, allocate_tcp_port(), &env);
+    let mut daemon = ChildGuard::new(daemon);
+    let client_home = tempfile::tempdir_in(short_temp_root()).unwrap();
+    let peers = |args: &[&str]| {
+        Command::new(rdog_binary_path())
+            .env("HOME", client_home.path())
+            .envs(env)
+            .env_remove("RDOG_AUTH_USER")
+            .env_remove("RDOG_AUTH_PASSWORD")
+            .args(["peers", "--json"])
+            .args(args)
+            .output()
+            .expect("rdog peers should run")
+    };
+
+    let ready = wait_until_output_contains(
+        &mut daemon,
+        &buffer,
+        "zenoh router daemon ready",
+        Duration::from_secs(8),
+    );
+    if let Err(err) = ready {
+        let _ = fs::remove_file(config);
+        panic!("scouting fixture should be ready: {err}");
+    }
+    let discovered = peers(&["--port", &probe_port]);
+    let empty = peers(&["--port", &quiet_port]);
+    let rejected = peers(&["--probe", "--entry-point", &endpoint]);
+    let untrusted = peers(&["--probe"]);
+    daemon.stop();
+    let _ = fs::remove_file(config);
+
+    assert!(discovered.status.success(), "{discovered:?}");
+    let rows: Vec<serde_json::Value> = serde_json::from_slice(&discovered.stdout).unwrap();
+    assert!(
+        rows.iter().any(|row| {
+            row["namespace"] == "lab"
+                && row["name"] == name
+                && row["build"].is_string()
+                && row["entry_points"] == serde_json::json!([endpoint])
+                && row.get("rtt_ms").is_none()
+        }),
+        "{discovered:?}"
+    );
+    assert!(empty.status.success(), "{empty:?}");
+    assert_eq!(empty.stdout, b"[]\n");
+    assert!(
+        String::from_utf8_lossy(&empty.stderr).contains("无人应答"),
+        "{empty:?}"
+    );
+    assert!(!rejected.status.success(), "{rejected:?}");
+    assert!(rejected.stdout.is_empty(), "{rejected:?}");
+    let error = String::from_utf8_lossy(&rejected.stderr);
+    assert!(
+        error.contains(&endpoint) && error.contains("RDOG_AUTH_USER"),
+        "{error}"
+    );
+    assert!(!untrusted.status.success(), "{untrusted:?}");
+    assert!(
+        String::from_utf8_lossy(&untrusted.stderr).contains("--entry-point"),
+        "{untrusted:?}"
+    );
+}
+
 #[test]
 fn peers_should_discover_identity_without_credentials_by_subnet() {
     let subnet_name = unique_name("subnet");

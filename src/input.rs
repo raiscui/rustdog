@@ -268,7 +268,7 @@ pub enum Command {
         #[clap(long)]
         broadcast: bool,
 
-        /// UDP identity port for --broadcast or --subnet.
+        /// UDP identity port for multicast discovery, --broadcast, or --subnet.
         #[clap(long, value_parser = clap::value_parser!(u16).range(1..))]
         port: Option<u16>,
 
