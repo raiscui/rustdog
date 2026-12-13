@@ -2502,7 +2502,7 @@ async fn renew_registration(
             .lock()
             .map(|when| when.saturating_duration_since(Instant::now()))
             .unwrap_or(DIRECTORY_CONNECT);
-        let budget = if cfg.gateway_port_mapping && remaining.is_zero() {
+        let budget = if remaining.is_zero() {
             DIRECTORY_CONNECT
         } else {
             renewal_budget(remaining)

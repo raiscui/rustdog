@@ -74,6 +74,95 @@ fn ip(addr: &str) -> TransportAddr {
 }
 
 #[test]
+fn expired_daemon_registers_again_without_extending_the_old_lease() {
+    runtime().unwrap().block_on(async {
+        let directory_key = SecretKey::generate();
+        let daemon_key = SecretKey::generate();
+        let bind = Some("127.0.0.1:0".parse().unwrap());
+        let server = directory_endpoint(directory_key.clone(), bind, None, false)
+            .await
+            .unwrap();
+        let daemon = directory_endpoint(daemon_key.clone(), bind, None, false)
+            .await
+            .unwrap();
+        let cfg = DaemonConfig {
+            key_file: PathBuf::new(),
+            directory: Directory {
+                id: directory_key.public(),
+                addr: server.bound_sockets().into_iter().next(),
+                via_relay: false,
+                relay: None,
+            },
+            relay: Relay {
+                url: "https://127.0.0.1:7443".parse().unwrap(),
+                qad_port: 7443,
+                root_cert: PathBuf::new(),
+            },
+            name: "lab/daemon".into(),
+            allow: vec![],
+            routable: false,
+            gateway_port_mapping: false,
+            bind,
+            policy_file: None,
+            probe_direct_via_relay: false,
+            frame_timeout_ms: None,
+        };
+        let owner = daemon_key.public();
+        let mut registry = registry(owner);
+        registry.routable = false;
+        registry.relay = cfg.relay.url.clone();
+        let expired = Instant::now();
+        registry
+            .leases
+            .insert(cfg.name.clone(), (daemon.addr(), expired));
+        let expires = Arc::new(Mutex::new(expired));
+        let list = |registry: &mut Registry| {
+            match registry.request(endpoint_id(9), DirectoryRequest::List) {
+                DirectoryReply::List { entries } => entries,
+                _ => panic!("authorized directory list"),
+            }
+        };
+        assert!(list(&mut registry).is_empty());
+
+        let dial = cfg.directory.dial(cfg.routable).unwrap();
+        let (_stop_tx, stop_rx) = oneshot::channel();
+        let renewal = tokio::spawn(renew_registration(
+            daemon.clone(),
+            dial,
+            cfg,
+            daemon.clone(),
+            expires.clone(),
+            RegistrationSequence::start(),
+            None,
+            stop_rx,
+        ));
+        let registered = timeout(Duration::from_secs(4), async {
+            let conn = server.accept().await.unwrap().await.unwrap();
+            assert_eq!(conn.remote_id(), owner);
+            let (mut send, mut read) = conn.accept_bi().await.unwrap();
+            let req = frame_get(&mut read, MAX_DIRECTORY).await.unwrap();
+            assert_eq!(*expires.lock().unwrap(), expired);
+            let reply = registry.request(conn.remote_id(), req);
+            assert!(matches!(reply, DirectoryReply::Registered));
+            frame_put(&mut send, &reply, MAX_DIRECTORY).await.unwrap();
+            while *expires.lock().unwrap() <= Instant::now() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        renewal.abort();
+        let _ = renewal.await;
+        daemon.close().await;
+        server.close().await;
+        registered.expect("an expired lease must get time for a fresh Register exchange");
+        let entries = list(&mut registry);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].endpoint_id, owner);
+        assert!(entries[0].lease_remaining_ms > 0);
+    });
+}
+
+#[test]
 fn directory_list_includes_every_live_registration() {
     let owner = endpoint_id(2);
     let mut registry = registry(owner);
