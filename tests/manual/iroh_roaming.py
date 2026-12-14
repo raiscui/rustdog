@@ -289,8 +289,8 @@ def main(args, stack):
                                stdin=slave, stdout=slave, stderr=slave)
         finally:
             os.close(slave)
-        output = read_pty(master, b"PTY_READY\r\n")
-        assert b"PTY_READY\r\n" in output, output.decode(errors="replace")
+        output = read_pty(master, b"PTY_READY")
+        assert b"PTY_READY" in output, output.decode(errors="replace")
         return pty_client, master
 
     def recovered(label, address, budget, number, since=None):
@@ -368,12 +368,41 @@ def main(args, stack):
             assert ping(7), "fresh ping never recovered from a link flap"
             assert f"retired source={DAEMON_A}" not in daemon_log.read_text()
             receipt("link_flap_recovered_without_rebinding", pid=proc.pid)
-        run(*ns, "ip", "addr", "flush", "dev", "wana")
-        run(*ns, "ip", "link", "set", "wana", "down")
-        assert "wana" not in run(*ns, "ip", "route", "show", "default")
-        assert not run(*ns, "ip", "-o", "-4", "addr", "show", "dev", "wana")
-        receipt("old_address_removed", source=DAEMON_A)
-        network("b")
+        if args.overlap:
+            run(*ns, "ip", "route", "add", "table", "100", "default", "via",
+                "10.60.0.1", "dev", "wana")
+            run(*ns, "ip", "rule", "add", "from", DAEMON_A, "lookup", "100")
+            if args.overlap == "dead-first":
+                run("ip", "route", "replace", "blackhole", DAEMON_A + "/32")
+            network("b")
+            old_route = run(*ns, "ip", "route", "get", RELAY_IP, "from", DAEMON_A)
+            assert "dev wana" in old_route, old_route
+            assert DAEMON_A in run(*ns, "ip", "-o", "-4", "addr", "show", "dev", "wana")
+            receipt("old_address_retained", source=DAEMON_A, route=old_route)
+            if args.overlap == "healthy-first":
+                if args.pty:
+                    pulse = b"RESULT:overlap-healthy"
+                    time.sleep(2)
+                    os.write(master, b"overlap-healthy\n")
+                    output = read_pty(master, pulse)
+                    receipt("old_pty_after_route_preference_change", answered=pulse in output,
+                            client_exit=pty_client.poll())
+                current = peers()
+                receipt("healthy_overlap_list", candidates=current[0]["candidates"] if current else [])
+                assert current and all(c.startswith(DAEMON_A + ":")
+                                       for c in current[0]["candidates"]), current
+                if args.pty:
+                    assert pulse in output and pty_client.poll() is None
+                run("ip", "route", "replace", "blackhole", DAEMON_A + "/32")
+            assert "blackhole" in run("ip", "route", "show", DAEMON_A + "/32")
+            receipt("old_uplink_blackholed", source=DAEMON_A)
+        else:
+            run(*ns, "ip", "addr", "flush", "dev", "wana")
+            run(*ns, "ip", "link", "set", "wana", "down")
+            assert "wana" not in run(*ns, "ip", "route", "show", "default")
+            assert not run(*ns, "ip", "-o", "-4", "addr", "show", "dev", "wana")
+            receipt("old_address_removed", source=DAEMON_A)
+            network("b")
         entry = recovered("new_address", DAEMON_B, args.recovery_budget, 2)
         if args.pty:
             wait_for(lambda: "iroh_lane_closed" in daemon_log.read_text(), 5,
@@ -448,6 +477,7 @@ if __name__ == "__main__":
     parser.add_argument("--offline-start", action="store_true")
     parser.add_argument("--pty", action="store_true")
     parser.add_argument("--flap", action="store_true")
+    parser.add_argument("--overlap", choices=("healthy-first", "dead-first"))
     parser.add_argument("--handoff-only", action="store_true")
     parser.add_argument("--recovery-budget", type=float, default=30)
     with contextlib.ExitStack() as resources:

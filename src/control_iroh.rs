@@ -2493,14 +2493,9 @@ impl RegistrationSequence {
     }
 }
 
-/// The generation to put on the wire, or `None` to write exactly the frame the
-/// daemon wrote before this lane existed.
-///
-/// The field only means something to a daemon that holds a lease: it is the one
-/// that can write twice for the same name inside one run and needs a slow old
-/// write refused. A daemon with the switch off must stay byte-compatible with a
-/// directory built before the field existed -- `deny_unknown_fields` would
-/// otherwise reject its very first registration.
+/// The fixed/wildcard daemon's mapping generation. With mapping off it still
+/// sends the legacy frame, which older directories can parse. Explicit roaming
+/// always sends a generation to fence writes from its previous endpoint.
 fn registration_generation(cfg: &DaemonConfig, sequence: &mut RegistrationSequence) -> Option<u64> {
     cfg.gateway_port_mapping.then(|| sequence.next())
 }

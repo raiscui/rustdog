@@ -31,7 +31,7 @@ relay 侧另有一个 `advertise` 字段（缺省空），只改写给对端的 
 ## 移动漫游（daemon `bind:"auto"`）
 
 - `routable:true` 的 daemon 可显式用 `bind:"auto"`。按配置的 data relay 目的地址向 OS 取 IPv4 源地址，QUIC 只绑这个源地址，不绑网卡名、不展开为通配监听。显式 IP、缺省 bind、reader 与 rendezvous 语义不变。`bind:"auto"` 不与 `gateway_port_mapping` 共用。
-- [`roaming::run`](../src/control_iroh/roaming.rs) 用 netwatch 地址/路由通知重选源。在 IP 仍相同时保留 endpoint，使用 iroh 原生探活、重连和存量路径修复；目录恢复后重新注册或续租。被选中的源改变，或已绑定地址消失且暂无路由时，该 daemon 停止用旧端点接受新操作，等待可用源，使用原进程与原私钥重新绑定和认证。新地址只在可信目录接受注册之后可用；旧目录条目在被新注册替换前仍可能被看到，最晚按原租期到期。
+- [`roaming::run`](../src/control_iroh/roaming.rs) 用 netwatch 地址/路由通知重选源。在 IP 仍相同时保留 endpoint，使用 iroh 原生探活、重连和存量路径修复；目录恢复后重新注册或续租。两地址并存但 OS 偏好改变时，用同一个已配置 relay 及原 TLS 信任锚验证旧源能否到达；只在旧源连续失败且新源能到达时换绑。此时探测只握手，不建立第二条 relay 身份会话。旧地址已消失则无需探测；用原进程与原私钥等待可用源、重新绑定和认证。新地址只在可信目录接受注册之后可用；旧端点退出后，最后一次接受的旧租约会被新注册替换，若没替换就自然到期。
 - 离线启动等待可用路径，不降级 TLS、不换 relay，也不把明确的 relay 鉴权拒绝或目录注册拒绝当作临时断网。`Registered` 才更新本地租期；新旧绑定间沿用现有 `generation` 字段，防止迟到的旧注册覆盖新候选。无需更换已支持该字段的目录。
 - IP 换绑会关闭旧 endpoint 的连接；同地址短断可能保住已建会话，也可能因超时结束。新操作需重新查询与拨号，不自动重放结果未知的操作。`path:"direct"` 和 `direct_only` 的约束不变。Linux 隔离矩阵使用 [tests/manual/iroh_roaming.py](../tests/manual/iroh_roaming.py)，不代表真实 Wi-Fi 或蜂窝网络上的恢复耗时。
 

@@ -10,16 +10,25 @@ use iroh::{
     Endpoint, RelayUrl, Watcher as _,
 };
 use netwatch::netmon::Monitor;
+use rustls::pki_types::ServerName;
 use tokio::{
-    net::UdpSocket,
+    net::{TcpSocket, UdpSocket},
     sync::{oneshot, watch},
+    time::timeout,
 };
+use tokio_rustls::TlsConnector;
 
 use super::{
     candidate_ok, log_daemon_registered, register, registration_budget, DaemonConfig,
     DaemonEndpointFactory, DirectoryDial, DirectoryRejection, RegistrationSequence, Result, IO,
-    RENEW,
+    LEASE, RENEW,
 };
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SourceRoute {
+    ip: Ipv4Addr,
+    relay: SocketAddr,
+}
 
 pub(super) async fn run(
     factory: DaemonEndpointFactory,
@@ -36,9 +45,22 @@ pub(super) async fn run(
         .with_system_defaults()
         .with_fallback_mode(FallbackMode::Never)
         .build();
+    let server_name = ServerName::try_from(
+        cfg.relay
+            .url
+            .host_str()
+            .ok_or("missing relay host")?
+            .to_owned(),
+    )?;
+    let tls = TlsConnector::from(Arc::new(
+        factory
+            .transport
+            .0
+            .client_config(Arc::new(rustls::crypto::ring::default_provider()))?,
+    ));
     let mut source = route_source(&cfg.relay.url, &dns, None).await;
     loop {
-        let Some(ip) = source else {
+        let Some(SourceRoute { ip, .. }) = source else {
             log::info!("iroh network waiting for an IPv4 route to the configured relay");
             while source.is_none() {
                 tokio::select! {
@@ -72,24 +94,42 @@ pub(super) async fn run(
         log::info!("iroh network bound source={ip}");
         publisher.send_replace(Some(data.clone()));
         let reassess = async {
-            let mut retry = false;
+            let mut retry = None;
+            let mut failed = None;
             loop {
                 let observed = tokio::select! {
                     changed = state.updated() => { dns.reset(); changed? }
-                    _ = tokio::time::sleep(RENEW), if retry => state.get(),
+                    _ = tokio::time::sleep(retry.unwrap_or(RENEW)), if retry.is_some() => state.get(),
                 };
                 let selected = route_source(&cfg.relay.url, &dns, Some(ip)).await;
+                let assigned = observed
+                    .interfaces
+                    .values()
+                    .flat_map(|interface| interface.addrs())
+                    .any(|prefix| prefix.addr() == ip);
                 match selected {
-                    Some(next) if next != ip => return Ok::<_, super::Error>(selected),
-                    None if !observed
-                        .interfaces
-                        .values()
-                        .flat_map(|interface| interface.addrs())
-                        .any(|prefix| prefix.addr() == ip) =>
-                    {
-                        return Ok(None);
+                    Some(next) if next.ip != ip => {
+                        if !assigned {
+                            return Ok::<_, super::Error>(selected);
+                        }
+                        if reaches_relay(&tls, &server_name, ip, next.relay).await {
+                            failed = None;
+                            retry = Some(LEASE);
+                        } else if failed == Some(next)
+                            && reaches_relay(&tls, &server_name, next.ip, next.relay).await
+                        {
+                            log::info!("iroh network relay unreachable from old source={ip}");
+                            return Ok(selected);
+                        } else {
+                            failed = Some(next);
+                            retry = Some(RENEW);
+                        }
                     }
-                    _ => retry = selected.is_none(),
+                    None if !assigned => return Ok(None),
+                    _ => {
+                        failed = None;
+                        retry = selected.is_none().then_some(RENEW);
+                    }
                 }
             }
         };
@@ -112,7 +152,10 @@ pub(super) async fn run(
         source = next;
         log::info!(
             "iroh network retired source={ip} next={}",
-            source.map(|ip| ip.to_string()).as_deref().unwrap_or("-")
+            source
+                .map(|route| route.ip.to_string())
+                .as_deref()
+                .unwrap_or("-")
         );
     }
 }
@@ -121,7 +164,7 @@ async fn route_source(
     relay: &RelayUrl,
     dns: &DnsResolver,
     current: Option<Ipv4Addr>,
-) -> Option<Ipv4Addr> {
+) -> Option<SourceRoute> {
     let port = relay.port_or_known_default()?;
     let destinations: Vec<_> = match relay.host()? {
         url::Host::Ipv4(ip) => vec![ip.into()],
@@ -131,20 +174,41 @@ async fn route_source(
     let mut selected = None;
     for dest in destinations {
         let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await.ok()?;
-        if socket.connect(SocketAddr::new(dest, port)).await.is_err() {
+        let relay = SocketAddr::new(dest, port);
+        if socket.connect(relay).await.is_err() {
             continue;
         }
         if let Ok(SocketAddr::V4(local)) = socket.local_addr() {
             if candidate_ok(local.into(), true).is_ok() {
-                let ip = *local.ip();
-                if current.is_none() || current == Some(ip) {
-                    return Some(ip);
+                let route = SourceRoute {
+                    ip: *local.ip(),
+                    relay,
+                };
+                if current.is_none() || current == Some(route.ip) {
+                    return Some(route);
                 }
-                selected.get_or_insert(ip);
+                selected.get_or_insert(route);
             }
         }
     }
     selected
+}
+
+async fn reaches_relay(
+    tls: &TlsConnector,
+    server_name: &ServerName<'static>,
+    source: Ipv4Addr,
+    relay: SocketAddr,
+) -> bool {
+    timeout(IO, async {
+        let socket = TcpSocket::new_v4()?;
+        socket.bind((source, 0).into())?;
+        let stream = socket.connect(relay).await?;
+        tls.connect(server_name.clone(), stream).await?;
+        Ok::<_, std::io::Error>(())
+    })
+    .await
+    .is_ok_and(|result| result.is_ok())
 }
 
 async fn keep_registered(
