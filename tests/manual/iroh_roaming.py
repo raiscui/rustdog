@@ -89,6 +89,7 @@ class SilentEgress:
     def __init__(self, listener):
         self.listener = listener
         self.state = (0, True)
+        self.block_new_sources = set()
         self.stopping = threading.Event()
         self.workers = []
         self.acceptor = threading.Thread(target=self.accept, daemon=True)
@@ -102,6 +103,10 @@ class SilentEgress:
             try:
                 incoming, (source, _) = self.listener.accept()
             except TimeoutError:
+                continue
+            if source in self.block_new_sources:
+                incoming.close()
+                receipt("relay_new_tcp_rejected", source=source)
                 continue
             generation, _ = self.state
             worker = threading.Thread(target=self.pipe, args=(incoming, source, generation),
@@ -182,8 +187,21 @@ def main(args, stack):
         assert f"src 10.{segment}.0.2" in route, route
         receipt("route", selected=route)
 
+    if args.overlap == "host-route":
+        network("b")
     if not args.offline_start:
         network("a")
+    directory_ip = "::1"
+    if args.direct_directory_v6:
+        directory_ip = "fd62::1"
+        run("ip", "-6", "addr", "add", directory_ip + "/128", "dev", "lo", "nodad")
+        for prefix, gateway_dev, link_ns, link_dev in (
+            ("fd60", "gwa", ns, "wana"), ("fd63", "reader-gw", reader_ns, "reader-wan"),
+        ):
+            run("ip", "-6", "addr", "add", prefix + "::1/64", "dev", gateway_dev, "nodad")
+            run(*link_ns, "ip", "-6", "addr", "add", prefix + "::2/64", "dev", link_dev, "nodad")
+            run(*link_ns, "ip", "-6", "route", "add", directory_ip + "/128",
+                "via", prefix + "::1", "dev", link_dev)
     daemon_key, daemon_id = identity(home, "daemon")
     directory_key, directory_id = identity(home, "directory")
     reader_key, reader_id = identity(home, "reader")
@@ -207,7 +225,20 @@ def main(args, stack):
     qad = port(RELAY_IP, socket.SOCK_DGRAM)
     directory_relay = dict(url=url, root_cert=str(cert))
     relay = dict(**directory_relay, qad_port=qad)
-    directory = dict(id=directory_id, via_relay=True, relay=directory_relay)
+    if args.direct_directory_v6:
+        with socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as sock:
+            sock.bind((directory_ip, 0))
+            direct_dir = f"[{directory_ip}]:{sock.getsockname()[1]}"
+        directory = dict(id=directory_id, addr=direct_dir)
+        directory_url = f"iroh://{direct_dir}"
+        directory_flags = dict(bind=direct_dir)
+        reader_bind = "[fd63::2]:0"
+    else:
+        directory = dict(id=directory_id, via_relay=True, relay=directory_relay)
+        directory_url = url
+        directory_flags = dict(bind=f"127.0.0.1:{port('127.0.0.1', socket.SOCK_DGRAM)}",
+                               directory_relay=directory_relay)
+        reader_bind = "127.0.0.1:0"
 
     def profile(label, **values):
         path = home / f"{label}.json"
@@ -215,11 +246,10 @@ def main(args, stack):
         return str(path)
 
     rdv = profile("directory", key_file=directory_key, routable=True,
-                  bind=f"127.0.0.1:{port('127.0.0.1', socket.SOCK_DGRAM)}",
                   relay_http=f"{BACKEND}:{port(BACKEND)}", relay_https=f"{BACKEND}:{https}",
                   qad=f"{RELAY_IP}:{qad}", relay_cert=str(cert), relay_key=str(tls_key),
-                  advertise=RELAY_IP, directory_relay=directory_relay,
-                  registrations={TARGET: daemon_id}, lookups=[reader_id, operator_id])
+                  advertise=RELAY_IP, registrations={TARGET: daemon_id},
+                  lookups=[reader_id, operator_id], **directory_flags)
     policy = home / "policy.json"
     policy.write_text(json.dumps(dict(allow=[reader_id, operator_id], revoked=[])))
     daemon = profile("daemon", key_file=daemon_key, routable=True, directory=directory,
@@ -227,9 +257,9 @@ def main(args, stack):
                      **({"policy_file": str(policy)} if args.pty else {}),
                      **({"bind": args.bind} if args.bind else {}))
     reader = profile("reader", key_file=reader_key, routable=True, directory=directory,
-                     relay=relay, bind="127.0.0.1:0", path="relay")
+                     relay=relay, bind=reader_bind, path="relay")
     operator = profile("operator", key_file=operator_key, routable=True, directory=directory,
-                       relay=relay, bind="127.0.0.1:0", path="relay")
+                       relay=relay, bind=reader_bind, path="relay")
 
     def spawn(label, *command):
         log = home / f"{label}.log"
@@ -248,9 +278,9 @@ def main(args, stack):
                               capture_output=True, text=True, timeout=35)
 
     def peers():
-        result = cli("peers", "--directory", url, "--iroh-config", reader, "--json")
+        result = cli("peers", "--directory", directory_url, "--iroh-config", reader, "--json")
         assert result.returncode == 0, result.stderr
-        assert "iroh_directory_path=relay" in result.stderr, result.stderr
+        assert args.direct_directory_v6 or "iroh_directory_path=relay" in result.stderr, result.stderr
         entries = json.loads(result.stdout)
         assert all(entry["name"] == TARGET and entry["endpoint_id"] == daemon_id
                    for entry in entries), entries
@@ -261,7 +291,7 @@ def main(args, stack):
                      TARGET, f"@ping#{number}")
         ok = (result.returncode == 0 and '"pong":true' in result.stdout.replace(" ", "")
               and "iroh_path=relay" in result.stderr
-              and "iroh_directory_path=relay" in result.stderr)
+              and (args.direct_directory_v6 or "iroh_directory_path=relay" in result.stderr))
         receipt("ping", number=number, ok=ok, path="relay" if ok else None,
                 exit=result.returncode, diagnostic=result.stderr.strip() if not ok else None)
         return ok
@@ -293,7 +323,7 @@ def main(args, stack):
         assert b"PTY_READY" in output, output.decode(errors="replace")
         return pty_client, master
 
-    def recovered(label, address, budget, number, since=None):
+    def recovered(label, address, budget, number, since=None, directory_source="fd60::2"):
         start = time.monotonic() if since is None else since
         def fresh():
             entries = peers()
@@ -308,6 +338,10 @@ def main(args, stack):
         if args.bind == "auto":
             sockets = run(*ns, "ss", "-H", "-lunp")
             bound = {line.split()[3] for line in sockets.splitlines() if f"pid={proc.pid}," in line}
+            if args.direct_directory_v6:
+                prefix = f"[{directory_source}]:"
+                assert any(local.startswith(prefix) for local in bound), sockets
+                bound = {local for local in bound if not local.startswith(prefix)}
             assert bound and all(local.startswith(address + ":") for local in bound), sockets
             assert set(entry["candidates"]) <= bound, (entry, sockets)
         return entry
@@ -338,6 +372,24 @@ def main(args, stack):
             egress.set_egress(0, True)
             receipt("offline_start_egress_restored", pid=proc.pid)
         ready(proc, daemon_log, "iroh daemon registered")
+        if args.direct_directory_v6:
+            if args.bind == "auto":
+                before = recovered("ipv6_directory_ipv4_data", DAEMON_A, 10, 1)
+                run(*ns, "ip", "-6", "addr", "add", "fd60::3/64", "dev", "wana", "nodad")
+                run(*ns, "ip", "-6", "addr", "del", "fd60::2/64", "dev", "wana")
+                wait_for(lambda: "[fd60::3]:" in run(*ns, "ss", "-H", "-lunp"), 20,
+                         "directory socket did not follow the IPv6 source")
+                wait_for(lambda: any(entry["generation"] > before["generation"]
+                                     for entry in peers()), 10,
+                         "registration did not refresh from its new IPv6 source")
+                after = recovered("only_ipv6_directory_changed", DAEMON_A, 10, 8,
+                                  directory_source="fd60::3")
+                assert after["candidates"] == before["candidates"]
+            else:
+                entries = peers()
+                assert entries and any(c.startswith("[fd60::2]:") for c in entries[0]["candidates"])
+                assert ping(1)
+            return
         recovered("before", DAEMON_A, 10, 1)
         if args.pty:
             pty_client, master = start_pty()
@@ -372,9 +424,18 @@ def main(args, stack):
             run(*ns, "ip", "route", "add", "table", "100", "default", "via",
                 "10.60.0.1", "dev", "wana")
             run(*ns, "ip", "rule", "add", "from", DAEMON_A, "lookup", "100")
-            if args.overlap == "dead-first":
+            if args.overlap in ("dead-first", "host-route"):
                 run("ip", "route", "replace", "blackhole", DAEMON_A + "/32")
-            network("b")
+            if args.overlap == "host-route":
+                default = run(*ns, "ip", "route", "show", "default")
+                run(*ns, "ip", "route", "replace", RELAY_IP + "/32", "via", "10.61.0.1")
+                route = run(*ns, "ip", "route", "get", RELAY_IP)
+                assert f"src {DAEMON_B}" in route and run(*ns, "ip", "route", "show", "default") == default
+                receipt("relay_host_route_changed", default=default, route=route)
+            else:
+                if args.overlap == "new-tls-blocked":
+                    egress.block_new_sources.add(DAEMON_A)
+                network("b")
             old_route = run(*ns, "ip", "route", "get", RELAY_IP, "from", DAEMON_A)
             assert "dev wana" in old_route, old_route
             assert DAEMON_A in run(*ns, "ip", "-o", "-4", "addr", "show", "dev", "wana")
@@ -393,6 +454,18 @@ def main(args, stack):
                                        for c in current[0]["candidates"]), current
                 if args.pty:
                     assert pulse in output and pty_client.poll() is None
+                run("ip", "route", "replace", "blackhole", DAEMON_A + "/32")
+            elif args.overlap == "new-tls-blocked":
+                assert args.pty, "--pty is required for the existing-flow control"
+                for index in range(8):
+                    message = f"still-live-{index}".encode()
+                    os.write(master, message + b"\n")
+                    answer = b"RESULT:" + message
+                    output = read_pty(master, answer, 3)
+                    assert answer in output and pty_client.poll() is None, output
+                    receipt("existing_pty_roundtrip", index=index, pid=pty_client.pid)
+                    time.sleep(2)
+                assert f"retired source={DAEMON_A}" not in daemon_log.read_text()
                 run("ip", "route", "replace", "blackhole", DAEMON_A + "/32")
             assert "blackhole" in run("ip", "route", "show", DAEMON_A + "/32")
             receipt("old_uplink_blackholed", source=DAEMON_A)
@@ -477,7 +550,9 @@ if __name__ == "__main__":
     parser.add_argument("--offline-start", action="store_true")
     parser.add_argument("--pty", action="store_true")
     parser.add_argument("--flap", action="store_true")
-    parser.add_argument("--overlap", choices=("healthy-first", "dead-first"))
+    parser.add_argument("--overlap", choices=("healthy-first", "dead-first", "host-route",
+                                               "new-tls-blocked"))
+    parser.add_argument("--direct-directory-v6", action="store_true")
     parser.add_argument("--handoff-only", action="store_true")
     parser.add_argument("--recovery-budget", type=float, default=30)
     with contextlib.ExitStack() as resources:

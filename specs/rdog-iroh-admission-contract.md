@@ -31,7 +31,9 @@ relay 侧另有一个 `advertise` 字段（缺省空），只改写给对端的 
 ## 移动漫游（daemon `bind:"auto"`）
 
 - `routable:true` 的 daemon 可显式用 `bind:"auto"`。按配置的 data relay 目的地址向 OS 取 IPv4 源地址，QUIC 只绑这个源地址，不绑网卡名、不展开为通配监听。显式 IP、缺省 bind、reader 与 rendezvous 语义不变。`bind:"auto"` 不与 `gateway_port_mapping` 共用。
-- [`roaming::run`](../src/control_iroh/roaming.rs) 用 netwatch 地址/路由通知重选源。在 IP 仍相同时保留 endpoint，使用 iroh 原生探活、重连和存量路径修复；目录恢复后重新注册或续租。两地址并存但 OS 偏好改变时，用同一个已配置 relay 及原 TLS 信任锚验证旧源能否到达；只在旧源连续失败且新源能到达时换绑。此时探测只握手，不建立第二条 relay 身份会话。旧地址已消失则无需探测；用原进程与原私钥等待可用源、重新绑定和认证。新地址只在可信目录接受注册之后可用；旧端点退出后，最后一次接受的旧租约会被新注册替换，若没替换就自然到期。
+- [`roaming::run`](../src/control_iroh/roaming.rs) 用 netwatch 地址/路由通知重选源，静稳时低频复核到 relay 的实际路由，因为接口快照不一定反映目标专用路由变化。在 IP 仍相同时保留 endpoint，使用 iroh 原生探活、重连和存量路径修复；目录恢复后重新注册或续租。两地址并存但 OS 偏好改变时，用同一个已配置 relay 及原 TLS 信任锚验证旧源能否到达；旧源连续失败且新源能到达才进入换绑。此时探测只握手，不建立第二条 relay 身份会话。
+- 新建 TLS 失败不等于原会话断流。[`HandoffGrace`](../src/control_iroh/roaming.rs) 给已存在的准入控制连接有限宽限，用这些连接上实际收到的 QUIC stream 帧判断近期仍在来流，不把目录续租、relay keepalive 或新开的连接当旧会话活动。持续流量最长也只能延迟换绑到宽限上限。旧地址已消失则无需等探测或宽限；用原进程与原私钥等待可用源、重新绑定和认证。新地址只在可信目录接受注册之后可用；旧端点退出后，最后一次接受的旧租约会被新注册替换，若没替换就自然到期。
+- 通过 relay 的目录继续与数据端共用 endpoint。直连目录由 [`directory_for_route`](../src/control_iroh/roaming.rs) 按自己的目的地址与地址族选源；可以用 IPv6 直连目录并保留 IPv4 只绑一址的数据端点。只有目录源改变时，替换目录的出站 endpoint，不用关闭数据会话。
 - 离线启动等待可用路径，不降级 TLS、不换 relay，也不把明确的 relay 鉴权拒绝或目录注册拒绝当作临时断网。`Registered` 才更新本地租期；新旧绑定间沿用现有 `generation` 字段，防止迟到的旧注册覆盖新候选。无需更换已支持该字段的目录。
 - IP 换绑会关闭旧 endpoint 的连接；同地址短断可能保住已建会话，也可能因超时结束。新操作需重新查询与拨号，不自动重放结果未知的操作。`path:"direct"` 和 `direct_only` 的约束不变。Linux 隔离矩阵使用 [tests/manual/iroh_roaming.py](../tests/manual/iroh_roaming.py)，不代表真实 Wi-Fi 或蜂窝网络上的恢复耗时。
 

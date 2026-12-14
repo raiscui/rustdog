@@ -1,5 +1,5 @@
 use std::{
-    net::{Ipv4Addr, SocketAddr},
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{Arc, Mutex},
     time::Instant,
 };
@@ -19,15 +19,63 @@ use tokio::{
 use tokio_rustls::TlsConnector;
 
 use super::{
-    candidate_ok, log_daemon_registered, register, registration_budget, DaemonConfig,
-    DaemonEndpointFactory, DirectoryDial, DirectoryRejection, RegistrationSequence, Result, IO,
-    LEASE, RENEW,
+    candidate_ok, directory_endpoint, log_daemon_registered, register, registration_budget,
+    Connection, DaemonConfig, DaemonEndpointFactory, DirectoryDial, DirectoryRejection,
+    RegistrationSequence, Result, ServingConnections, IO, LEASE, RENEW,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct SourceRoute {
     ip: Ipv4Addr,
     relay: SocketAddr,
+}
+
+struct HandoffGrace {
+    lanes: Vec<(Arc<Connection>, u64)>,
+    started: Instant,
+    last_stream_rx: Instant,
+}
+
+impl HandoffGrace {
+    fn new(serving: &ServingConnections) -> Self {
+        let existing: Vec<_> = serving
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|entry| entry.admitted_control)
+            .map(|entry| entry.connection.clone())
+            .collect();
+        let now = Instant::now();
+        Self {
+            lanes: existing
+                .into_iter()
+                .map(|conn| {
+                    let frames = conn.stats().frame_rx.stream;
+                    (conn, frames)
+                })
+                .collect(),
+            started: now,
+            last_stream_rx: now,
+        }
+    }
+
+    fn defer_handoff(&mut self) -> bool {
+        let now = Instant::now();
+        self.lanes.retain_mut(|(conn, before)| {
+            if conn.close_reason().is_some() {
+                return false;
+            }
+            let after = conn.stats().frame_rx.stream;
+            if after > *before {
+                self.last_stream_rx = now;
+                *before = after;
+            }
+            true
+        });
+        !self.lanes.is_empty()
+            && now.duration_since(self.started) < LEASE * 2
+            && now.duration_since(self.last_stream_rx) < LEASE
+    }
 }
 
 pub(super) async fn run(
@@ -38,6 +86,7 @@ pub(super) async fn run(
     mut sequence: RegistrationSequence,
     publisher: watch::Sender<Option<Endpoint>>,
     mut stop: oneshot::Receiver<()>,
+    serving: ServingConnections,
 ) -> Result<()> {
     let monitor = Monitor::new().await?;
     let mut state = monitor.interface_state();
@@ -72,8 +121,8 @@ pub(super) async fn run(
             }
             continue;
         };
-        let (directory, data) = match factory.bind((ip, 0).into()).await {
-            Ok(endpoints) => endpoints,
+        let data = match factory.bind_data((ip, 0).into()).await {
+            Ok(data) => data,
             Err(err)
                 if matches!(
                     err.downcast_ref::<BindError>(),
@@ -94,12 +143,12 @@ pub(super) async fn run(
         log::info!("iroh network bound source={ip}");
         publisher.send_replace(Some(data.clone()));
         let reassess = async {
-            let mut retry = None;
-            let mut failed = None;
+            let mut interval = LEASE;
+            let mut suspected: Option<(SourceRoute, HandoffGrace)> = None;
             loop {
                 let observed = tokio::select! {
                     changed = state.updated() => { dns.reset(); changed? }
-                    _ = tokio::time::sleep(retry.unwrap_or(RENEW)), if retry.is_some() => state.get(),
+                    _ = tokio::time::sleep(interval) => state.get(),
                 };
                 let selected = route_source(&cfg.relay.url, &dns, Some(ip)).await;
                 let assigned = observed
@@ -113,37 +162,53 @@ pub(super) async fn run(
                             return Ok::<_, super::Error>(selected);
                         }
                         if reaches_relay(&tls, &server_name, ip, next.relay).await {
-                            failed = None;
-                            retry = Some(LEASE);
-                        } else if failed == Some(next)
-                            && reaches_relay(&tls, &server_name, next.ip, next.relay).await
-                        {
-                            log::info!("iroh network relay unreachable from old source={ip}");
-                            return Ok(selected);
-                        } else {
-                            failed = Some(next);
-                            retry = Some(RENEW);
+                            suspected = None;
+                            interval = LEASE;
+                            continue;
                         }
+                        if let Some((_, grace)) =
+                            suspected.as_mut().filter(|(route, _)| *route == next)
+                        {
+                            if reaches_relay(&tls, &server_name, next.ip, next.relay).await {
+                                if !grace.defer_handoff() {
+                                    log::info!(
+                                        "iroh network relay unreachable from old source={ip}"
+                                    );
+                                    return Ok(selected);
+                                }
+                                log::debug!(
+                                    "iroh network deferring handoff for existing control traffic"
+                                );
+                            }
+                        } else if let Some((route, _)) = suspected.as_mut() {
+                            *route = next;
+                        } else {
+                            suspected = Some((next, HandoffGrace::new(&serving)));
+                        }
+                        interval = RENEW;
                     }
                     None if !assigned => return Ok(None),
                     _ => {
-                        failed = None;
-                        retry = selected.is_none().then_some(RENEW);
+                        suspected = None;
+                        interval = if selected.is_none() { RENEW } else { LEASE };
                     }
                 }
             }
         };
+        let mut direct_directory = None;
         let next = tokio::select! {
             _ = &mut stop => Ok(None),
             changed = reassess => changed.map(Some),
-            outcome = keep_registered(&directory, &data, &dial, &cfg, &expires, &mut sequence) => {
+            outcome = keep_registered(
+                &data, &factory, &dial, &cfg, &expires, &mut sequence, &mut direct_directory
+            ) => {
                 outcome.map(|()| None)
             }
         };
         *expires.lock().unwrap() = Instant::now();
         publisher.send_replace(None);
         data.close().await;
-        if !factory.shared {
+        if let Some((_, directory)) = direct_directory {
             directory.close().await;
         }
         let Some(next) = next? else {
@@ -173,12 +238,8 @@ async fn route_source(
     };
     let mut selected = None;
     for dest in destinations {
-        let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await.ok()?;
         let relay = SocketAddr::new(dest, port);
-        if socket.connect(relay).await.is_err() {
-            continue;
-        }
-        if let Ok(SocketAddr::V4(local)) = socket.local_addr() {
+        if let Ok(SocketAddr::V4(local)) = source_for(relay).await {
             if candidate_ok(local.into(), true).is_ok() {
                 let route = SourceRoute {
                     ip: *local.ip(),
@@ -192,6 +253,19 @@ async fn route_source(
         }
     }
     selected
+}
+
+async fn source_for(destination: SocketAddr) -> std::io::Result<SocketAddr> {
+    let unspecified = if destination.is_ipv4() {
+        SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
+    } else {
+        SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
+    };
+    let socket = UdpSocket::bind(unspecified).await?;
+    socket.connect(destination).await?;
+    let mut local = socket.local_addr()?;
+    local.set_port(0);
+    Ok(local)
 }
 
 async fn reaches_relay(
@@ -212,12 +286,13 @@ async fn reaches_relay(
 }
 
 async fn keep_registered(
-    directory: &Endpoint,
     data: &Endpoint,
+    factory: &DaemonEndpointFactory,
     dial: &DirectoryDial,
     cfg: &DaemonConfig,
     expires: &Mutex<Instant>,
     sequence: &mut RegistrationSequence,
+    direct_directory: &mut Option<(SocketAddr, Endpoint)>,
 ) -> Result<()> {
     let mut auth = data.home_relay_status();
     let denied = async {
@@ -244,17 +319,21 @@ async fn keep_registered(
         let mut first = true;
         loop {
             let was_connected = relay.get().iter().any(|status| status.is_connected());
-            match register(
-                directory,
-                dial,
-                cfg,
-                data.addr(),
-                None,
-                Some(sequence.next()),
-                registration_budget(expires),
-            )
-            .await
-            {
+            let registered = async {
+                let directory = directory_for_route(data, factory, dial, direct_directory).await?;
+                register(
+                    directory,
+                    dial,
+                    cfg,
+                    data.addr(),
+                    None,
+                    Some(sequence.next()),
+                    registration_budget(expires),
+                )
+                .await
+            }
+            .await;
+            match registered {
                 Ok(deadline) => {
                     *expires.lock().unwrap() = deadline;
                     if first {
@@ -299,4 +378,29 @@ async fn keep_registered(
         result = denied => result,
         result = renew => result,
     }
+}
+
+async fn directory_for_route<'a>(
+    data: &'a Endpoint,
+    factory: &DaemonEndpointFactory,
+    dial: &DirectoryDial,
+    direct: &'a mut Option<(SocketAddr, Endpoint)>,
+) -> Result<&'a Endpoint> {
+    if dial.relay.is_some() {
+        return Ok(data);
+    }
+    let destination = *dial
+        .addr
+        .ip_addrs()
+        .next()
+        .ok_or("missing direct directory address")?;
+    let local = source_for(destination).await?;
+    if direct.as_ref().is_none_or(|(bound, _)| *bound != local) {
+        let endpoint =
+            directory_endpoint(factory.key.clone(), Some(local), None, factory.routable).await?;
+        if let Some((_, previous)) = direct.replace((local, endpoint)) {
+            previous.close().await;
+        }
+    }
+    Ok(&direct.as_ref().unwrap().1)
 }

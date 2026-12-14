@@ -2881,17 +2881,28 @@ impl DaemonEndpointFactory {
         } else {
             Some(directory_endpoint(self.key.clone(), Some(bind), None, self.routable).await?)
         };
-        let data = endpoint_on(
+        let data = self.bind_data(bind).await?;
+        Ok((directory.unwrap_or_else(|| data.clone()), data))
+    }
+
+    async fn bind_data(&self, bind: SocketAddr) -> Result<Endpoint> {
+        endpoint_on(
             self.key.clone(),
             Some(bind),
             &self.alpns,
             Some(self.transport.clone()),
             self.routable,
         )
-        .await?;
-        Ok((directory.unwrap_or_else(|| data.clone()), data))
+        .await
     }
 }
+
+struct ServingConnection {
+    connection: Arc<Connection>,
+    admitted_control: bool,
+}
+
+type ServingConnections = Arc<Mutex<Vec<ServingConnection>>>;
 
 async fn accept_daemon(
     endpoint: &mut watch::Receiver<Option<Endpoint>>,
@@ -2985,7 +2996,7 @@ pub(crate) fn run_daemon(path: &Path) -> Result<()> {
         // Connections this daemon is serving right now. The drain closes them:
         // a blocked reader on this side returns at once instead of waiting for
         // its own read timeout, and the peer sees a close rather than silence.
-        let serving: Arc<Mutex<Vec<Arc<Connection>>>> = Arc::default();
+        let serving: ServingConnections = Arc::default();
         // One async block whose body IS the closing loop. Wrapping the body in a
         // second `async move` would make this future resolve to that inner future
         // instead of running it, so `close` would never be called.
@@ -2993,8 +3004,8 @@ pub(crate) fn run_daemon(path: &Path) -> Result<()> {
             let closed = serving.clone();
             async move {
                 let connections = std::mem::take(&mut *closed.lock().unwrap());
-                for conn in connections {
-                    conn.close(0u8.into(), b"rdog daemon shutdown");
+                for entry in connections {
+                    entry.connection.close(0u8.into(), b"rdog daemon shutdown");
                 }
             }
         };
@@ -3027,6 +3038,7 @@ pub(crate) fn run_daemon(path: &Path) -> Result<()> {
         let (publisher, mut endpoint) =
             watch::channel(first.as_ref().map(|(_, data)| data.clone()));
         let lease = expires.clone();
+        let live = serving.clone();
         let mut renewal = tokio::spawn(async move {
             if let Some((directory, data)) = first {
                 log_daemon_registered(&cfg);
@@ -3035,7 +3047,7 @@ pub(crate) fn run_daemon(path: &Path) -> Result<()> {
                     .await;
                 Ok(())
             } else {
-                roaming::run(factory, dial, cfg, lease, sequence, publisher, stopped).await
+                roaming::run(factory, dial, cfg, lease, sequence, publisher, stopped, live).await
             }
         });
         let mut tasks = JoinSet::new();
@@ -3093,7 +3105,10 @@ pub(crate) fn run_daemon(path: &Path) -> Result<()> {
                                 return;
                             }
                         };
-                        serving.lock().unwrap().push(Arc::clone(&conn));
+                        serving.lock().unwrap().push(ServingConnection {
+                            connection: Arc::clone(&conn),
+                            admitted_control: false,
+                        });
                         let outcome = async {
                             if conn.alpn() == DIRECTORY_ALPN {
                                 // This endpoint carries the directory client, not a
@@ -3166,6 +3181,13 @@ pub(crate) fn run_daemon(path: &Path) -> Result<()> {
                             let peer = conn.remote_id();
                             let served = match admission {
                                 Some(state) => {
+                                    if auto {
+                                        if let Some(entry) = serving.lock().unwrap().iter_mut()
+                                            .find(|entry| Arc::ptr_eq(&entry.connection, &conn))
+                                        {
+                                            entry.admitted_control = true;
+                                        }
+                                    }
                                     let probe = conn.clone();
                                     // 事件订阅必须在读写开始**之前**建立: 否则 open 到第一次
                                     // 采样之间发生的那次迁移与那次关闭都收不到 (§4.2)。
@@ -3214,7 +3236,7 @@ pub(crate) fn run_daemon(path: &Path) -> Result<()> {
                         serving
                             .lock()
                             .unwrap()
-                            .retain(|other| !Arc::ptr_eq(other, &conn));
+                            .retain(|entry| !Arc::ptr_eq(&entry.connection, &conn));
                         if let Err(err) = outcome {
                             log::info!("iroh control connection failed: {err}");
                         }
@@ -3249,8 +3271,8 @@ pub(crate) fn run_daemon(path: &Path) -> Result<()> {
             }
         }
         // Whatever ended the loop, close and drop the remaining connections.
-        for conn in std::mem::take(&mut *serving.lock().unwrap()) {
-            conn.close(0u8.into(), b"rdog daemon shutdown");
+        for entry in std::mem::take(&mut *serving.lock().unwrap()) {
+            entry.connection.close(0u8.into(), b"rdog daemon shutdown");
         }
         outcome
     })
