@@ -102,7 +102,7 @@ fn expired_daemon_registers_again_without_extending_the_old_lease() {
             allow: vec![],
             routable: false,
             gateway_port_mapping: false,
-            bind,
+            bind: bind.map(DaemonBind::Socket),
             policy_file: None,
             probe_direct_via_relay: false,
             frame_timeout_ms: None,

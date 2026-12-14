@@ -28,6 +28,13 @@
 
 relay 侧另有一个 `advertise` 字段（缺省空），只改写给对端的 relay URL，不改绑定位：1:1 NAT 机型的公网地址（EIP）只存在于 NAT 设备上，本机网卡根本绑不住（`EADDRNOTAVAIL`），而 registry 原本用绑定地址拼 relay URL，于是对端拿到一个它到不了的地址、注册被 `iroh_registration_denied` 拒。所以 `bind`/`relay_*`/`qad` 绑网卡上的私有地址，`advertise` 填公网地址。**`advertise` 有意不过 [`network`](../src/control_iroh.rs)**：它不是本机地址，按绑定地址的规则校验它只会把唯一可用的配置方式判死；它进 URL 后仍要过 `RelayUrl` 解析与对端的 `relay_allowed`（https + 主机名 + 非 0 QAD 端口；端口按 profile 分档，见下）。
 
+## 移动漫游（daemon `bind:"auto"`）
+
+- `routable:true` 的 daemon 可显式用 `bind:"auto"`。按配置的 data relay 目的地址向 OS 取 IPv4 源地址，QUIC 只绑这个源地址，不绑网卡名、不展开为通配监听。显式 IP、缺省 bind、reader 与 rendezvous 语义不变。`bind:"auto"` 不与 `gateway_port_mapping` 共用。
+- [`roaming::run`](../src/control_iroh/roaming.rs) 用 netwatch 地址/路由通知重选源。在 IP 仍相同时保留 endpoint，使用 iroh 原生探活、重连和存量路径修复；目录恢复后重新注册或续租。被选中的源改变，或已绑定地址消失且暂无路由时，该 daemon 停止用旧端点接受新操作，等待可用源，使用原进程与原私钥重新绑定和认证。新地址只在可信目录接受注册之后可用；旧目录条目在被新注册替换前仍可能被看到，最晚按原租期到期。
+- 离线启动等待可用路径，不降级 TLS、不换 relay，也不把明确的 relay 鉴权拒绝或目录注册拒绝当作临时断网。`Registered` 才更新本地租期；新旧绑定间沿用现有 `generation` 字段，防止迟到的旧注册覆盖新候选。无需更换已支持该字段的目录。
+- IP 换绑会关闭旧 endpoint 的连接；同地址短断可能保住已建会话，也可能因超时结束。新操作需重新查询与拨号，不自动重放结果未知的操作。`path:"direct"` 和 `direct_only` 的约束不变。Linux 隔离矩阵使用 [tests/manual/iroh_roaming.py](../tests/manual/iroh_roaming.py)，不代表真实 Wi-Fi 或蜂窝网络上的恢复耗时。
+
 ## 接收端临时映射（`gateway_port_mapping`）
 
 跨网发送端原本只能拿到接收端的网卡地址和 QAD 观测值，部分网络上门宽接收端因此没有可拨地址。接收 daemon 可以显式申请网关映射：`DaemonConfig::gateway_port_mapping`（**缺省 `false`**，非 `routable` profile 写它就是 `iroh gateway_port_mapping requires routable mode`）。
@@ -43,7 +50,7 @@ relay 侧另有一个 `advertise` 字段（缺省空），只改写给对端的 
 - **协议面是 NAT-PMP + UPnP**：先试 NAT-PMP（能按归属归还、能看出"被换端口"），网关不讲 NAT-PMP 时退回 UPnP（`igd-next`，SSDP 绑 `link.source`）。**UPnP 只用于申请与续租，从不发删除**：IGD 的 `DeletePortMapping` 只带协议与外端口，没有归属条件，删掉的可能正是别人的映射。所以一条 UPnP 租约的归还方式是**到期**：`UPNP_LIFETIME = 600`（秒），续租在 300 s 后。这个时长比 NAT-PMP 的两小时短得多，理由不是协议而是这个短板本身 —— 不能删的映射, 一个崩掉的 daemon 只能留下等它到期, 十分钟让这种情况最快自愈, 代价只是每五分钟一次 upsert。PCP 仍然排除：锁定的 `portmapper` 续租 PCP 时会重抽 nonce（RFC 6887 §15 里那是新映射而不是续租），既续不上也还不回。
 - **UPnP 申请先要地址再建映射**：`GetExternalIPAddress` 在前, `AddAnyPortMapping` 在后。反过来时, 一个拒绝地址的网关会每轮拿到一条新映射却一条也不被公布 —— 一小时约 720 条, 把网关映射表写满并影响同一网关下的其它设备。
 - **候选随租约变化**：`renew_registration` 每次续期先把租约对齐到当前 link（申请/续租/归还），再把仍属当前 link、未到期且**没有被判为不可发布**的外部位址并进既有 IP/QAD 候选发布；外部位址这一项变了就记一行 `iroh receiver mapping candidate=<addr|->`。`Unreachable` 会把这个标志关掉（候选撤下）但不归还。
-- **代际失效的旧写不能复活旧候选**：目录 `Registry` 为每个名字记 `generations`，注册写入带可选 `generation`；小于已接受代际的写入按 `iroh_registration_stale` 拒绝。**这个字段只在开关打开时上线**（`registration_generation`）：关闭映射的 daemon 写的帧与旧版**逐字节相同**，因此「新 daemon + 关闭映射 + 旧目录」照常注册 —— 旧目录是 `deny_unknown_fields`，多一个字段就整个变体解析失败。daemon 的 `RegistrationSequence` 是**单调墙钟毫秒**，重启后的第一次写一定高于上一轮，慢到的旧注册不会把一次撤回顶回去；同一个毫秒内的两次写取同一个数，目录按重复接受。
+- **代际失效的旧写不能复活旧候选**：目录 `Registry` 为每个名字记 `generations`，注册写入带可选 `generation`；小于已接受代际的写入按 `iroh_registration_stale` 拒绝。映射与 `bind:"auto"` 都关闭时帧仍不带该字段，可用不认识它的旧目录。daemon 进程内由 [`RegistrationSequence::next`](../src/control_iroh.rs) 为每次写递增，绑定切换不重置序列。
 - **有界正常关机**：开关打开时 SIGINT/SIGTERM 一到就停止接受新连接（`accept` 分支带 `!draining` 门）、关闭本实例正在服务的连接（每个连接句柄以 `Arc<Connection>` 记在 `serving` 里，任务结束时按 `Arc::ptr_eq` 摘除，所以这张表不会随会话数增长）、并把 `stop` 立刻交给续期任务。**续期任务里每一个 await 都和 `stop` 抢**（`settle()`、`register()`、心跳 sleep），所以一次挂住的网关调用不会把预算耗光、再被 drop 在半路；信号落在慢调用里只会让它结束这一轮。退出顺序是**先归还租约、再撤回注册**：前者一个包, 且是唯一能让网关条目提前消失的动作。日志只写发生过的：`shutdown=cut_off` 表示任务被预算截断（此时不能声称归还跑过），归还有没有发生只看 task 自己那行 `release=`。循环退出后（任何退出路径，包括开关关闭时的普通退出）剩余句柄统一关闭并清空；非信号退出走同一个 `SHUTDOWN_BUDGET`，不是把续期任务直接丢掉。
 - **目录故障时的边界**：目录不可达时撤回做不到，旧候选可能在本机一侧继续被自己用作候选，最长不超过一次 `LEASE`；网络断开期间不承诺瞬时一致。
 
