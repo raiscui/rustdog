@@ -43,8 +43,6 @@ pub(super) fn run_client_forward_over_session_bridge(
         session,
         to_daemon_key,
     } = session_bridge;
-    drop(publisher);
-    // daemon bridge 就绪在 `build_client_session_bridge` 里已经确认过, 这里只负责收发。
     let write_session = session.clone();
     let write_key = to_daemon_key.clone();
     let write: std::sync::Arc<dyn Fn(&str) -> io::Result<()> + Send + Sync> =
@@ -56,18 +54,49 @@ pub(super) fn run_client_forward_over_session_bridge(
                 .map_err(to_io_error)
         });
 
-    let mut subscriber = subscriber;
+    let closing = Arc::new(AtomicBool::new(false));
+    let read_closing = Arc::clone(&closing);
+    let read_session = session.clone();
+    let mut forward_ready = false;
+    let mut saw_bridge = false;
     let read: Box<dyn FnMut() -> io::Result<Option<String>> + Send> = Box::new(move || {
+        if read_closing.load(Ordering::Acquire) {
+            return Ok(None);
+        }
         match subscriber.recv_timeout(Duration::from_millis(250)) {
             Ok(Some(sample)) => match sample.payload().try_to_string() {
-                Ok(payload) => Ok(Some(payload.to_string())),
+                Ok(payload) => {
+                    if payload.starts_with("@forward-ready ") {
+                        forward_ready = true;
+                        saw_bridge = publisher
+                            .matching_status()
+                            .wait()
+                            .map_err(to_io_error)?
+                            .matching();
+                    }
+                    Ok(Some(payload.to_string()))
+                }
                 Err(err) => {
                     log::debug!("forward: zenoh payload 不是字符串: {err}");
                     Ok(Some(String::new()))
                 }
             },
-            // FIFO 的 Ok(None) 是一次等待超时, 不是 channel 关闭。
-            Ok(None) => Ok(Some(String::new())),
+            Ok(None) => {
+                if forward_ready {
+                    let matched = publisher
+                        .matching_status()
+                        .wait()
+                        .map_err(to_io_error)?
+                        .matching();
+                    if !matched
+                        && (saw_bridge || read_session.info().routers_zid().wait().next().is_none())
+                    {
+                        return Ok(None);
+                    }
+                    saw_bridge |= matched;
+                }
+                Ok(Some(String::new()))
+            }
             Err(err) => {
                 log::debug!("forward: zenoh subscriber 已关闭: {err}");
                 Ok(None)
@@ -78,11 +107,13 @@ pub(super) fn run_client_forward_over_session_bridge(
     let close_session = session;
     let close_key = to_daemon_key;
     let close: Box<dyn FnMut() -> io::Result<()> + Send> = Box::new(move || {
-        close_session
+        let result = close_session
             .put(close_key.as_str(), render_session_close_payload(&session_id))
             .wait()
             .map(|_| ())
-            .map_err(to_io_error)
+            .map_err(to_io_error);
+        closing.store(true, Ordering::Release);
+        result
     });
 
     crate::control_forward::client::run_forward_client(

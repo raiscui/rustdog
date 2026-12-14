@@ -314,7 +314,7 @@ pub enum Command {
         #[clap(long = "entry-point")]
         entry_point: Vec<String>,
 
-        /// 本端监听地址 (默认 `127.0.0.1:<remote port>`)。
+        /// 本端监听地址。非 loopback 监听必须显式指定此选项。
         #[clap(long)]
         listen: Option<String>,
 
@@ -338,7 +338,7 @@ pub enum Command {
         #[clap(long, value_name = "ID")]
         close: Option<String>,
 
-        /// `TARGET [LOCAL] [REMOTE]`
+        /// `TARGET [LOCAL] [REMOTE]`；`LOCAL` 只接受 loopback 地址或端口简写。
         #[clap(value_name = "TARGET [LOCAL] [REMOTE]", num_args = 0..=3)]
         args: Vec<String>,
     },

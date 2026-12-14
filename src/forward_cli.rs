@@ -57,15 +57,15 @@ pub(crate) fn run(args: ForwardArgs) -> Result<(), String> {
     let ttl = parse_ttl(args.ttl.as_deref())?;
     let (target, local, remote) = split_positional(&args.positional)?;
     let local = match args.listen.as_deref() {
-        Some(listen) => {
-            let mut endpoint = ForwardEndpoint::parse(listen).map_err(|err| err.to_string())?;
-            if endpoint.port == 0 {
-                endpoint.port = local.port;
-            }
-            endpoint
-        }
+        Some(listen) => ForwardEndpoint::parse(listen).map_err(|err| err.to_string())?,
         None => local,
     };
+    let listen = local.resolve().map_err(|err| err.to_string())?;
+    if !listen.ip().is_loopback() && args.listen.is_none() {
+        return Err(format!(
+            "非 loopback 监听地址 {listen} 必须通过 `--listen` 显式指定"
+        ));
+    }
 
     let invocation = crate::control_invocation::resolve_control_invocation(
         args.transport,
@@ -82,7 +82,7 @@ pub(crate) fn run(args: ForwardArgs) -> Result<(), String> {
 
     let options = ForwardClientOptions {
         target_label: target,
-        listen: local.display(),
+        listen,
         remote: remote.clone(),
         ttl,
         allow_non_loopback_dial: args.allow_remote_host,
@@ -445,6 +445,36 @@ mod tests {
 
     fn args(items: &[&str]) -> Vec<String> {
         items.iter().map(|item| item.to_string()).collect()
+    }
+
+    #[test]
+    fn forward_requires_listen_flag_for_non_loopback_local_addresses() {
+        let error = |local, listen: Option<&str>| {
+            run(ForwardArgs {
+                transport: Some(crate::input::Transport::Iroh),
+                url: None,
+                namespace: None,
+                target_name: None,
+                entry_point: Vec::new(),
+                listen: listen.map(str::to_owned),
+                ttl: None,
+                allow_remote_host: false,
+                json: false,
+                list: false,
+                close: None,
+                positional: args(&["test.lab", local, "8081"]),
+            })
+            .unwrap_err()
+        };
+        let transport_error = "iroh control is dispatched before URL resolution";
+        for addr in ["0.0.0.0:8080", "[::]:8080", "192.0.2.1:8080"] {
+            let denied = error(addr, None);
+            assert!(denied.contains("--listen"), "{addr}: {denied}");
+            assert_eq!(error("8080", Some(addr)), transport_error);
+        }
+        for addr in ["8080", "127.0.0.1:8080", "[::1]:8080"] {
+            assert_eq!(error(addr, None), transport_error);
+        }
     }
 
     #[test]
