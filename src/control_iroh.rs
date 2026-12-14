@@ -1338,6 +1338,7 @@ fn payload_transfer_id(payload: &str) -> Option<String> {
 /// `after`。中间每一步只累加"被 daemon 确认过"的字节 —— 记账在发送之前会把从未落盘的字节
 /// 算进去, 两端 join 就对不上账 (§4.3)。
 struct AttemptEvidence {
+    _serving: Option<roaming::LanePermit>,
     /// 两端快照对齐用的身份 (§4.3): 客户端在 open 载荷里交来的那个, 缺省时由 daemon 派生。
     attempt_id: String,
     direction: &'static str,
@@ -1360,6 +1361,7 @@ struct DaemonPathEvidence {
     attempts: HashMap<String, AttemptEvidence>,
     /// 每个 `transfer_id` 被 open 过几次 —— 只用来派生缺省的 `attempt_id` (§2.2)。
     opens: HashMap<String, u64>,
+    protection: Option<roaming::LaneProtection>,
 }
 
 impl DaemonPathEvidence {
@@ -1368,7 +1370,15 @@ impl DaemonPathEvidence {
             capability,
             attempts: HashMap::new(),
             opens: HashMap::new(),
+            protection: None,
         }
+    }
+
+    fn track(&self, bulk: bool) -> io::Result<Option<roaming::LanePermit>> {
+        self.protection
+            .as_ref()
+            .map(|lane| lane.enter(bulk))
+            .transpose()
     }
 
     /// open 执行**前**的基线。同 id 重开是一次新尝试, 旧基线必须被覆盖 (§4.2)。
@@ -1387,6 +1397,7 @@ impl DaemonPathEvidence {
         self.attempts.insert(
             transfer_id.to_owned(),
             AttemptEvidence {
+                _serving: None,
                 attempt_id,
                 direction,
                 bracket: RelayBracket::new(sampler.relay_read()),
@@ -1536,6 +1547,11 @@ fn serve_bulk_request(
         .as_ref()
         .and_then(verb_payload)
         .and_then(payload_transfer_id);
+    let mut serving = if transfer_id.is_some() {
+        evidence.track(true)?
+    } else {
+        None
+    };
 
     // 基线必须先于执行器: open 一旦建会话/碰盘, 这次尝试就已经开始了 (§4.2)。
     if let (Some(verb), Some(id)) = (verb.as_ref(), transfer_id.as_deref()) {
@@ -1601,6 +1617,19 @@ fn serve_bulk_request(
         .as_ref()
         .map(|value| value.get("error").is_some() || value.get("code").is_some())
         .unwrap_or(true);
+    if !failed
+        && matches!(
+            verb,
+            Some(FileTransferVerb::PutFile(_) | FileTransferVerb::GetFile(_))
+        )
+    {
+        if let Some(attempt) = transfer_id
+            .as_deref()
+            .and_then(|id| evidence.attempts.get_mut(id))
+        {
+            attempt._serving = serving.take();
+        }
+    }
 
     if let Some(upload) =
         upload.filter(|upload| Some(upload.transfer_id.as_str()) == transfer_id.as_deref())
@@ -2897,23 +2926,22 @@ impl DaemonEndpointFactory {
     }
 }
 
-struct ServingConnection {
-    connection: Arc<Connection>,
-    admitted_control: bool,
+#[derive(Clone)]
+struct ServingEndpoint {
+    data: Endpoint,
+    lanes: Option<Arc<roaming::LongLanes>>,
 }
 
-type ServingConnections = Arc<Mutex<Vec<ServingConnection>>>;
-
 async fn accept_daemon(
-    endpoint: &mut watch::Receiver<Option<Endpoint>>,
-) -> Option<(Endpoint, iroh::endpoint::Incoming)> {
+    endpoint: &mut watch::Receiver<Option<ServingEndpoint>>,
+) -> Option<(ServingEndpoint, iroh::endpoint::Incoming)> {
     loop {
         let data = endpoint.borrow_and_update().clone();
         if let Some(data) = data {
             tokio::select! {
                 biased;
                 changed = endpoint.changed() => changed.ok()?,
-                incoming = data.accept() => {
+                incoming = data.data.accept() => {
                     if let Some(incoming) = incoming {
                         return Some((data, incoming));
                     }
@@ -2996,7 +3024,7 @@ pub(crate) fn run_daemon(path: &Path) -> Result<()> {
         // Connections this daemon is serving right now. The drain closes them:
         // a blocked reader on this side returns at once instead of waiting for
         // its own read timeout, and the peer sees a close rather than silence.
-        let serving: ServingConnections = Arc::default();
+        let serving: Arc<Mutex<Vec<Arc<Connection>>>> = Arc::default();
         // One async block whose body IS the closing loop. Wrapping the body in a
         // second `async move` would make this future resolve to that inner future
         // instead of running it, so `close` would never be called.
@@ -3004,8 +3032,8 @@ pub(crate) fn run_daemon(path: &Path) -> Result<()> {
             let closed = serving.clone();
             async move {
                 let connections = std::mem::take(&mut *closed.lock().unwrap());
-                for entry in connections {
-                    entry.connection.close(0u8.into(), b"rdog daemon shutdown");
+                for connection in connections {
+                    connection.close(0u8.into(), b"rdog daemon shutdown");
                 }
             }
         };
@@ -3036,9 +3064,11 @@ pub(crate) fn run_daemon(path: &Path) -> Result<()> {
         // still whole, not after it has been spent waiting for sessions.
         let mut stop = Some(stop);
         let (publisher, mut endpoint) =
-            watch::channel(first.as_ref().map(|(_, data)| data.clone()));
+            watch::channel(first.as_ref().map(|(_, data)| ServingEndpoint {
+                data: data.clone(),
+                lanes: None,
+            }));
         let lease = expires.clone();
-        let live = serving.clone();
         let mut renewal = tokio::spawn(async move {
             if let Some((directory, data)) = first {
                 log_daemon_registered(&cfg);
@@ -3047,7 +3077,7 @@ pub(crate) fn run_daemon(path: &Path) -> Result<()> {
                     .await;
                 Ok(())
             } else {
-                roaming::run(factory, dial, cfg, lease, sequence, publisher, stopped, live).await
+                roaming::run(factory, dial, cfg, lease, sequence, publisher, stopped).await
             }
         });
         let mut tasks = JoinSet::new();
@@ -3081,7 +3111,7 @@ pub(crate) fn run_daemon(path: &Path) -> Result<()> {
                 // Nothing new is accepted once the drain has started: the budget
                 // is for the sessions that are already admitted.
                 incoming = accept_daemon(&mut endpoint), if !draining && tasks.len() < MAX_SESSIONS => {
-                    let Some((data, incoming)) = incoming else {
+                    let Some((ServingEndpoint { data, lanes }, incoming)) = incoming else {
                         if auto {
                             break (&mut renewal).await?;
                         }
@@ -3105,10 +3135,7 @@ pub(crate) fn run_daemon(path: &Path) -> Result<()> {
                                 return;
                             }
                         };
-                        serving.lock().unwrap().push(ServingConnection {
-                            connection: Arc::clone(&conn),
-                            admitted_control: false,
-                        });
+                        serving.lock().unwrap().push(Arc::clone(&conn));
                         let outcome = async {
                             if conn.alpn() == DIRECTORY_ALPN {
                                 // This endpoint carries the directory client, not a
@@ -3181,13 +3208,7 @@ pub(crate) fn run_daemon(path: &Path) -> Result<()> {
                             let peer = conn.remote_id();
                             let served = match admission {
                                 Some(state) => {
-                                    if auto {
-                                        if let Some(entry) = serving.lock().unwrap().iter_mut()
-                                            .find(|entry| Arc::ptr_eq(&entry.connection, &conn))
-                                        {
-                                            entry.admitted_control = true;
-                                        }
-                                    }
+                                    let tracking = lanes.map(|lanes| (lanes, conn.clone()));
                                     let probe = conn.clone();
                                     // 事件订阅必须在读写开始**之前**建立: 否则 open 到第一次
                                     // 采样之间发生的那次迁移与那次关闭都收不到 (§4.2)。
@@ -3202,6 +3223,7 @@ pub(crate) fn run_daemon(path: &Path) -> Result<()> {
                                             BulkPathGate::new(ADMITTED_LANE_PATH_CAPABILITY);
                                         serve_admitted(
                                             transport, peer, path, state, &sampler, &mut gate,
+                                            tracking,
                                         )
                                     })
                                     .await?
@@ -3236,7 +3258,7 @@ pub(crate) fn run_daemon(path: &Path) -> Result<()> {
                         serving
                             .lock()
                             .unwrap()
-                            .retain(|entry| !Arc::ptr_eq(&entry.connection, &conn));
+                            .retain(|entry| !Arc::ptr_eq(entry, &conn));
                         if let Err(err) = outcome {
                             log::info!("iroh control connection failed: {err}");
                         }
@@ -3271,8 +3293,8 @@ pub(crate) fn run_daemon(path: &Path) -> Result<()> {
             }
         }
         // Whatever ended the loop, close and drop the remaining connections.
-        for entry in std::mem::take(&mut *serving.lock().unwrap()) {
-            entry.connection.close(0u8.into(), b"rdog daemon shutdown");
+        for connection in std::mem::take(&mut *serving.lock().unwrap()) {
+            connection.close(0u8.into(), b"rdog daemon shutdown");
         }
         outcome
     })
@@ -3555,6 +3577,7 @@ fn serve_admitted(
     admission: Arc<Mutex<admission::Admission>>,
     sampler: &PathSampler,
     gate: &mut BulkPathGate,
+    tracking: Option<(Arc<roaming::LongLanes>, Arc<Connection>)>,
 ) -> io::Result<()> {
     let mut evidence = DaemonPathEvidence::new(gate.capability);
     transport.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
@@ -3610,6 +3633,9 @@ fn serve_admitted(
     }
     transport.set_read_timeout(None)?;
     log::info!("iroh session admitted peer={peer} path={path}");
+    evidence.protection = tracking.map(|(lanes, connection)| {
+        roaming::LaneProtection::new(lanes, connection, admission.clone(), lease.clone())
+    });
     let result = serve_lane(
         &mut transport,
         peer,
@@ -3833,6 +3859,7 @@ fn serve_lane(
                 refuse_frame(transport, None, code, reason)?;
                 continue;
             }
+            let _serving = evidence.track(false)?;
             let mut session = match crate::pty_control::open_attached_pty_session(request) {
                 Ok(session) => session,
                 Err(err) => {
@@ -3894,6 +3921,7 @@ fn serve_lane(
                 refuse_frame(transport, None, code, reason)?;
                 continue;
             }
+            let _serving = evidence.track(false)?;
             let Some(mut session) = crate::pty_control::attach_active_pty_session(request)? else {
                 refuse_frame(transport, None, 64, "PTY session not found")?;
                 continue;

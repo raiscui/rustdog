@@ -23,6 +23,7 @@ import time
 RELAY_IP = "10.62.0.1"
 DAEMON_A = "10.60.0.2"
 DAEMON_B = "10.61.0.2"
+OPERATOR = "10.64.0.2"
 BACKEND = "127.0.0.2"
 TARGET = "lab/roaming"
 
@@ -90,6 +91,8 @@ class SilentEgress:
         self.listener = listener
         self.state = (0, True)
         self.block_new_sources = set()
+        self.blackholed_sources = set()
+        self.closed_sources = set()
         self.stopping = threading.Event()
         self.workers = []
         self.acceptor = threading.Thread(target=self.accept, daemon=True)
@@ -128,12 +131,15 @@ class SilentEgress:
                     sel.register(server, selectors.EVENT_READ, incoming)
                     incoming.settimeout(2)
                     while not self.stopping.is_set():
+                        if source in self.closed_sources:
+                            return
                         for ready, _ in sel.select(0.1):
                             data = ready.fileobj.recv(65536)
                             if not data:
                                 return
                             # A NAT reset can erase the old stream without delivering FIN/RST.
-                            if not daemon or self.state == (generation, True):
+                            if source not in self.blackholed_sources and (
+                                    not daemon or self.state == (generation, True)):
                                 ready.data.sendall(data)
             except (OSError, TimeoutError):
                 return
@@ -161,6 +167,10 @@ def main(args, stack):
                        "echo ready; exec sleep 600", stdout=subprocess.PIPE, text=True)
     assert reader_net.stdout.readline().strip() == "ready", "cannot create reader namespace"
     reader_ns = ("nsenter", "-t", str(reader_net.pid), "-n", "--")
+    operator_net = child(stack, "unshare", "-n", "sh", "-c",
+                         "echo ready; exec sleep 600", stdout=subprocess.PIPE, text=True)
+    assert operator_net.stdout.readline().strip() == "ready", "cannot create operator namespace"
+    operator_ns = ("nsenter", "-t", str(operator_net.pid), "-n", "--")
     run("ip", "link", "set", "lo", "up")
     run("ip", "addr", "add", RELAY_IP + "/32", "dev", "lo")
     run(*ns, "ip", "link", "set", "lo", "up")
@@ -172,6 +182,14 @@ def main(args, stack):
     run(*reader_ns, "ip", "addr", "add", "10.63.0.2/24", "dev", "reader-wan")
     run(*reader_ns, "ip", "link", "set", "reader-wan", "up")
     run(*reader_ns, "ip", "route", "add", "default", "via", "10.63.0.1")
+    run(*operator_ns, "ip", "link", "set", "lo", "up")
+    run("ip", "link", "add", "operator-gw", "type", "veth", "peer", "name", "operator-wan")
+    run("ip", "link", "set", "operator-wan", "netns", str(operator_net.pid))
+    run("ip", "addr", "add", "10.64.0.1/24", "dev", "operator-gw")
+    run("ip", "link", "set", "operator-gw", "up")
+    run(*operator_ns, "ip", "addr", "add", OPERATOR + "/24", "dev", "operator-wan")
+    run(*operator_ns, "ip", "link", "set", "operator-wan", "up")
+    run(*operator_ns, "ip", "route", "add", "default", "via", "10.64.0.1")
     for letter, segment in (("a", 60), ("b", 61)):
         run("ip", "link", "add", f"gw{letter}", "type", "veth", "peer", "name", f"wan{letter}")
         run("ip", "link", "set", f"wan{letter}", "netns", str(daemon_net.pid))
@@ -310,10 +328,14 @@ def main(args, stack):
     def start_pty():
         master, slave = pty.openpty()
         stack.callback(os.close, master)
-        command = ["setsid", "--ctty", *reader_ns, binary,
+        program = ("print('PTY_READY')\nwhile (line := input()) != 'finish':\n"
+                   " print('RESULT:' + line)")
+        if args.pty_style == "output":
+            program = ("import time\nprint('PTY_READY')\nfor i in range(200):\n"
+                       " time.sleep(1)\n print(f'OUT:{i:03d}')")
+        command = ["setsid", "--ctty", *operator_ns, binary,
                    "control", "--transport", "iroh", "--iroh-config",
-                   operator, TARGET, "--pty", "--", "python3", "-u", "-c",
-                   "print('PTY_READY')\nwhile True:\n print('RESULT:' + input())"]
+                   operator, TARGET, "--pty", "--", "python3", "-u", "-c", program]
         try:
             pty_client = child(stack, *command, env=dict(env, RDOG_LOG_LEVEL="info", TERM="xterm"),
                                stdin=slave, stdout=slave, stderr=slave)
@@ -393,6 +415,7 @@ def main(args, stack):
         recovered("before", DAEMON_A, 10, 1)
         if args.pty:
             pty_client, master = start_pty()
+        if args.pty and args.pty_style == "duplex":
             run(*ns, "ip", "route", "replace", "blackhole", RELAY_IP + "/32")
             os.write(master, b"short-outage\n")
             time.sleep(0.70)
@@ -457,18 +480,64 @@ def main(args, stack):
                 run("ip", "route", "replace", "blackhole", DAEMON_A + "/32")
             elif args.overlap == "new-tls-blocked":
                 assert args.pty, "--pty is required for the existing-flow control"
-                for index in range(8):
-                    message = f"still-live-{index}".encode()
-                    os.write(master, message + b"\n")
-                    answer = b"RESULT:" + message
-                    output = read_pty(master, answer, 3)
-                    assert answer in output and pty_client.poll() is None, output
-                    receipt("existing_pty_roundtrip", index=index, pid=pty_client.pid)
-                    time.sleep(2)
+                probe = subprocess.run(
+                    [*ns, "openssl", "s_client", "-bind", f"{DAEMON_A}:0",
+                     "-connect", f"{RELAY_IP}:{https}", "-CAfile", str(cert),
+                     "-verify_ip", RELAY_IP, "-verify_return_error"],
+                    stdin=subprocess.DEVNULL, capture_output=True, timeout=6,
+                )
+                assert probe.returncode != 0, "new TLS from A was not blocked"
+                started = time.monotonic()
+                if args.pty_style == "output":
+                    # Require output after the old absolute grace even with no local stdin.
+                    final = b"OUT:043"
+                    output = read_pty(master, final, 50)
+                    assert final in output and pty_client.poll() is None, output
+                elif args.pty_style == "silent":
+                    time.sleep(40)
+                    assert pty_client.poll() is None, "silent live PTY was closed"
+                    os.write(master, b"after-silence\n")
+                    assert b"RESULT:after-silence" in read_pty(master, b"RESULT:after-silence", 4)
+                else:
+                    index = 0
+                    while time.monotonic() - started < 40:
+                        message = f"still-live-{index}".encode()
+                        os.write(master, message + b"\n")
+                        answer = b"RESULT:" + message
+                        output = read_pty(master, answer, 3)
+                        assert answer in output and pty_client.poll() is None, output
+                        receipt("existing_pty_roundtrip", index=index, pid=pty_client.pid)
+                        index += 1
+                        time.sleep(1)
                 assert f"retired source={DAEMON_A}" not in daemon_log.read_text()
-                run("ip", "route", "replace", "blackhole", DAEMON_A + "/32")
-            assert "blackhole" in run("ip", "route", "show", DAEMON_A + "/32")
-            receipt("old_uplink_blackholed", source=DAEMON_A)
+                receipt("existing_pty_survived", style=args.pty_style, client_pid=pty_client.pid,
+                        seconds=round(time.monotonic() - started, 3))
+                assert ping(7), "new relay ping failed while leaving the original PTY intact"
+                if args.migrated_relay:
+                    egress.closed_sources.add(DAEMON_A)
+                    time.sleep(0.3)
+                    run("ip", "route", "replace", "blackhole", DAEMON_A + "/32")
+                    receipt("old_uplink_blackholed", source=DAEMON_A)
+                    wait_for(lambda: ping(8), 35, "relay did not rejoin from the new source")
+                    os.write(master, b"through-replacement-relay\n")
+                    marker = b"RESULT:through-replacement-relay"
+                    assert marker in read_pty(master, marker, 6)
+                    current = peers()
+                    assert current and all(c.startswith(DAEMON_A + ":")
+                                           for c in current[0]["candidates"]), current
+                    receipt("existing_pty_migrated_but_udp_bind_retained", client_pid=pty_client.pid,
+                            candidates=current[0]["candidates"])
+                if args.natural_finish:
+                    os.write(master, b"finish\n")
+                    assert pty_client.wait(timeout=10) == 0, "old PTY did not finish normally"
+                    receipt("existing_pty_finished_normally", client_pid=pty_client.pid)
+                else:
+                    run("ip", "route", "replace", "blackhole", DAEMON_A + "/32")
+            if not args.natural_finish:
+                assert "blackhole" in run("ip", "route", "show", DAEMON_A + "/32")
+                if args.pty:
+                    egress.blackholed_sources.add(OPERATOR)
+                receipt("old_uplink_blackholed", source=DAEMON_A)
         else:
             run(*ns, "ip", "addr", "flush", "dev", "wana")
             run(*ns, "ip", "link", "set", "wana", "down")
@@ -477,9 +546,13 @@ def main(args, stack):
             receipt("old_address_removed", source=DAEMON_A)
             network("b")
         entry = recovered("new_address", DAEMON_B, args.recovery_budget, 2)
-        if args.pty:
+        if args.pty and not args.natural_finish:
             wait_for(lambda: "iroh_lane_closed" in daemon_log.read_text(), 5,
                      "replacement did not close the old server lane")
+            if args.overlap == "new-tls-blocked":
+                matching = [line for line in daemon_log.read_text().splitlines()
+                            if "iroh_lane_closed" in line]
+                assert matching and all("reason=TimedOut" in line for line in matching), matching
             receipt("fixed_socket_replacement_closed_old_pty_lane", client_exit=pty_client.poll(),
                     client_pid=pty_client.pid)
 
@@ -549,6 +622,9 @@ if __name__ == "__main__":
     parser.add_argument("--rendezvous-binary", help="optional older relay/directory binary")
     parser.add_argument("--offline-start", action="store_true")
     parser.add_argument("--pty", action="store_true")
+    parser.add_argument("--pty-style", choices=("duplex", "output", "silent"), default="duplex")
+    parser.add_argument("--natural-finish", action="store_true")
+    parser.add_argument("--migrated-relay", action="store_true")
     parser.add_argument("--flap", action="store_true")
     parser.add_argument("--overlap", choices=("healthy-first", "dead-first", "host-route",
                                                "new-tls-blocked"))
@@ -556,4 +632,9 @@ if __name__ == "__main__":
     parser.add_argument("--handoff-only", action="store_true")
     parser.add_argument("--recovery-budget", type=float, default=30)
     with contextlib.ExitStack() as resources:
-        main(parser.parse_args(), resources)
+        args = parser.parse_args()
+        if args.migrated_relay and not (args.overlap == "new-tls-blocked"
+                                        and args.pty and args.pty_style == "duplex"
+                                        and args.natural_finish):
+            parser.error("--migrated-relay requires --overlap new-tls-blocked --pty --natural-finish")
+        main(args, resources)

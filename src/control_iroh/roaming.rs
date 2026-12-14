@@ -13,15 +13,16 @@ use netwatch::netmon::Monitor;
 use rustls::pki_types::ServerName;
 use tokio::{
     net::{TcpSocket, UdpSocket},
-    sync::{oneshot, watch},
+    sync::{oneshot, watch, Notify},
     time::timeout,
 };
 use tokio_rustls::TlsConnector;
 
 use super::{
-    candidate_ok, directory_endpoint, log_daemon_registered, register, registration_budget,
-    Connection, DaemonConfig, DaemonEndpointFactory, DirectoryDial, DirectoryRejection,
-    RegistrationSequence, Result, ServingConnections, IO, LEASE, RENEW,
+    admission, candidate_ok, directory_endpoint, log_daemon_registered, register,
+    registration_budget, require_active, Connection, DaemonConfig, DaemonEndpointFactory,
+    DirectoryDial, DirectoryRejection, RegistrationSequence, Result, ServingEndpoint, IO, LEASE,
+    RENEW,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -30,51 +31,111 @@ struct SourceRoute {
     relay: SocketAddr,
 }
 
-struct HandoffGrace {
-    lanes: Vec<(Arc<Connection>, u64)>,
-    started: Instant,
-    last_stream_rx: Instant,
+pub(super) struct LongLanes {
+    live: Mutex<Option<Vec<Arc<LaneUse>>>>,
+    ended: Notify,
 }
 
-impl HandoffGrace {
-    fn new(serving: &ServingConnections) -> Self {
-        let existing: Vec<_> = serving
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|entry| entry.admitted_control)
-            .map(|entry| entry.connection.clone())
-            .collect();
-        let now = Instant::now();
+impl LongLanes {
+    fn new() -> Self {
         Self {
-            lanes: existing
-                .into_iter()
-                .map(|conn| {
-                    let frames = conn.stats().frame_rx.stream;
-                    (conn, frames)
-                })
-                .collect(),
-            started: now,
-            last_stream_rx: now,
+            live: Mutex::new(Some(Vec::new())),
+            ended: Notify::new(),
         }
     }
 
-    fn defer_handoff(&mut self) -> bool {
-        let now = Instant::now();
-        self.lanes.retain_mut(|(conn, before)| {
-            if conn.close_reason().is_some() {
-                return false;
-            }
-            let after = conn.stats().frame_rx.stream;
-            if after > *before {
-                self.last_stream_rx = now;
-                *before = after;
-            }
-            true
+    fn has_live(&self) -> bool {
+        self.live
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|lanes| lanes.iter().any(|lane| lane.is_live()))
+    }
+
+    fn retire_if_idle(&self) -> bool {
+        let mut state = self.live.lock().unwrap();
+        if state
+            .as_ref()
+            .is_some_and(|lanes| lanes.iter().any(|lane| lane.is_live()))
+        {
+            return false;
+        }
+        *state = None;
+        true
+    }
+}
+
+pub(super) struct LaneProtection {
+    lanes: Arc<LongLanes>,
+    connection: Arc<Connection>,
+    admission: Arc<Mutex<admission::Admission>>,
+    lease: String,
+}
+
+impl LaneProtection {
+    pub(super) fn new(
+        lanes: Arc<LongLanes>,
+        connection: Arc<Connection>,
+        admission: Arc<Mutex<admission::Admission>>,
+        lease: String,
+    ) -> Self {
+        Self {
+            lanes,
+            connection,
+            admission,
+            lease,
+        }
+    }
+
+    pub(super) fn enter(&self, bulk: bool) -> std::io::Result<LanePermit> {
+        let entry = Arc::new(LaneUse {
+            connection: self.connection.clone(),
+            lease: bulk.then(|| (self.admission.clone(), self.lease.clone())),
         });
-        !self.lanes.is_empty()
-            && now.duration_since(self.started) < LEASE * 2
-            && now.duration_since(self.last_stream_rx) < LEASE
+        self.lanes
+            .live
+            .lock()
+            .unwrap()
+            .as_mut()
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::ConnectionAborted,
+                    "iroh endpoint is changing source",
+                )
+            })?
+            .push(entry.clone());
+        Ok(LanePermit {
+            lanes: self.lanes.clone(),
+            entry,
+        })
+    }
+}
+
+struct LaneUse {
+    connection: Arc<Connection>,
+    lease: Option<(Arc<Mutex<admission::Admission>>, String)>,
+}
+
+impl LaneUse {
+    fn is_live(&self) -> bool {
+        self.connection.close_reason().is_none()
+            && self.lease.as_ref().is_none_or(|(admission, lease)| {
+                require_active(admission, self.connection.remote_id(), lease).is_ok()
+            })
+    }
+}
+
+pub(super) struct LanePermit {
+    lanes: Arc<LongLanes>,
+    entry: Arc<LaneUse>,
+}
+
+impl Drop for LanePermit {
+    fn drop(&mut self) {
+        if let Some(live) = self.lanes.live.lock().unwrap().as_mut() {
+            live.retain(|entry| !Arc::ptr_eq(entry, &self.entry));
+        }
+        self.lanes.ended.notify_one();
     }
 }
 
@@ -84,9 +145,8 @@ pub(super) async fn run(
     cfg: DaemonConfig,
     expires: Arc<Mutex<Instant>>,
     mut sequence: RegistrationSequence,
-    publisher: watch::Sender<Option<Endpoint>>,
+    publisher: watch::Sender<Option<ServingEndpoint>>,
     mut stop: oneshot::Receiver<()>,
-    serving: ServingConnections,
 ) -> Result<()> {
     let monitor = Monitor::new().await?;
     let mut state = monitor.interface_state();
@@ -141,13 +201,18 @@ pub(super) async fn run(
             Err(err) => return Err(err),
         };
         log::info!("iroh network bound source={ip}");
-        publisher.send_replace(Some(data.clone()));
+        let lanes = Arc::new(LongLanes::new());
+        publisher.send_replace(Some(ServingEndpoint {
+            data: data.clone(),
+            lanes: Some(lanes.clone()),
+        }));
         let reassess = async {
             let mut interval = LEASE;
-            let mut suspected: Option<(SourceRoute, HandoffGrace)> = None;
+            let mut deferred = false;
             loop {
                 let observed = tokio::select! {
                     changed = state.updated() => { dns.reset(); changed? }
+                    _ = lanes.ended.notified(), if deferred => state.get(),
                     _ = tokio::time::sleep(interval) => state.get(),
                 };
                 let selected = route_source(&cfg.relay.url, &dns, Some(ip)).await;
@@ -161,35 +226,25 @@ pub(super) async fn run(
                         if !assigned {
                             return Ok::<_, super::Error>(selected);
                         }
-                        if reaches_relay(&tls, &server_name, ip, next.relay).await {
-                            suspected = None;
-                            interval = LEASE;
+                        interval = RENEW;
+                        if lanes.has_live() {
+                            if !deferred {
+                                log::info!("iroh network waiting for live lanes before replacing source={ip}");
+                            }
+                            deferred = true;
                             continue;
                         }
-                        if let Some((_, grace)) =
-                            suspected.as_mut().filter(|(route, _)| *route == next)
+                        deferred = false;
+                        if reaches_relay(&tls, &server_name, next.ip, next.relay).await
+                            && route_source(&cfg.relay.url, &dns, Some(ip)).await == selected
+                            && lanes.retire_if_idle()
                         {
-                            if reaches_relay(&tls, &server_name, next.ip, next.relay).await {
-                                if !grace.defer_handoff() {
-                                    log::info!(
-                                        "iroh network relay unreachable from old source={ip}"
-                                    );
-                                    return Ok(selected);
-                                }
-                                log::debug!(
-                                    "iroh network deferring handoff for existing control traffic"
-                                );
-                            }
-                        } else if let Some((route, _)) = suspected.as_mut() {
-                            *route = next;
-                        } else {
-                            suspected = Some((next, HandoffGrace::new(&serving)));
+                            return Ok(selected);
                         }
-                        interval = RENEW;
                     }
                     None if !assigned => return Ok(None),
                     _ => {
-                        suspected = None;
+                        deferred = false;
                         interval = if selected.is_none() { RENEW } else { LEASE };
                     }
                 }
@@ -205,6 +260,7 @@ pub(super) async fn run(
                 outcome.map(|()| None)
             }
         };
+        *lanes.live.lock().unwrap() = None;
         *expires.lock().unwrap() = Instant::now();
         publisher.send_replace(None);
         data.close().await;

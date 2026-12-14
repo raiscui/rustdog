@@ -556,7 +556,7 @@ fn serve_real_daemon_lane(
                 ledger: Some(&ledger),
             };
             let mut gate = BulkPathGate::new(ADMITTED_LANE_PATH_CAPABILITY);
-            serve_admitted(transport, peer, "loopback", admission, &sampler, &mut gate)
+            serve_admitted(transport, peer, "loopback", admission, &sampler, &mut gate, None)
         })
         .await;
     })

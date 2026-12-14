@@ -169,7 +169,7 @@ fn start_admitted_policy(
         let transport = ControlTransport::from_tcp_stream(server)?;
         let sampler = PathSampler::script_with_relay(readings, relay);
         let mut gate = BulkPathGate::new(super::ADMITTED_LANE_PATH_CAPABILITY);
-        super::serve_admitted(transport, peer, "test", state, &sampler, &mut gate)
+        super::serve_admitted(transport, peer, "test", state, &sampler, &mut gate, None)
     });
     let mut lane = Lane::new(client_stream, handle);
     lane.roots.push(root);
