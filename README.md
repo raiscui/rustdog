@@ -363,7 +363,7 @@ Then `curl http://127.0.0.1:9222/json/version` or a CDP client just works from t
 
 行为边界:
 
-- 本端监听默认只绑 `127.0.0.1`; 远端拨号默认只允许 loopback (`127.0.0.1` / `::1` / `localhost`)。
+- 本端监听默认只绑 `127.0.0.1`，`LOCAL` 只接受 loopback 地址或端口简写；非 loopback 监听必须用 `--listen`。远端拨号默认只允许 loopback (`127.0.0.1` / `::1` / `localhost`)。
 - 放开到哪里由**被控机自己的配置**决定: `[forward].dial_policy = "loopback_only" | "any" | "allow_hosts"`
   (+ `allow_hosts = ["10.0.0.0/8", "192.168.5.7"]`)。策略放开后 agent 不必再逐次加开关、也不必逐端口预配置;
   旧开关 `allow_non_loopback_dial = true` 仍等价于 `"any"`。回执里 `dial_policy` 写明依据

@@ -567,7 +567,7 @@ fn websocket_accept_key(key: &str) -> String {
 // ---------------------------------------------------------------------------
 
 struct ForwardProcess {
-    child: Child,
+    child: ChildGuard,
     forward_id: String,
     /// 客户端 stderr 的实时抄本: 断流类断言失败时要能说出 daemon / 客户端给的原因。
     diagnostics: Arc<Mutex<String>>,
@@ -656,7 +656,7 @@ fn spawn_forward(
     });
 
     let process = ForwardProcess {
-        child,
+        child: ChildGuard::new(child),
         forward_id: forward_id.clone(),
         diagnostics,
     };
@@ -1284,9 +1284,25 @@ fn forward_list_and_close_should_manage_the_session() {
 
     let mut socket = TcpStream::connect(("127.0.0.1", listen_port)).expect("connect");
     socket
-        .write_all(b"GET /x HTTP/1.1\r\nHost: x\r\n\r\n")
-        .expect("write");
-    let _ = read_http_response(&mut socket);
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("read timeout");
+    let request = b"GET /x HTTP/1.1\r\nHost: x\r\n\r\n";
+    socket.write_all(request).expect("write");
+    let (head, body) = read_http_response(&mut socket);
+    assert_eq!(body, br#"{"path":"/x","ok":true}"#);
+    let expected = (request.len() as u64, (head.len() + body.len()) as u64);
+    assert_ne!(expected.0, expected.1);
+    let mut actual = None;
+    assert!(
+        wait_until(Duration::from_secs(3), || {
+            actual = forward_snapshots()
+                .into_iter()
+                .find(|item| item["id"] == forward.forward_id)
+                .and_then(|item| Some((item["bytes_up"].as_u64()?, item["bytes_down"].as_u64()?)));
+            actual == Some(expected)
+        }),
+        "list wire bytes (up, down): expected {expected:?}, got {actual:?}"
+    );
 
     let listed = Command::new(rdog_binary_path())
         .args(["forward", "--list"])
@@ -1337,6 +1353,20 @@ fn forward_list_and_close_should_manage_the_session() {
     let _ = daemon.kill();
 }
 
+fn forward_snapshots() -> Vec<serde_json::Value> {
+    let output = Command::new(rdog_binary_path())
+        .args(["forward", "--list", "--json"])
+        .env("HOME", test_isolated_home())
+        .output()
+        .expect("list forward snapshots");
+    assert!(output.status.success(), "{output:?}");
+    serde_json::from_slice::<serde_json::Value>(&output.stdout).expect("forward list JSON")
+        ["forwards"]
+        .as_array()
+        .expect("forward list array")
+        .to_owned()
+}
+
 // ---------------------------------------------------------------------------
 // Zenoh 链路 (rag 里 `rdog forward lab ...` 的主路径)
 // ---------------------------------------------------------------------------
@@ -1358,6 +1388,12 @@ daemon_name = "{daemon_name}"
 listen_endpoints = ["tcp/127.0.0.1:{port}"]
 request_timeout_ms = 3000
 startup_guard_window_ms = 1000
+
+[zenoh.discovery]
+enabled = false
+
+[zenoh.unixpipe]
+enabled = false
 "#
     );
     let config_path = test_isolated_home().join("zenoh_forward_router.toml");
@@ -1379,7 +1415,8 @@ fn forward_should_carry_http_over_zenoh_session_bridge() {
     // 真进程名额: 同时最多 MAX_CONCURRENT_PROCESS_TESTS 个用例在起 daemon/forward。
     let _slot = process_slot();
     let server = HttpServer::start(b"zenoh-payload".to_vec());
-    let (mut daemon, router_port, daemon_name) = spawn_zenoh_router_daemon();
+    let (daemon, router_port, daemon_name) = spawn_zenoh_router_daemon();
+    let mut daemon = ChildGuard::new(daemon);
     // daemon 的日志走 stderr; ready marker 只有在这里能看见。
     let daemon_stdout = daemon.stdout.take().expect("stdout");
     let daemon_stderr = daemon.stderr.take().expect("stderr");
@@ -1414,51 +1451,100 @@ fn forward_should_carry_http_over_zenoh_session_bridge() {
             .unwrap_or_default()
     );
 
-    let listen_port = allocate_quiet_listen_port();
-    let mut child = Command::new(rdog_binary_path())
-        .args([
-            "forward",
-            "--transport",
-            "zenoh",
-            "--namespace",
-            "lab",
-            "--entry-point",
-            &format!("tcp/127.0.0.1:{router_port}"),
-            &daemon_name,
-            &format!("127.0.0.1:{}", server.port),
-            "--listen",
-            &format!("127.0.0.1:{listen_port}"),
-        ])
+    let start_forward = |extra_args: &[&str]| {
+        let port = allocate_quiet_listen_port();
+        let child = ChildGuard::new(
+            Command::new(rdog_binary_path())
+                .args([
+                    "forward",
+                    "--transport",
+                    "zenoh",
+                    "--namespace",
+                    "lab",
+                    "--entry-point",
+                    &format!("tcp/127.0.0.1:{router_port}"),
+                    &daemon_name,
+                    &format!("{port}:{}", server.port),
+                ])
+                .args(extra_args)
+                .env("HOME", test_isolated_home())
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .spawn()
+                .expect("start Zenoh forward"),
+        );
+        assert!(
+            wait_listening(port, Duration::from_secs(30)),
+            "Zenoh forward listener 127.0.0.1:{port} never came up within 30s"
+        );
+        assert_eq!(
+            read_http_body(port, "/zenoh"),
+            r#"{"path":"/zenoh","ok":true}"#
+        );
+        (child, port)
+    };
+
+    let (mut child, listen_port) = start_forward(&[]);
+    let (mut surviving, surviving_port) = start_forward(&[]);
+    let listen = format!("127.0.0.1:{listen_port}");
+    let forward = forward_snapshots()
+        .into_iter()
+        .find(|item| item["listen"] == listen)
+        .expect("Zenoh forward listed");
+    let id = forward["id"].as_str().expect("forward id");
+    let close = Command::new(rdog_binary_path())
+        .args(["forward", "--close", id])
         .env("HOME", test_isolated_home())
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("zenoh forward should start");
-
-    // zenoh 路线比 TCP 多一跳 (router + session bridge), 它的就绪预算本来就是 30s,
-    // 不跟 TCP 路线一起按 `STARTUP_BUDGET` 收紧; 客户端是裸 `Child` (不是 `ForwardProcess`),
-    // 没有 stderr 抄本可带, 至少把预算与端口写进消息。
+        .output()
+        .expect("close Zenoh forward");
+    assert!(close.status.success(), "{close:?}");
+    assert!(wait_not_listening(listen_port, Duration::from_secs(5)));
+    assert!(wait_for_zenoh_forward_exit(&mut child, Duration::from_secs(5), "--close").success());
     assert!(
-        wait_listening(listen_port, Duration::from_secs(30)),
-        "zenoh forward listener 127.0.0.1:{listen_port} never came up within 30s"
+        wait_until(Duration::from_secs(5), || {
+            collected
+                .lock()
+                .unwrap()
+                .contains("zenoh session bridge closed:")
+        }),
+        "daemon did not log closing the session bridge"
     );
+    assert!(forward_snapshots().iter().all(|item| item["id"] != id));
 
-    let mut socket = TcpStream::connect(("127.0.0.1", listen_port)).expect("connect");
-    socket
-        .write_all(b"GET /zenoh HTTP/1.1\r\nHost: x\r\n\r\n")
-        .expect("write request");
-    let (head, payload) = read_http_response(&mut socket);
-    assert!(head.starts_with("HTTP/1.1 200 OK"), "status: {head}");
+    let ttl_started = Instant::now();
+    let (mut expiring, expiring_port) = start_forward(&["--ttl", "10s"]);
+    assert!(
+        wait_for_zenoh_forward_exit(&mut expiring, Duration::from_secs(15), "TTL").success()
+    );
+    assert!(ttl_started.elapsed() >= Duration::from_secs(10));
+    assert!(wait_not_listening(expiring_port, Duration::from_secs(5)));
     assert_eq!(
-        String::from_utf8_lossy(&payload),
-        "{\"path\":\"/zenoh\",\"ok\":true}"
+        read_http_body(surviving_port, "/zenoh"),
+        r#"{"path":"/zenoh","ok":true}"#
     );
 
-    let _ = child.kill();
-    let _ = child.wait();
-    let _ = daemon.kill();
-    let _ = daemon.wait();
+    daemon.kill().expect("simulate losing the owned daemon");
+    daemon.wait().expect("reap the owned daemon");
+    assert!(
+        !wait_for_zenoh_forward_exit(&mut surviving, Duration::from_secs(5), "disconnect").success()
+    );
+    assert!(wait_not_listening(surviving_port, Duration::from_secs(5)));
+}
+
+fn wait_for_zenoh_forward_exit(
+    child: &mut Child,
+    timeout: Duration,
+    reason: &str,
+) -> std::process::ExitStatus {
+    let mut status = None;
+    assert!(
+        wait_until(timeout, || {
+            status = child.try_wait().expect("check Zenoh forward exit");
+            status.is_some()
+        }),
+        "Zenoh forward client did not exit after {reason} within {timeout:?}"
+    );
+    status.expect("observed exit status")
 }
 
 // ---------------------------------------------------------------------------

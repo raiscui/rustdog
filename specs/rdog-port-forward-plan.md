@@ -176,8 +176,9 @@ sequenceDiagram
 
 三条独立规则, 都 fail closed:
 
-1. **本端监听默认只绑 `127.0.0.1`**。只有显式 `--listen 0.0.0.0:PORT` 才对外, 且回执里
-   `exposed: true` + 人读文案写明"本机对外暴露", `--list` 同样标出来。
+1. **本端监听默认只绑 `127.0.0.1`**。`LOCAL` 位置参数只允许解析到 loopback；非 loopback 必须
+   通过 `--listen` 显式指定。`src/forward_cli.rs` 检查并将同一个 `SocketAddr` 交给客户端绑定。
+   对外监听时回执为 `exposed:true`，人读文案和 `--list` 同样标出来。
 2. **远端拨号默认只允许 loopback**。放开到哪一步由**被控机自己的配置**决定 (`[forward].dial_policy`),
    客户端不能单独放行任何东西。
 3. **目标地址只解析一次**: 会话建立时解析, 用这一份结果判策略, 并把地址钉进会话; 每条流的拨号
@@ -310,6 +311,9 @@ max_ttl_ms = 86400000
   进程以非零退出码退出并写明原因。
 - **SIGINT**: 关闭监听、发 `@forward-close`、等 `@forward-closed` (最多 2s)、退出。
 - **`--close <id>`**: 写 `<id>.stop` 标记文件; 属主进程 200ms 轮询发现后走与 SIGINT 相同的路径。
+- **Zenoh 收尾**: 空闲订阅的轮询超时不等于断链。只有已观察到的 bridge 消失、路由连接断开或本地主动
+  收尾才让读线程退出；主动收尾仍发送已有的 bridge 关闭通知。实现见
+  `src/zenoh_control/client_pty.rs::run_client_forward_over_session_bridge`。
 
 ## `--list` / `--close` 的状态面
 
@@ -322,6 +326,9 @@ max_ttl_ms = 86400000
 
 快照字段: `id`、`pid`、`target`、`listen`、`remote`、`status`、`exposed`、`dial_policy`、`bytes_up`、
 `bytes_down`、`streams_open`、`streams_total`、`created_at`、`sampled_at`、`error`。
+`bytes_up` 计成功写入控制会话的应用数据，`bytes_down` 计成功写回本机应用 socket 的数据。
+两者分别在 `src/control_forward/client.rs` 的 `drain_frames` 与 `stream_writer` 计数，
+不计 base64、帧头或尚未写出的排队字节。
 
 `--list` 读目录, 丢弃 `pid` 已不在的快照 (顺手删除陈旧文件), 输出一表 (含 `REJ` = 因并发流
 上限被拒的连接数)。读数是**采样**值, 最旧不超过 500ms —— 表里写 `sampled_at`, 不假装是实时值。
@@ -392,7 +399,8 @@ e2e 全部走真实二进制 + 真实 socket (`tests/control_forward.rs`, unix):
 | 7f | `@capabilities.port_forward` 在三种策略下 | `dial_policy` 与 `allow_hosts` 各给对读数 |
 | 8 | 老 daemon: 桩服务回 `@response {"code":64,...}` | 客户端报 `unsupported by target` 并退出, 不挂住 |
 | 9 | 本地端口占用 | 客户端在拨号前报 `local_port_in_use`, 不建立会话 |
-| 10 | `--list` / `--close` | 列表含 addr/字节/连接数; close 后进程退出、监听关闭、文件清理 |
+| 10 | `--list` / `--close` | 不等长的请求和响应在列表中分别对上字节数; close 后进程退出、监听关闭、文件清理 |
+| 10a | Zenoh HTTP 往返后分别测 `--close`、TTL、daemon 断开 | 客户端自行退出、监听关闭；关闭或到期不影响同 daemon 上的另一条转发 |
 
 ## 未覆盖面 (写进 PR 描述)
 

@@ -3,11 +3,12 @@
 //! 监听必须在客户端进程里 (daemon 到不了本机回环), 所以「会话断 → 本地监听立即关」
 //! 是进程语义而不是清理约定: 进程没了, socket 就没了。
 
+use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use std::{
     collections::HashMap,
     fs, io,
     io::{Read, Write},
-    net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs},
+    net::{Shutdown, SocketAddr, TcpListener, TcpStream},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -34,7 +35,7 @@ pub(crate) struct ForwardClientOptions {
     /// 人读的目标标签 (回执与状态文件里用)。
     pub(crate) target_label: String,
     /// 本机监听地址 (`127.0.0.1:<port>` / `0.0.0.0:<port>`)。
-    pub(crate) listen: String,
+    pub(crate) listen: SocketAddr,
     pub(crate) remote: ForwardEndpoint,
     pub(crate) ttl: Duration,
     pub(crate) allow_non_loopback_dial: bool,
@@ -83,6 +84,11 @@ enum StreamCommand {
     Close,
 }
 
+enum OutboundFrame {
+    Control(ControlFrame),
+    Data { stream_id: u32, bytes: Vec<u8> },
+}
+
 struct ClientStream {
     tx: SyncSender<StreamCommand>,
     socket: Mutex<Option<TcpStream>>,
@@ -107,7 +113,7 @@ pub(crate) fn run_forward_client(
     io: ForwardClientIo,
     options: ForwardClientOptions,
 ) -> io::Result<ForwardRunEnd> {
-    let listen_addr = resolve_listen_addr(&options.listen)?;
+    let listen_addr = options.listen;
     // 先 bind 再拨号: 本地端口占用与「远端拒绝」是两类完全不同的失败, 不许混成一句。
     let listener = TcpListener::bind(listen_addr).map_err(|err| {
         // 只有 Address in use 才是「换端口」问题; 权限 (EACCES) 与地址不存在
@@ -190,17 +196,18 @@ pub(crate) fn run_forward_client(
     crate::daemon::install_shutdown_handlers(Arc::clone(&interrupt))?;
 
     // 单线程写者: 所有帧 (状态 + 数据) 从这一个队列出去, 保证帧不交错。
-    let (frame_tx, frame_rx) = sync_channel::<ControlFrame>(FORWARD_STREAM_QUEUE_CHUNKS * 8);
+    let (frame_tx, frame_rx) = sync_channel(FORWARD_STREAM_QUEUE_CHUNKS * 8);
     let writer = {
         let write = Arc::clone(&write);
         let stop_flag = Arc::clone(&stop_flag);
+        let counters = Arc::clone(&counters);
+        let forward_id = forward_id.clone();
         thread::Builder::new()
             .name("rdog-forward-writer".to_owned())
-            .spawn(move || drain_frames(write, frame_rx, stop_flag))?
+            .spawn(move || drain_frames(write, frame_rx, &stop_flag, &counters, &forward_id))?
     };
 
     let reader = {
-        let frame_tx = frame_tx.clone();
         let streams = Arc::clone(&streams);
         let counters = Arc::clone(&counters);
         let control_lost = Arc::clone(&control_lost);
@@ -214,7 +221,6 @@ pub(crate) fn run_forward_client(
                 dispatch_frames(
                     read,
                     &forward_id,
-                    frame_tx,
                     &streams,
                     &counters,
                     &control_lost,
@@ -364,16 +370,6 @@ fn open_forward_session(
     }
 }
 
-fn resolve_listen_addr(listen: &str) -> io::Result<SocketAddr> {
-    let mut addrs = listen.to_socket_addrs()?;
-    addrs.next().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("监听地址没有可用地址: {listen}"),
-        )
-    })
-}
-
 fn render_forward_open_line(request: &ForwardOpenRequest) -> String {
     let listen = request
         .listen
@@ -400,7 +396,7 @@ fn accept_stream(
     peer: SocketAddr,
     forward_id: &str,
     streams: &StreamMap,
-    frame_tx: &SyncSender<ControlFrame>,
+    frame_tx: &SyncSender<OutboundFrame>,
     counters: &Arc<ForwardCounters>,
 ) {
     // 监听 socket 是 nonblocking 的; BSD/macOS 会把 O_NONBLOCK 继承给 accept 出来的
@@ -445,7 +441,7 @@ fn accept_stream(
         forward_id: forward_id.to_owned(),
         stream_id,
     });
-    if frame_tx.send(connect).is_err() {
+    if frame_tx.send(OutboundFrame::Control(connect)).is_err() {
         finish_stream(streams, counters, stream_id);
         return;
     }
@@ -501,7 +497,7 @@ fn stream_writer(
     slot: Arc<ClientStream>,
     streams: StreamMap,
     counters: Arc<ForwardCounters>,
-    frame_tx: SyncSender<ControlFrame>,
+    frame_tx: SyncSender<OutboundFrame>,
     forward_id: &str,
     stream_id: u32,
 ) {
@@ -512,19 +508,19 @@ fn stream_writer(
                     log::debug!(
                         "forward 本地写失败: forward_id={forward_id}, stream_id={stream_id}, error={err}"
                     );
-                    let _ = frame_tx.send(ControlFrame::ForwardStreamClosed(
-                        ForwardStreamClosedFrame {
+                    let _ = frame_tx.send(OutboundFrame::Control(
+                        ControlFrame::ForwardStreamClosed(ForwardStreamClosedFrame {
                             forward_id: forward_id.to_owned(),
                             stream_id,
                             reason: "local_reset".to_owned(),
-                        },
+                        }),
                     ));
                     let _ = socket.shutdown(Shutdown::Both);
                     finish_stream(&streams, &counters, stream_id);
                     return;
                 }
                 counters
-                    .bytes_up
+                    .bytes_down
                     .fetch_add(bytes.len() as u64, Ordering::SeqCst);
             }
             StreamCommand::Eof => {
@@ -556,7 +552,7 @@ fn stream_reader(
     slot: Arc<ClientStream>,
     streams: StreamMap,
     counters: Arc<ForwardCounters>,
-    frame_tx: SyncSender<ControlFrame>,
+    frame_tx: SyncSender<OutboundFrame>,
     forward_id: &str,
     stream_id: u32,
 ) {
@@ -567,10 +563,12 @@ fn stream_reader(
                 log::debug!(
                     "forward 本机应用半关闭: forward_id={forward_id}, stream_id={stream_id}"
                 );
-                let _ = frame_tx.send(ControlFrame::ForwardEof(ForwardEofFrame {
-                    forward_id: forward_id.to_owned(),
-                    stream_id,
-                }));
+                let _ = frame_tx.send(OutboundFrame::Control(ControlFrame::ForwardEof(
+                    ForwardEofFrame {
+                        forward_id: forward_id.to_owned(),
+                        stream_id,
+                    },
+                )));
                 slot.reader_done.store(true, Ordering::SeqCst);
                 if slot.remote_eof.load(Ordering::SeqCst) {
                     finish_stream(&streams, &counters, stream_id);
@@ -578,12 +576,10 @@ fn stream_reader(
                 return;
             }
             Ok(len) => {
-                use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
-                let frame = ControlFrame::ForwardData(ForwardDataFrame {
-                    forward_id: forward_id.to_owned(),
+                let frame = OutboundFrame::Data {
                     stream_id,
-                    data: BASE64_STANDARD.encode(&buffer[..len]),
-                });
+                    bytes: buffer[..len].to_vec(),
+                };
                 if frame_tx.send(frame).is_err() {
                     finish_stream(&streams, &counters, stream_id);
                     return;
@@ -595,12 +591,12 @@ fn stream_reader(
                     log::debug!(
                         "forward 本地读失败: forward_id={forward_id}, stream_id={stream_id}, error={err}"
                     );
-                    let _ = frame_tx.send(ControlFrame::ForwardStreamClosed(
-                        ForwardStreamClosedFrame {
+                    let _ = frame_tx.send(OutboundFrame::Control(
+                        ControlFrame::ForwardStreamClosed(ForwardStreamClosedFrame {
                             forward_id: forward_id.to_owned(),
                             stream_id,
                             reason: "local_reset".to_owned(),
-                        },
+                        }),
                     ));
                 }
                 slot.reader_done.store(true, Ordering::SeqCst);
@@ -705,16 +701,32 @@ fn shutdown_all_streams(streams: &StreamMap) {
 
 fn drain_frames(
     write: Arc<dyn Fn(&str) -> io::Result<()> + Send + Sync>,
-    frames: Receiver<ControlFrame>,
-    stop_flag: Arc<AtomicBool>,
+    frames: Receiver<OutboundFrame>,
+    stop_flag: &AtomicBool,
+    counters: &ForwardCounters,
+    forward_id: &str,
 ) {
     while let Ok(frame) = frames.recv() {
         if stop_flag.load(Ordering::SeqCst) {
             continue;
         }
+        let (frame, bytes_up) = match frame {
+            OutboundFrame::Control(frame) => (frame, 0),
+            OutboundFrame::Data { stream_id, bytes } => (
+                ControlFrame::ForwardData(ForwardDataFrame {
+                    forward_id: forward_id.to_owned(),
+                    stream_id,
+                    data: BASE64_STANDARD.encode(&bytes),
+                }),
+                bytes.len() as u64,
+            ),
+        };
         if let Err(err) = write(&frame.to_wire_message()) {
             log::debug!("forward 会话写入失败: {err}");
             return;
+        }
+        if bytes_up != 0 {
+            counters.bytes_up.fetch_add(bytes_up, Ordering::SeqCst);
         }
     }
 }
@@ -723,7 +735,6 @@ fn drain_frames(
 fn dispatch_frames(
     mut read: Box<dyn FnMut() -> io::Result<Option<String>> + Send>,
     forward_id: &str,
-    frame_tx: SyncSender<ControlFrame>,
     streams: &StreamMap,
     counters: &Arc<ForwardCounters>,
     control_lost: &Arc<AtomicBool>,
@@ -769,7 +780,6 @@ fn dispatch_frames(
         control_lost.store(true, Ordering::SeqCst);
     }
     stop_flag.store(true, Ordering::SeqCst);
-    drop(frame_tx);
 }
 
 fn handle_downstream_frame(
@@ -784,7 +794,6 @@ fn handle_downstream_frame(
         if frame.forward_id != forward_id {
             return Ok(());
         }
-        use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
         let bytes = match BASE64_STANDARD.decode(frame.data.as_bytes()) {
             Ok(bytes) => bytes,
             Err(err) => {
@@ -792,9 +801,6 @@ fn handle_downstream_frame(
                 return Ok(());
             }
         };
-        counters
-            .bytes_down
-            .fetch_add(bytes.len() as u64, Ordering::SeqCst);
         push_stream(streams, counters, frame.stream_id, StreamCommand::Data(bytes));
         return Ok(());
     }
