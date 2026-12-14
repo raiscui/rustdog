@@ -27,7 +27,7 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::{
     runtime::{Builder, Handle, Runtime},
-    sync::{oneshot, Semaphore},
+    sync::{oneshot, watch, Semaphore},
     task::JoinSet,
     time::{timeout, timeout_at},
 };
@@ -44,6 +44,8 @@ pub(crate) mod admission;
 
 mod peers;
 pub(crate) use peers::run_peers;
+
+mod roaming;
 
 #[cfg(test)]
 mod mapping_tests;
@@ -147,7 +149,8 @@ mod readonly_tests {
     }
 }
 
-type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+type Error = Box<dyn std::error::Error + Send + Sync>;
+type Result<T> = std::result::Result<T, Error>;
 /// The CA roots and relay mode an endpoint dials its relay with.
 type RelayTransport = (CaTlsConfig, RelayMode);
 const DIRECTORY_ALPN: &[u8] = b"rdog/iroh-directory/1";
@@ -298,6 +301,19 @@ struct Relay {
     root_cert: PathBuf,
 }
 
+#[derive(Deserialize, Debug, PartialEq)]
+#[serde(untagged)]
+enum DaemonBind {
+    Socket(SocketAddr),
+    Mode(BindMode),
+}
+
+#[derive(Deserialize, Debug, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum BindMode {
+    Auto,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DaemonConfig {
@@ -311,7 +327,7 @@ struct DaemonConfig {
     #[serde(default)]
     gateway_port_mapping: bool,
     #[serde(default)]
-    bind: Option<SocketAddr>,
+    bind: Option<DaemonBind>,
     #[serde(default)]
     policy_file: Option<PathBuf>,
     #[serde(default)]
@@ -344,6 +360,23 @@ struct ClientConfig {
 }
 
 impl DaemonConfig {
+    fn fixed_bind(&self) -> Result<Option<SocketAddr>> {
+        match self.bind {
+            Some(DaemonBind::Mode(BindMode::Auto)) => {
+                if !self.routable || self.gateway_port_mapping {
+                    return Err("iroh bind:auto requires routable mode without gateway_port_mapping"
+                        .into());
+                }
+                if matches!(self.relay.url.host(), Some(url::Host::Ipv6(_))) {
+                    return Err("iroh bind:auto requires an IPv4 route to the configured relay".into());
+                }
+                Ok(None)
+            }
+            Some(DaemonBind::Socket(addr)) => bind_addr(Some(addr), self.routable).map(Some),
+            None => bind_addr(None, self.routable).map(Some),
+        }
+    }
+
     fn check_gateway_port_mapping(&self) -> Result<()> {
         if self.gateway_port_mapping && !self.routable {
             return Err("iroh gateway_port_mapping requires routable mode".into());
@@ -1305,6 +1338,7 @@ fn payload_transfer_id(payload: &str) -> Option<String> {
 /// `after`。中间每一步只累加"被 daemon 确认过"的字节 —— 记账在发送之前会把从未落盘的字节
 /// 算进去, 两端 join 就对不上账 (§4.3)。
 struct AttemptEvidence {
+    _serving: Option<roaming::LanePermit>,
     /// 两端快照对齐用的身份 (§4.3): 客户端在 open 载荷里交来的那个, 缺省时由 daemon 派生。
     attempt_id: String,
     direction: &'static str,
@@ -1327,6 +1361,7 @@ struct DaemonPathEvidence {
     attempts: HashMap<String, AttemptEvidence>,
     /// 每个 `transfer_id` 被 open 过几次 —— 只用来派生缺省的 `attempt_id` (§2.2)。
     opens: HashMap<String, u64>,
+    protection: Option<roaming::LaneProtection>,
 }
 
 impl DaemonPathEvidence {
@@ -1335,7 +1370,15 @@ impl DaemonPathEvidence {
             capability,
             attempts: HashMap::new(),
             opens: HashMap::new(),
+            protection: None,
         }
+    }
+
+    fn track(&self, bulk: bool) -> io::Result<Option<roaming::LanePermit>> {
+        self.protection
+            .as_ref()
+            .map(|lane| lane.enter(bulk))
+            .transpose()
     }
 
     /// open 执行**前**的基线。同 id 重开是一次新尝试, 旧基线必须被覆盖 (§4.2)。
@@ -1354,6 +1397,7 @@ impl DaemonPathEvidence {
         self.attempts.insert(
             transfer_id.to_owned(),
             AttemptEvidence {
+                _serving: None,
                 attempt_id,
                 direction,
                 bracket: RelayBracket::new(sampler.relay_read()),
@@ -1503,6 +1547,11 @@ fn serve_bulk_request(
         .as_ref()
         .and_then(verb_payload)
         .and_then(payload_transfer_id);
+    let mut serving = if transfer_id.is_some() {
+        evidence.track(true)?
+    } else {
+        None
+    };
 
     // 基线必须先于执行器: open 一旦建会话/碰盘, 这次尝试就已经开始了 (§4.2)。
     if let (Some(verb), Some(id)) = (verb.as_ref(), transfer_id.as_deref()) {
@@ -1568,6 +1617,19 @@ fn serve_bulk_request(
         .as_ref()
         .map(|value| value.get("error").is_some() || value.get("code").is_some())
         .unwrap_or(true);
+    if !failed
+        && matches!(
+            verb,
+            Some(FileTransferVerb::PutFile(_) | FileTransferVerb::GetFile(_))
+        )
+    {
+        if let Some(attempt) = transfer_id
+            .as_deref()
+            .and_then(|id| evidence.attempts.get_mut(id))
+        {
+            attempt._serving = serving.take();
+        }
+    }
 
     if let Some(upload) =
         upload.filter(|upload| Some(upload.transfer_id.as_str()) == transfer_id.as_deref())
@@ -1938,10 +2000,21 @@ async fn directory_call(
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>(reply)
     };
     match timeout(budget, call).await?? {
-        DirectoryReply::Rejected { reason } => Err(reason.into()),
+        DirectoryReply::Rejected { reason } => Err(DirectoryRejection(reason).into()),
         reply => Ok(reply),
     }
 }
+
+#[derive(Debug)]
+struct DirectoryRejection(String);
+
+impl std::fmt::Display for DirectoryRejection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for DirectoryRejection {}
 
 /// What carried the last successful directory hop. A `via_relay` daemon renews
 /// every five seconds, so the path is logged at `info` only when it changes and at
@@ -2449,16 +2522,23 @@ impl RegistrationSequence {
     }
 }
 
-/// The generation to put on the wire, or `None` to write exactly the frame the
-/// daemon wrote before this lane existed.
-///
-/// The field only means something to a daemon that holds a lease: it is the one
-/// that can write twice for the same name inside one run and needs a slow old
-/// write refused. A daemon with the switch off must stay byte-compatible with a
-/// directory built before the field existed -- `deny_unknown_fields` would
-/// otherwise reject its very first registration.
+/// The fixed/wildcard daemon's mapping generation. With mapping off it still
+/// sends the legacy frame, which older directories can parse. Explicit roaming
+/// always sends a generation to fence writes from its previous endpoint.
 fn registration_generation(cfg: &DaemonConfig, sequence: &mut RegistrationSequence) -> Option<u64> {
     cfg.gateway_port_mapping.then(|| sequence.next())
+}
+
+fn registration_budget(expires: &Mutex<Instant>) -> Duration {
+    let remaining = expires
+        .lock()
+        .map(|when| when.saturating_duration_since(Instant::now()))
+        .unwrap_or(DIRECTORY_CONNECT);
+    if remaining.is_zero() {
+        DIRECTORY_CONNECT
+    } else {
+        renewal_budget(remaining)
+    }
 }
 
 async fn renew_registration(
@@ -2498,15 +2578,7 @@ async fn renew_registration(
             );
             published = mapped;
         }
-        let remaining = expires
-            .lock()
-            .map(|when| when.saturating_duration_since(Instant::now()))
-            .unwrap_or(DIRECTORY_CONNECT);
-        let budget = if remaining.is_zero() {
-            DIRECTORY_CONNECT
-        } else {
-            renewal_budget(remaining)
-        };
+        let budget = registration_budget(&expires);
         let generation = registration_generation(&cfg, &mut sequence);
         let registered = tokio::select! {
             biased;
@@ -2546,7 +2618,7 @@ async fn renew_registration(
     }
 }
 
-fn mapping_shutdown(enabled: bool) -> io::Result<impl Future<Output = ()>> {
+fn daemon_shutdown(enabled: bool) -> io::Result<impl Future<Output = ()>> {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{signal, SignalKind};
@@ -2802,6 +2874,86 @@ fn iso_ms(ms: u64) -> String {
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
 
+struct DaemonEndpointFactory {
+    key: SecretKey,
+    alpns: Vec<&'static [u8]>,
+    transport: RelayTransport,
+    shared: bool,
+    routable: bool,
+}
+
+impl DaemonEndpointFactory {
+    fn new(key: SecretKey, cfg: &DaemonConfig, dial: &DirectoryDial) -> Result<Self> {
+        let mut alpns = vec![CONTROL_ALPN];
+        if cfg.probe_direct_via_relay {
+            alpns.push(DIRECT_PROBE_ALPN);
+        }
+        let transport = match &dial.relay {
+            Some(relay) => {
+                alpns.push(DIRECTORY_ALPN);
+                shared_relay(&cfg.relay, relay, cfg.routable)?
+            }
+            None => lane_relay(&cfg.relay, cfg.routable)?,
+        };
+        Ok(Self {
+            key,
+            alpns,
+            transport,
+            shared: dial.relay.is_some(),
+            routable: cfg.routable,
+        })
+    }
+
+    async fn bind(&self, bind: SocketAddr) -> Result<(Endpoint, Endpoint)> {
+        let directory = if self.shared {
+            None
+        } else {
+            Some(directory_endpoint(self.key.clone(), Some(bind), None, self.routable).await?)
+        };
+        let data = self.bind_data(bind).await?;
+        Ok((directory.unwrap_or_else(|| data.clone()), data))
+    }
+
+    async fn bind_data(&self, bind: SocketAddr) -> Result<Endpoint> {
+        endpoint_on(
+            self.key.clone(),
+            Some(bind),
+            &self.alpns,
+            Some(self.transport.clone()),
+            self.routable,
+        )
+        .await
+    }
+}
+
+#[derive(Clone)]
+struct ServingEndpoint {
+    data: Endpoint,
+    lanes: Option<Arc<roaming::LongLanes>>,
+}
+
+async fn accept_daemon(
+    endpoint: &mut watch::Receiver<Option<ServingEndpoint>>,
+) -> Option<(ServingEndpoint, iroh::endpoint::Incoming)> {
+    loop {
+        let data = endpoint.borrow_and_update().clone();
+        if let Some(data) = data {
+            tokio::select! {
+                biased;
+                changed = endpoint.changed() => changed.ok()?,
+                incoming = data.data.accept() => {
+                    if let Some(incoming) = incoming {
+                        return Some((data, incoming));
+                    }
+                    endpoint.changed().await.ok()?;
+                }
+            }
+        } else {
+            endpoint.changed().await.ok()?;
+        }
+    }
+}
+
 pub(crate) fn run_daemon(path: &Path) -> Result<()> {
     let cfg: DaemonConfig = profile(path)?;
     cfg.check_frame_budget()?;
@@ -2810,70 +2962,38 @@ pub(crate) fn run_daemon(path: &Path) -> Result<()> {
     if !name_valid(&cfg.name) || cfg.allow.is_empty() {
         return Err("iroh daemon requires a name and an explicit ping allowlist".into());
     }
-    let probe_direct = cfg.probe_direct_via_relay;
-    if probe_direct && !cfg.routable {
+    if cfg.probe_direct_via_relay && !cfg.routable {
         return Err("iroh probe_direct_via_relay requires routable mode".into());
     }
+    let bind = cfg.fixed_bind()?;
     let key = identity(&cfg.key_file)?;
-    let bind = bind_addr(cfg.bind, cfg.routable)?;
+    let id = key.public();
+    let dial = cfg.directory.dial(cfg.routable)?;
+    let factory = DaemonEndpointFactory::new(key, &cfg, &dial)?;
     runtime()?.block_on(async {
-        let dial = cfg.directory.dial(cfg.routable)?;
-        let mut alpns = vec![CONTROL_ALPN];
-        if probe_direct {
-            alpns.push(DIRECT_PROBE_ALPN);
-        }
-        // A relay-carried directory shares the serving endpoint, so the daemon
-        // keeps one relay connection per relay instead of two that evict each
-        // other. Without the switch the two endpoints stay exactly as they were.
-        let (directory, data) = match dial.relay.as_ref() {
-            Some(relay) => {
-                alpns.push(DIRECTORY_ALPN);
-                let served = endpoint_on(
-                    key,
-                    Some(bind),
-                    &alpns,
-                    Some(shared_relay(&cfg.relay, relay, cfg.routable)?),
-                    cfg.routable,
-                )
-                .await?;
-                (served.clone(), served)
-            }
-            None => {
-                let directory =
-                    directory_endpoint(key.clone(), Some(bind), None, cfg.routable).await?;
-                let data = endpoint_on(
-                    key,
-                    Some(bind),
-                    &alpns,
-                    Some(lane_relay(&cfg.relay, cfg.routable)?),
-                    cfg.routable,
-                )
-                .await?;
-                (directory, data)
-            }
-        };
-        // `online()` means "at least one relay's home connection is up", not "the
-        // relay this lane publishes is up": with a directory relay in the map that
-        // can be the other one. A successful registration proves the directory hop
-        // is reachable; whether the lane relay carries this daemon is a separate
-        // question, answered by that relay's own connection state.
-        timeout(CONNECT, data.online()).await?;
         let mut sequence = RegistrationSequence::start();
-        let generation = registration_generation(&cfg, &mut sequence);
-        let deadline = register(
-            &directory,
-            &dial,
-            &cfg,
-            data.addr(),
-            None,
-            generation,
-            DIRECTORY_CONNECT,
-        )
-        .await?;
+        let (first, deadline) = if let Some(bind) = bind {
+            let (directory, data) = factory.bind(bind).await?;
+            timeout(CONNECT, data.online()).await?;
+            let generation = registration_generation(&cfg, &mut sequence);
+            let deadline = register(
+                &directory,
+                &dial,
+                &cfg,
+                data.addr(),
+                None,
+                generation,
+                DIRECTORY_CONNECT,
+            )
+            .await?;
+            (Some((directory, data)), deadline)
+        } else {
+            (None, Instant::now())
+        };
         // Say which of the two "no mapping" states this is: an operator who turned
         // the switch on and sees no candidate line has nothing else to go on.
         let mapping = if cfg.gateway_port_mapping {
-            match ReceiverMapping::new(&data) {
+            match first.as_ref().and_then(|(_, data)| ReceiverMapping::new(data)) {
                 Some(mapping) => {
                     log::info!(
                         "iroh receiver mapping enabled bind={} link={:?}",
@@ -2893,7 +3013,9 @@ pub(crate) fn run_daemon(path: &Path) -> Result<()> {
             None
         };
         let mapping_enabled = mapping.is_some();
-        let shutdown = mapping_shutdown(mapping_enabled)?;
+        let auto = first.is_none();
+        let managed_shutdown = mapping_enabled || auto;
+        let shutdown = daemon_shutdown(managed_shutdown)?;
         tokio::pin!(shutdown);
         let mut draining = false;
         let mut woke = false;
@@ -2910,8 +3032,8 @@ pub(crate) fn run_daemon(path: &Path) -> Result<()> {
             let closed = serving.clone();
             async move {
                 let connections = std::mem::take(&mut *closed.lock().unwrap());
-                for conn in connections {
-                    conn.close(0u8.into(), b"rdog daemon shutdown");
+                for connection in connections {
+                    connection.close(0u8.into(), b"rdog daemon shutdown");
                 }
             }
         };
@@ -2921,7 +3043,7 @@ pub(crate) fn run_daemon(path: &Path) -> Result<()> {
         let admission = match &cfg.policy_file {
             Some(path) => Some(Arc::new(Mutex::new(admission::Admission::new(
                 path.clone(),
-                data.id(),
+                id,
             )))),
             None => None,
         };
@@ -2941,31 +3063,29 @@ pub(crate) fn run_daemon(path: &Path) -> Result<()> {
         // withdraw and the lease release have to run while the drain budget is
         // still whole, not after it has been spent waiting for sessions.
         let mut stop = Some(stop);
-        let renewal = tokio::spawn(renew_registration(
-            directory,
-            dial,
-            cfg,
-            data.clone(),
-            expires.clone(),
-            sequence,
-            mapping,
-            stopped,
-        ));
-        log::info!(
-            "iroh daemon registered pty={}",
-            if admission.is_some() {
-                "admitted (ping + pty + bulk)"
+        let (publisher, mut endpoint) =
+            watch::channel(first.as_ref().map(|(_, data)| ServingEndpoint {
+                data: data.clone(),
+                lanes: None,
+            }));
+        let lease = expires.clone();
+        let mut renewal = tokio::spawn(async move {
+            if let Some((directory, data)) = first {
+                log_daemon_registered(&cfg);
+                let _publisher = publisher;
+                renew_registration(directory, dial, cfg, data, lease, sequence, mapping, stopped)
+                    .await;
+                Ok(())
             } else {
-                "ping-only (bulk needs an admitted lane)"
+                roaming::run(factory, dial, cfg, lease, sequence, publisher, stopped).await
             }
-        );
+        });
         let mut tasks = JoinSet::new();
         let outcome = loop {
             tokio::select! {
-                // Signals are only ours when this daemon opted into a lease: the
-                // default-off daemon keeps exactly the signal behaviour it had.
+                // Fixed daemons without receiver mapping retain their signal behavior.
                 biased;
-                _ = &mut shutdown, if mapping_enabled && !draining => {
+                _ = &mut shutdown, if managed_shutdown && !draining => {
                     // One absolute deadline for the whole exit: stop accepting,
                     // wake the readers this daemon owns, and let the renewal
                     // task's withdraw and release fit inside what is left.
@@ -2987,17 +3107,20 @@ pub(crate) fn run_daemon(path: &Path) -> Result<()> {
                 _ = tokio::time::sleep(Duration::ZERO), if draining && tasks.is_empty() => break Ok(()),
                 _ = tokio::time::sleep_until(drain_deadline), if draining => break Ok(()),
                 _ = tasks.join_next(), if !tasks.is_empty() => {},
+                result = &mut renewal, if auto && !draining => break result?,
                 // Nothing new is accepted once the drain has started: the budget
                 // is for the sessions that are already admitted.
-                incoming = data.accept(), if !draining && tasks.len() < MAX_SESSIONS => {
-                    let Some(incoming) = incoming else {
+                incoming = accept_daemon(&mut endpoint), if !draining && tasks.len() < MAX_SESSIONS => {
+                    let Some((ServingEndpoint { data, lanes }, incoming)) = incoming else {
+                        if auto {
+                            break (&mut renewal).await?;
+                        }
                         break Err("iroh daemon stopped".into());
                     };
                     let allow = allow.clone();
                     let expires = expires.clone();
                     let admission = admission.clone();
                     let probe_gate = probe_gate.clone();
-                    let data = data.clone();
                     let probe_relay = probe_relay.clone();
                     let serving = serving.clone();
                     tasks.spawn(async move {
@@ -3085,6 +3208,7 @@ pub(crate) fn run_daemon(path: &Path) -> Result<()> {
                             let peer = conn.remote_id();
                             let served = match admission {
                                 Some(state) => {
+                                    let tracking = lanes.map(|lanes| (lanes, conn.clone()));
                                     let probe = conn.clone();
                                     // 事件订阅必须在读写开始**之前**建立: 否则 open 到第一次
                                     // 采样之间发生的那次迁移与那次关闭都收不到 (§4.2)。
@@ -3099,6 +3223,7 @@ pub(crate) fn run_daemon(path: &Path) -> Result<()> {
                                             BulkPathGate::new(ADMITTED_LANE_PATH_CAPABILITY);
                                         serve_admitted(
                                             transport, peer, path, state, &sampler, &mut gate,
+                                            tracking,
                                         )
                                     })
                                     .await?
@@ -3133,7 +3258,7 @@ pub(crate) fn run_daemon(path: &Path) -> Result<()> {
                         serving
                             .lock()
                             .unwrap()
-                            .retain(|other| !Arc::ptr_eq(other, &conn));
+                            .retain(|entry| !Arc::ptr_eq(entry, &conn));
                         if let Err(err) = outcome {
                             log::info!("iroh control connection failed: {err}");
                         }
@@ -3141,7 +3266,7 @@ pub(crate) fn run_daemon(path: &Path) -> Result<()> {
                 }
             }
         };
-        if mapping_enabled {
+        if mapping_enabled || (auto && draining) {
             // The withdraw and the lease release come out of the same absolute
             // deadline the drain was given, not out of a second budget. The stop
             // was already sent when the signal arrived, so this only waits for
@@ -3160,17 +3285,30 @@ pub(crate) fn run_daemon(path: &Path) -> Result<()> {
                 // Say what actually happened: the task was cut off, nothing more.
                 // Whether the lease was given back is only ever reported by the
                 // `release=` line the task itself logs.
-                log::info!("iroh receiver mapping shutdown=cut_off");
+                if mapping_enabled {
+                    log::info!("iroh receiver mapping shutdown=cut_off");
+                } else {
+                    log::info!("iroh network shutdown=cut_off");
+                }
             }
         }
-        // Whatever ended the loop, the connections this daemon owned are closed
-        // and their handles dropped. With the mapping switch off there is no
-        // signal handler, so this is also what a plain exit leaves behind.
-        for conn in std::mem::take(&mut *serving.lock().unwrap()) {
-            conn.close(0u8.into(), b"rdog daemon shutdown");
+        // Whatever ended the loop, close and drop the remaining connections.
+        for connection in std::mem::take(&mut *serving.lock().unwrap()) {
+            connection.close(0u8.into(), b"rdog daemon shutdown");
         }
         outcome
     })
+}
+
+fn log_daemon_registered(cfg: &DaemonConfig) {
+    log::info!(
+        "iroh daemon registered pty={}",
+        if cfg.policy_file.is_some() {
+            "admitted (ping + pty + bulk)"
+        } else {
+            "ping-only (bulk needs an admitted lane)"
+        }
+    );
 }
 
 /// lane 收尾时记一行"连接怎么关的": 排障要靠对端给的关闭原因, 而不是"我们猜它死了"。
@@ -3439,6 +3577,7 @@ fn serve_admitted(
     admission: Arc<Mutex<admission::Admission>>,
     sampler: &PathSampler,
     gate: &mut BulkPathGate,
+    tracking: Option<(Arc<roaming::LongLanes>, Arc<Connection>)>,
 ) -> io::Result<()> {
     let mut evidence = DaemonPathEvidence::new(gate.capability);
     transport.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
@@ -3494,6 +3633,9 @@ fn serve_admitted(
     }
     transport.set_read_timeout(None)?;
     log::info!("iroh session admitted peer={peer} path={path}");
+    evidence.protection = tracking.map(|(lanes, connection)| {
+        roaming::LaneProtection::new(lanes, connection, admission.clone(), lease.clone())
+    });
     let result = serve_lane(
         &mut transport,
         peer,
@@ -3717,6 +3859,7 @@ fn serve_lane(
                 refuse_frame(transport, None, code, reason)?;
                 continue;
             }
+            let _serving = evidence.track(false)?;
             let mut session = match crate::pty_control::open_attached_pty_session(request) {
                 Ok(session) => session,
                 Err(err) => {
@@ -3778,6 +3921,7 @@ fn serve_lane(
                 refuse_frame(transport, None, code, reason)?;
                 continue;
             }
+            let _serving = evidence.track(false)?;
             let Some(mut session) = crate::pty_control::attach_active_pty_session(request)? else {
                 refuse_frame(transport, None, 64, "PTY session not found")?;
                 continue;

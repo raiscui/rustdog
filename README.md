@@ -620,11 +620,13 @@ Useful specs:
 The iroh lane's formal entry (`rdog control --transport iroh NAMESPACE/NAME`) is configured by a JSON profile; four fields decide where it can go:
 
 - `routable`: opt in to non-loopback addresses (default `false` keeps the IPv4 loopback gate). Under it an omitted `bind` — or `0.0.0.0:0` — becomes the wildcard socket, so changing networks needs no new profile.
-- `bind`: the local socket. Omit it under `routable` to follow whatever address the machine currently has; a wildcard with a fixed port is refused rather than silently dropping the port.
+- `bind`: the local socket. An explicit IP stays fixed. An omitted bind under `routable` listens on all IPv4 interfaces; a wildcard with a fixed port is refused rather than silently dropping the port. On a roaming **daemon**, set `"bind":"auto"` with `"routable":true` to bind only the IPv4 source selected for the configured relay, without widening to a wildcard. Do not combine it with `gateway_port_mapping`.
 - `relay`: `{url, qad_port, root_cert}` — the relay that carries data. `root_cert` is the CA chain you pin; nothing falls back to public CAs.
 - `directory.via_relay`: `true` plus `directory.relay: {url, root_cert}` looks the daemon up through a relay instead of dialling the directory's address, which is what makes a lookup work when both ends sit behind NAT. `root_cert` is required here too: a public relay needs that root bundle handed in explicitly, otherwise the profile does not parse. With the switch off, `directory.addr` is dialled exactly as before.
 
 Rules and the reasoning behind them live in [`specs/rdog-iroh-admission-contract.md`](./specs/rdog-iroh-admission-contract.md); this section is only the entry point.
+
+For a laptop using a self-hosted relay, change only the daemon profile's fixed `bind` to `"auto"`. Keep its key, relay/CA, directory, and ACLs, and run `rdog daemon --transport iroh -c /path/to/daemon.json` once. A temporarily offline start waits for connectivity; an authenticated registration makes the same identity visible to `rdog peers` again. While the old source is still assigned, attached PTYs and active file transfers can keep the endpoint until they finish or their QUIC connection closes, even if the relay transport has already moved. The directory may still list the old UDP address during that time, so a new direct-only connection can fail. Removing the local address forces a rebind; the old endpoint's sessions can end. Same-address interruptions leave the endpoint in place for iroh to recover. The daemon never replays operations with an unknown result, and client path policies (including direct-only) do not change.
 
 ## Security notes
 

@@ -111,7 +111,10 @@ fn routable_profile_opens_directory_relay_and_bind() {
     );
     let parsed: DaemonConfig = profile(&daemon).expect("routable daemon profile parses");
     assert!(parsed.routable);
-    assert_eq!(parsed.bind, Some("10.21.0.2:0".parse().unwrap()));
+    assert_eq!(
+        parsed.fixed_bind().unwrap(),
+        Some("10.21.0.2:0".parse().unwrap())
+    );
     let dial = parsed
         .directory
         .dial(parsed.routable)
@@ -166,6 +169,24 @@ fn routable_profile_opens_directory_relay_and_bind() {
         );
     }
     println!("routable profiles parse with routable directory, relay and bind addresses");
+}
+
+#[test]
+fn daemon_auto_bind_is_opt_in_and_cannot_share_gateway_mapping() {
+    let make = |fields| {
+        serde_json::from_str::<DaemonConfig>(&daemon_profile(
+            fields,
+            r#", "bind": "auto""#,
+            "10.21.0.1:7000",
+            "https://10.21.0.1:7001",
+        ))
+        .unwrap()
+    };
+    assert_eq!(make(r#", "routable": true"#).fixed_bind().unwrap(), None);
+    assert!(make("").fixed_bind().is_err());
+    assert!(make(r#", "routable": true, "gateway_port_mapping": true"#)
+        .fixed_bind()
+        .is_err());
 }
 
 #[test]
