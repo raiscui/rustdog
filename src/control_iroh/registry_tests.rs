@@ -116,11 +116,11 @@ fn expired_daemon_registers_again_without_extending_the_old_lease() {
             .leases
             .insert(cfg.name.clone(), (daemon.addr(), expired));
         let expires = Arc::new(Mutex::new(expired));
-        let list = |registry: &mut Registry| {
-            match registry.request(endpoint_id(9), DirectoryRequest::List) {
-                DirectoryReply::List { entries } => entries,
-                _ => panic!("authorized directory list"),
-            }
+        let list = |registry: &mut Registry| match registry
+            .request(endpoint_id(9), DirectoryRequest::List)
+        {
+            DirectoryReply::List { entries } => entries,
+            _ => panic!("authorized directory list"),
         };
         assert!(list(&mut registry).is_empty());
 
@@ -178,10 +178,8 @@ fn directory_list_includes_every_live_registration() {
         ),
         DirectoryReply::Registered
     ));
-    for (name, generation, expires) in [
-        ("lab/second", None, false),
-        ("lab/expired", Some(8), true),
-    ] {
+    for (name, generation, expires) in [("lab/second", None, false), ("lab/expired", Some(8), true)]
+    {
         let peer = registry.owners[name];
         assert!(matches!(
             registry.request(
@@ -410,10 +408,16 @@ fn a_slow_old_write_cannot_bring_a_withdrawn_candidate_back() {
         &mut directory,
         owner,
         7,
-        vec![ip("10.42.0.2:7000"), mapped.clone(), TransportAddr::Relay(relay_url())],
+        vec![
+            ip("10.42.0.2:7000"),
+            mapped.clone(),
+            TransportAddr::Relay(relay_url()),
+        ],
     );
     assert!(matches!(published, DirectoryReply::Registered));
-    assert!(lookup(&mut directory).ip_addrs().any(|a| TransportAddr::Ip(*a) == mapped));
+    assert!(lookup(&mut directory)
+        .ip_addrs()
+        .any(|a| TransportAddr::Ip(*a) == mapped));
 
     let withdrawn = register_at(
         &mut directory,
@@ -430,7 +434,11 @@ fn a_slow_old_write_cannot_bring_a_withdrawn_candidate_back() {
         &mut directory,
         owner,
         6,
-        vec![ip("10.42.0.2:7000"), mapped.clone(), TransportAddr::Relay(relay_url())],
+        vec![
+            ip("10.42.0.2:7000"),
+            mapped.clone(),
+            TransportAddr::Relay(relay_url()),
+        ],
     );
     let DirectoryReply::Rejected { reason } = late else {
         panic!("a write older than what the directory holds must be refused");
@@ -441,7 +449,11 @@ fn a_slow_old_write_cannot_bring_a_withdrawn_candidate_back() {
         !current.ip_addrs().any(|a| TransportAddr::Ip(*a) == mapped),
         "the withdrawn candidate stays withdrawn"
     );
-    assert_eq!(current.ip_addrs().count(), 1, "the interface candidate is untouched");
+    assert_eq!(
+        current.ip_addrs().count(),
+        1,
+        "the interface candidate is untouched"
+    );
     assert_eq!(current.relay_urls().count(), 1);
 
     // The same generation re-sent (a retry that was not stale) is still accepted.
@@ -456,10 +468,16 @@ fn a_slow_old_write_cannot_bring_a_withdrawn_candidate_back() {
         &mut directory,
         owner,
         9,
-        vec![ip("10.42.0.2:7000"), ip("198.51.100.1:64002"), TransportAddr::Relay(relay_url())],
+        vec![
+            ip("10.42.0.2:7000"),
+            ip("198.51.100.1:64002"),
+            TransportAddr::Relay(relay_url()),
+        ],
     );
     assert!(matches!(newer, DirectoryReply::Registered));
-    assert!(lookup(&mut directory).ip_addrs().any(|a| *a == "198.51.100.1:64002".parse().unwrap()));
+    assert!(lookup(&mut directory)
+        .ip_addrs()
+        .any(|a| *a == "198.51.100.1:64002".parse().unwrap()));
 }
 
 #[test]
@@ -473,7 +491,11 @@ fn a_peer_without_a_generation_keeps_registering_as_before() {
         &mut directory,
         owner,
         3,
-        vec![ip("10.42.0.2:7000"), mapped.clone(), TransportAddr::Relay(relay_url())],
+        vec![
+            ip("10.42.0.2:7000"),
+            mapped.clone(),
+            TransportAddr::Relay(relay_url()),
+        ],
     );
     assert!(matches!(stale, DirectoryReply::Registered));
     let legacy = register(

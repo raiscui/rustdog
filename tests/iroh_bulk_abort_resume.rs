@@ -46,7 +46,10 @@ fn write_config(dir: &Path, name: &str, value: &serde_json::Value) -> String {
 fn wait_for(log: &Path, marker: &str) {
     let deadline = Instant::now() + Duration::from_secs(40);
     while Instant::now() < deadline {
-        if std::fs::read_to_string(log).unwrap_or_default().contains(marker) {
+        if std::fs::read_to_string(log)
+            .unwrap_or_default()
+            .contains(marker)
+        {
             return;
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -108,8 +111,12 @@ impl Harness {
         }
 
         let addr = |port: u16| format!("127.0.0.1:{port}");
-        let (directory, http, https, qad) =
-            (free_udp_port(), free_tcp_port(), free_tcp_port(), free_udp_port());
+        let (directory, http, https, qad) = (
+            free_udp_port(),
+            free_tcp_port(),
+            free_tcp_port(),
+            free_udp_port(),
+        );
         let rcgen::CertifiedKey { cert, signing_key } =
             rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).expect("relay cert");
         let cert_path = home.join("relay.pem");
@@ -203,9 +210,11 @@ impl Harness {
             (Owned(child), log)
         };
 
-        let (rendezvous_child, rendezvous_log) = spawn("rendezvous", &["rendezvous", "-c", &rendezvous]);
+        let (rendezvous_child, rendezvous_log) =
+            spawn("rendezvous", &["rendezvous", "-c", &rendezvous]);
         wait_for(&rendezvous_log, "iroh rendezvous ready");
-        let (daemon_child, daemon_log) = spawn("daemon", &["daemon", "--transport", "iroh", "-c", &daemon]);
+        let (daemon_child, daemon_log) =
+            spawn("daemon", &["daemon", "--transport", "iroh", "-c", &daemon]);
         wait_for(&daemon_log, "iroh daemon registered");
 
         Self {
@@ -1122,13 +1131,19 @@ fn kill_mid_upload(harness: &Harness, mut child: Child) -> u64 {
 #[test]
 fn a_put_killed_mid_upload_resumes_on_the_first_retry() {
     let harness = Harness::start("abort", 64 * 1024 * 1024);
-    let staged = kill_mid_upload(&harness, harness.put(&harness.source()).spawn().expect("first put"));
+    let staged = kill_mid_upload(
+        &harness,
+        harness.put(&harness.source()).spawn().expect("first put"),
+    );
     assert!(
         staged > 0 && staged < harness.payload.len() as u64,
         "第一次必须真的传到一半再被打断 (暂存 {staged} / {} 字节)",
         harness.payload.len()
     );
-    assert!(!harness.remote.exists(), "提交前被打断就不该有落盘的目标文件");
+    assert!(
+        !harness.remote.exists(),
+        "提交前被打断就不该有落盘的目标文件"
+    );
 
     // **一条命令**: 中止之后的第一次重跑就要能续上 (内部按可重试码重拨, 不重启 daemon)。
     let retry = harness.put(&harness.source()).output().expect("retry put");
@@ -1143,8 +1158,14 @@ fn a_put_killed_mid_upload_resumes_on_the_first_retry() {
         "中止之后的第一次重跑必须续上 (exit={:?}); 输出:\n{combined}\ndaemon:\n{daemon_tail}",
         retry.status.code()
     );
-    assert!(combined.contains("resume=honored"), "必须真的续上而不是从头来:\n{combined}");
-    assert_eq!(std::fs::read(&harness.remote).expect("landed file"), harness.payload);
+    assert!(
+        combined.contains("resume=honored"),
+        "必须真的续上而不是从头来:\n{combined}"
+    );
+    assert_eq!(
+        std::fs::read(&harness.remote).expect("landed file"),
+        harness.payload
+    );
 }
 
 #[test]
@@ -1160,7 +1181,10 @@ fn the_daemon_logs_both_halves_of_the_ack_discriminant() {
         String::from_utf8_lossy(&put.stderr)
     );
     assert!(put.status.success(), "单文件上传必须成功:\n{combined}");
-    assert_eq!(std::fs::read(&harness.remote).expect("landed file"), harness.payload);
+    assert_eq!(
+        std::fs::read(&harness.remote).expect("landed file"),
+        harness.payload
+    );
 
     let log = std::fs::read_to_string(&harness.daemon_log).unwrap_or_default();
     assert!(
@@ -1224,10 +1248,17 @@ fn a_ping_during_an_upload_does_not_break_it() {
 fn two_uploads_from_one_identity_do_not_kill_each_other() {
     let harness = Harness::start("concurrent", 128 * 1024 * 1024);
     let second_source = harness.home.join("second.bin");
-    std::fs::write(&second_source, &harness.payload[..harness.payload.len() / 2]).expect("second");
+    std::fs::write(
+        &second_source,
+        &harness.payload[..harness.payload.len() / 2],
+    )
+    .expect("second");
     let second_remote = harness.home.join("second-landed.bin");
 
-    let first = harness.put(&harness.source()).spawn().expect("first upload");
+    let first = harness
+        .put(&harness.source())
+        .spawn()
+        .expect("first upload");
     let deadline = Instant::now() + Duration::from_secs(40);
     while Instant::now() < deadline && staged_bytes(&harness.home) == 0 {
         std::thread::sleep(Duration::from_millis(2));

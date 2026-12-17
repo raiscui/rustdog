@@ -37,10 +37,8 @@ struct TempRoot(PathBuf);
 
 impl TempRoot {
     fn new(tag: &str) -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "rdog-iroh-bulk-{tag}-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("rdog-iroh-bulk-{tag}-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&path).expect("create isolated test dir");
         Self(path)
     }
@@ -98,7 +96,8 @@ impl Drop for Lane {
             // 客户端先断之后, 服务端收尾的 `shutdown` 在 macOS/Windows 上会回 ENOTCONN
             // ("Socket is not connected")。这是 TCP 替身的收尾产物, 不是 lane 的结论 ——
             // 真正的 iroh 流不会走到这条路径。除它以外的错误照旧算失败。
-            let teardown_only = matches!(&outcome, Err(err) if err.kind() == std::io::ErrorKind::NotConnected);
+            let teardown_only =
+                matches!(&outcome, Err(err) if err.kind() == std::io::ErrorKind::NotConnected);
             assert!(
                 outcome.is_ok() || teardown_only,
                 "lane server failed: {outcome:?}"
@@ -109,8 +108,8 @@ impl Drop for Lane {
 
 fn pair() -> (TcpStream, TcpStream) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind lane fixture");
-    let client =
-        TcpStream::connect(listener.local_addr().expect("lane addr")).expect("connect lane fixture");
+    let client = TcpStream::connect(listener.local_addr().expect("lane addr"))
+        .expect("connect lane fixture");
     let (server, _) = listener.accept().expect("accept lane fixture");
     (server, client)
 }
@@ -410,7 +409,10 @@ fn an_idempotent_open_starts_a_fresh_attempt() {
     // C: open 无条件清零。同 id 的幂等重试是**新的一次尝试** —— 继承上一次的"曾直连"
     // 会把 `unavailable` 误判成 `lost`, 而两个码对调用方的意思完全不同。
     let mut gate = BulkPathGate::new(super::ADMITTED_LANE_PATH_CAPABILITY);
-    assert_eq!(gate.admit(BulkStep::Open, Some("t"), PathClass::Direct), BulkDecision::Allowed);
+    assert_eq!(
+        gate.admit(BulkStep::Open, Some("t"), PathClass::Direct),
+        BulkDecision::Allowed
+    );
     assert_eq!(
         gate.admit(BulkStep::Continue, Some("t"), PathClass::Direct),
         BulkDecision::Allowed
@@ -427,8 +429,14 @@ fn interleaved_transfers_keep_their_own_direct_history() {
     // D: 同一条连接上交错两条传输。单槽会把 A 的"曾直连"被 B 的 open 清掉, 于是 A 中途
     // 掉 relay 会被误判成 `unavailable`; 按键记录才不会串。
     let mut gate = BulkPathGate::new(super::ADMITTED_LANE_PATH_CAPABILITY);
-    assert_eq!(gate.admit(BulkStep::Open, Some("a"), PathClass::Direct), BulkDecision::Allowed);
-    assert_eq!(gate.admit(BulkStep::Open, Some("b"), PathClass::Direct), BulkDecision::Allowed);
+    assert_eq!(
+        gate.admit(BulkStep::Open, Some("a"), PathClass::Direct),
+        BulkDecision::Allowed
+    );
+    assert_eq!(
+        gate.admit(BulkStep::Open, Some("b"), PathClass::Direct),
+        BulkDecision::Allowed
+    );
     assert_eq!(
         gate.admit(BulkStep::Continue, Some("a"), PathClass::Relay),
         BulkDecision::Refused(IROH_DIRECT_PATH_LOST),
@@ -543,12 +551,17 @@ fn upload_delivers_the_daemon_half_on_the_file_end_receipt() {
     // 门槛: open、chunk、end 三次采样都是 direct; 括号两端各一次 relay 读数。
     let mut lane = start_admitted_with_relay(
         vec![PathClass::Direct],
-        vec![Some(RelayReading::at(100, 50)), Some(RelayReading::at(100, 50))],
+        vec![
+            Some(RelayReading::at(100, 50)),
+            Some(RelayReading::at(100, 50)),
+        ],
     );
 
     put_file(&mut lane, &id, &target, payload.len(), &sha);
     put_chunk(&mut lane, &id, 0, payload);
-    lane.send(&format!(r#"@file-end:{{"transfer_id":"{id}","sha256":"{sha}"}}"#));
+    lane.send(&format!(
+        r#"@file-end:{{"transfer_id":"{id}","sha256":"{sha}"}}"#
+    ));
     let end = lane.reply();
     assert_eq!(end["state"], "committed");
 
@@ -581,12 +594,17 @@ fn bracket_sampling_reports_the_delta_of_relay_bytes() {
     let id = transfer_id("ev-delta");
     let mut lane = start_admitted_with_relay(
         vec![PathClass::Direct],
-        vec![Some(RelayReading::at(100, 50)), Some(RelayReading::at(160, 90))],
+        vec![
+            Some(RelayReading::at(100, 50)),
+            Some(RelayReading::at(160, 90)),
+        ],
     );
 
     put_file(&mut lane, &id, &target, payload.len(), &sha);
     put_chunk(&mut lane, &id, 0, payload);
-    lane.send(&format!(r#"@file-end:{{"transfer_id":"{id}","sha256":"{sha}"}}"#));
+    lane.send(&format!(
+        r#"@file-end:{{"transfer_id":"{id}","sha256":"{sha}"}}"#
+    ));
     let evidence = lane.reply()["evidence"].clone();
 
     assert_eq!(evidence["relay_tx_before"], 100);
@@ -611,7 +629,9 @@ fn unsampled_relay_counters_land_as_null_not_zero() {
 
     put_file(&mut lane, &id, &target, payload.len(), &sha);
     put_chunk(&mut lane, &id, 0, payload);
-    lane.send(&format!(r#"@file-end:{{"transfer_id":"{id}","sha256":"{sha}"}}"#));
+    lane.send(&format!(
+        r#"@file-end:{{"transfer_id":"{id}","sha256":"{sha}"}}"#
+    ));
     let receipt = lane.reply();
     assert_eq!(receipt["state"], "committed");
     let evidence = &receipt["evidence"];
@@ -650,7 +670,9 @@ fn a_relay_path_that_closed_inside_the_bracket_is_not_a_zero() {
 
     put_file(&mut lane, &id, &target, payload.len(), &sha);
     put_chunk(&mut lane, &id, 0, payload);
-    lane.send(&format!(r#"@file-end:{{"transfer_id":"{id}","sha256":"{sha}"}}"#));
+    lane.send(&format!(
+        r#"@file-end:{{"transfer_id":"{id}","sha256":"{sha}"}}"#
+    ));
     let evidence = lane.reply()["evidence"].clone();
     assert_eq!(evidence["relay_tx_before"], Value::Null);
     assert_eq!(evidence["relay_sample_available"], false);
@@ -694,10 +716,8 @@ fn a_gate_refusal_still_carries_its_own_evidence() {
     let dir = TempRoot::new("evidence-refused");
     let target = dir.0.join("never.bin");
     let id = transfer_id("ev-refused");
-    let mut lane = start_admitted_with_relay(
-        vec![PathClass::Relay],
-        vec![Some(RelayReading::at(7, 0))],
-    );
+    let mut lane =
+        start_admitted_with_relay(vec![PathClass::Relay], vec![Some(RelayReading::at(7, 0))]);
 
     lane.send(&format!(
         r#"@put-file:{{"transfer_id":"{id}","path":"{}","size":4,"resume":false}}"#,
@@ -761,11 +781,14 @@ fn a_relay_path_rebuilt_inside_the_bracket_is_not_a_zero() {
         rx: 0,
         relay_paths: vec!["PathId(2)@relay:https://relay.example/".to_owned()],
     };
-    let mut lane = start_admitted_with_relay(vec![PathClass::Direct], vec![Some(before), Some(after)]);
+    let mut lane =
+        start_admitted_with_relay(vec![PathClass::Direct], vec![Some(before), Some(after)]);
 
     put_file(&mut lane, &id, &target, payload.len(), &sha);
     put_chunk(&mut lane, &id, 0, payload);
-    lane.send(&format!(r#"@file-end:{{"transfer_id":"{id}","sha256":"{sha}"}}"#));
+    lane.send(&format!(
+        r#"@file-end:{{"transfer_id":"{id}","sha256":"{sha}"}}"#
+    ));
     let evidence = lane.reply()["evidence"].clone();
     assert_eq!(evidence["relay_tx_before"], Value::Null);
     assert_eq!(evidence["relay_tx_after"], Value::Null);
@@ -782,13 +805,24 @@ fn a_counter_that_went_backwards_on_the_same_path_is_not_a_zero() {
     let sha = sha256_hex(payload);
     let id = transfer_id("ev-backwards");
     let key = "PathId(3)@relay:https://relay.example/".to_owned();
-    let before = RelayReading { tx: 500, rx: 0, relay_paths: vec![key.clone()] };
-    let after = RelayReading { tx: 20, rx: 0, relay_paths: vec![key] };
-    let mut lane = start_admitted_with_relay(vec![PathClass::Direct], vec![Some(before), Some(after)]);
+    let before = RelayReading {
+        tx: 500,
+        rx: 0,
+        relay_paths: vec![key.clone()],
+    };
+    let after = RelayReading {
+        tx: 20,
+        rx: 0,
+        relay_paths: vec![key],
+    };
+    let mut lane =
+        start_admitted_with_relay(vec![PathClass::Direct], vec![Some(before), Some(after)]);
 
     put_file(&mut lane, &id, &target, payload.len(), &sha);
     put_chunk(&mut lane, &id, 0, payload);
-    lane.send(&format!(r#"@file-end:{{"transfer_id":"{id}","sha256":"{sha}"}}"#));
+    lane.send(&format!(
+        r#"@file-end:{{"transfer_id":"{id}","sha256":"{sha}"}}"#
+    ));
     let evidence = lane.reply()["evidence"].clone();
     assert_eq!(evidence["relay_tx_before"], 500);
     assert_eq!(evidence["relay_tx_after"], 20);
@@ -826,7 +860,9 @@ fn a_relay_path_that_only_appeared_at_a_boundary_voids_the_bracket() {
 
     put_file(&mut lane, &id, &target, payload.len(), &sha);
     put_chunk(&mut lane, &id, 0, payload);
-    lane.send(&format!(r#"@file-end:{{"transfer_id":"{id}","sha256":"{sha}"}}"#));
+    lane.send(&format!(
+        r#"@file-end:{{"transfer_id":"{id}","sha256":"{sha}"}}"#
+    ));
     let evidence = lane.reply()["evidence"].clone();
 
     for key in [

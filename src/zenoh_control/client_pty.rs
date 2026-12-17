@@ -108,7 +108,10 @@ pub(super) fn run_client_forward_over_session_bridge(
     let close_key = to_daemon_key;
     let close: Box<dyn FnMut() -> io::Result<()> + Send> = Box::new(move || {
         let result = close_session
-            .put(close_key.as_str(), render_session_close_payload(&session_id))
+            .put(
+                close_key.as_str(),
+                render_session_close_payload(&session_id),
+            )
             .wait()
             .map(|_| ())
             .map_err(to_io_error);
@@ -164,7 +167,8 @@ pub(super) fn build_client_session_bridge(
         to_daemon_key,
     };
 
-    if let Err(err) = ensure_daemon_session_bridge_open(session, control_key, &bridge.session_id, timeout)
+    if let Err(err) =
+        ensure_daemon_session_bridge_open(session, control_key, &bridge.session_id, timeout)
     {
         // 放弃会话时必须告诉 daemon 收尾 (RAI-564): ack 丢了不代表 daemon 没建 bridge,
         // 它那边已经登记了 session_id 并起了转发线程, 不通知就没人关。

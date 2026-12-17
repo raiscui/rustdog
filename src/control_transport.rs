@@ -10,9 +10,7 @@ use std::{
 };
 use url::Url;
 
-use crate::control_line_read::{
-    read_line_limited, LineOutcome, MAX_CONTROL_MESSAGE_BYTES,
-};
+use crate::control_line_read::{read_line_limited, LineOutcome, MAX_CONTROL_MESSAGE_BYTES};
 
 const WEBSOCKET_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_HTTP_HANDSHAKE_BYTES: usize = 16 * 1024;
@@ -813,10 +811,7 @@ mod tests {
             ErrorKind::PermissionDenied,
             ErrorKind::InvalidInput,
         ] {
-            assert!(
-                !is_retryable_connect_error(kind),
-                "{kind:?} 不该触发重拨"
-            );
+            assert!(!is_retryable_connect_error(kind), "{kind:?} 不该触发重拨");
         }
     }
 

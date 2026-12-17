@@ -365,11 +365,7 @@ impl ControlPeerSession {
                 session_id: Some(frame.forward_id.clone()),
                 target_name: None,
                 request_id: None,
-                payload_summary: format!(
-                    "stream={},bytes={}",
-                    frame.stream_id,
-                    frame.data.len()
-                ),
+                payload_summary: format!("stream={},bytes={}", frame.stream_id, frame.data.len()),
             },
             ControlFrame::ForwardCredit(frame) => ControlPeerFrameLogRecord {
                 frame_kind: "@forward-credit",

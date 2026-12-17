@@ -128,20 +128,22 @@ pub fn perform_mouse_plan<B: MouseBackend>(
 
     for step in &plan.steps {
         let result = match *step {
-            MousePlanStep::Move { x, y, coordinate } => match backend.move_mouse(x, y, coordinate) {
-                Ok(applied) => {
-                    if coordinate == Coordinate::Abs {
-                        last_protocol_point = Some(MousePoint { x, y });
-                        last_applied_point = applied;
+            MousePlanStep::Move { x, y, coordinate } => {
+                match backend.move_mouse(x, y, coordinate) {
+                    Ok(applied) => {
+                        if coordinate == Coordinate::Abs {
+                            last_protocol_point = Some(MousePoint { x, y });
+                            last_applied_point = applied;
+                        }
+                        // 实测 (#102): warp/moved 事件与紧随的 click 之间需要让
+                        // WindowServer 收敛, 否则 click 落在移动前的旧位置
+                        // (跨显示器移动尤甚, 表现为两次点击都落在 one 位置)。
+                        thread::sleep(Duration::from_millis(40));
+                        Ok(())
                     }
-                    // 实测 (#102): warp/moved 事件与紧随的 click 之间需要让
-                    // WindowServer 收敛, 否则 click 落在移动前的旧位置
-                    // (跨显示器移动尤甚, 表现为两次点击都落在 one 位置)。
-                    thread::sleep(Duration::from_millis(40));
-                    Ok(())
+                    Err(err) => Err(err),
                 }
-                Err(err) => Err(err),
-            },
+            }
             MousePlanStep::Button { button, direction } => {
                 let result = backend.button(button, direction);
                 if result.is_ok() {

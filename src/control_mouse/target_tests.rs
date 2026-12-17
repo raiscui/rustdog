@@ -248,10 +248,7 @@ fn screenshot_pixel_click_should_resolve_through_frame_scale() {
             Some("screenshot_image_pixel")
         );
         assert_eq!(resolution["image_point"]["x"].as_i64(), Some(1104));
-        assert_eq!(
-            resolution["coordinate_space"].as_str(),
-            Some("os-logical")
-        );
+        assert_eq!(resolution["coordinate_space"].as_str(), Some("os-logical"));
     });
 }
 

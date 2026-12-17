@@ -141,7 +141,9 @@ pub fn merge_config_namespace(
     cli_override: Option<&str>,
 ) -> io::Result<Option<String>> {
     let config_ns = config_namespace.trim();
-    let cli_ns = cli_override.map(str::trim).filter(|value| !value.is_empty());
+    let cli_ns = cli_override
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
 
     if !config_ns.is_empty() {
         if let Some(cli) = cli_ns {
@@ -327,7 +329,10 @@ mod tests {
     fn merge_config_namespace_should_return_none_when_both_absent() {
         let merged = merge_config_namespace("", None).expect("both absent should merge");
 
-        assert_eq!(merged, None, "两者皆空交给 resolve_namespace 落名字后缀推断");
+        assert_eq!(
+            merged, None,
+            "两者皆空交给 resolve_namespace 落名字后缀推断"
+        );
     }
 
     #[test]

@@ -180,11 +180,7 @@ impl OcrImageSpace {
     /// `image_offset`: 本次识别图在全虚拟桌面图内的左上角 —— 全屏/单屏图传 (0,0),
     ///   窗口裁剪图传它的 `image_rect` 原点。
     /// `scale`: manifest 的 `image_to_click_scale` (由 os_logical_bounds / 图像标尺算出)。
-    pub(crate) fn new(
-        os_origin: (i32, i32),
-        image_offset: (i32, i32),
-        scale: (f64, f64),
-    ) -> Self {
+    pub(crate) fn new(os_origin: (i32, i32), image_offset: (i32, i32), scale: (f64, f64)) -> Self {
         Self {
             // 浮点全程保留到末端再取整: 先按标尺折算偏移再取整, 与 to_os_logical_point
             // 的 `(image_x * scale).round()` 同语义。
@@ -265,9 +261,9 @@ fn recognize_regions(image: &RgbaImage) -> Result<Vec<RawOcrRegion>, OcrError> {
     match reply_rx.recv_timeout(OCR_TIMEOUT) {
         Ok(result) => result,
         Err(mpsc::RecvTimeoutError::Timeout) => Err(OcrError::Timeout),
-        Err(mpsc::RecvTimeoutError::Disconnected) => {
-            Err(OcrError::EngineUnavailable("OCR worker 线程已退出".to_owned()))
-        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(OcrError::EngineUnavailable(
+            "OCR worker 线程已退出".to_owned(),
+        )),
     }
 }
 
@@ -504,7 +500,11 @@ mod tests {
         // 这里的输入是当时实测到的图上像素坐标 (y 范围 73~2099), 换成 os-logical 后
         // 必须整体落回 1920×1080。哪天又退回"只平移不缩放", y=2099 会当场炸红。
         let os_logical_bounds = (0_i32, 0_i32, 1920_i32, 1080_i32);
-        let space = OcrImageSpace::new((os_logical_bounds.0, os_logical_bounds.1), (0, 0), (0.5, 0.5));
+        let space = OcrImageSpace::new(
+            (os_logical_bounds.0, os_logical_bounds.1),
+            (0, 0),
+            (0.5, 0.5),
+        );
         let regions = vec![
             // 任务栏最下一行 (实测 y=2099, 旧实现直接超界 2 倍)
             RawOcrRegion {

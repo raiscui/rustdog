@@ -104,7 +104,12 @@ pub fn await_subscriber_visible_within(
 ///
 /// 抽成纯函数是为了能直接测: 只判 `result().is_ok()` 的版本会把任何一个第三方在 `rdog/lab/**`
 /// 下挂的 queryable 当成「可见」—— 断言还在, 但它已经不证明任何事了。
-pub fn is_probe_reply(keyexpr: &KeyExpr, payload: Option<String>, probe: &KeyExpr, expected: &str) -> bool {
+pub fn is_probe_reply(
+    keyexpr: &KeyExpr,
+    payload: Option<String>,
+    probe: &KeyExpr,
+    expected: &str,
+) -> bool {
     keyexpr == probe && payload.as_deref() == Some(expected)
 }
 

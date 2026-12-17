@@ -31,8 +31,8 @@ mod target_resolve;
 use self::client_pty::{
     build_client_session_bridge, close_client_session_bridge, execute_remote_request,
     run_client_forward_over_session_bridge, run_client_pty_attach_over_session_bridge_owned,
-    run_client_pty_over_session_bridge_owned,
-    run_client_pty_over_session_bridge_tty, ZenohClientSessionBridge,
+    run_client_pty_over_session_bridge_owned, run_client_pty_over_session_bridge_tty,
+    ZenohClientSessionBridge,
 };
 use self::daemon_bridge::open_daemon_session_bridge;
 use self::session_payload::{parse_session_bridge_request, parse_session_open_payload};

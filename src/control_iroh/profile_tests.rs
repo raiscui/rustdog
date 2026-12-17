@@ -267,7 +267,11 @@ fn bulk_prewarm_is_opt_in_and_requires_routable_direct() {
         (true, "relay", true, false),
         (true, "direct", true, true),
     ] {
-        let fields = if prewarm { r#", "bulk_prewarm": true"# } else { "" };
+        let fields = if prewarm {
+            r#", "bulk_prewarm": true"#
+        } else {
+            ""
+        };
         let value = client_profile_with_path(
             &format!(", \"routable\": {routable}"),
             fields,
@@ -287,8 +291,14 @@ fn direct_connect_timeout_is_bounded_and_independent_of_frame_timeout() {
     let scratch = Scratch::new();
     for (timeout, expected) in [
         ("", Some(CONNECT)),
-        (", \"direct_connect_timeout_ms\": 1000", Some(MIN_DIRECT_CONNECT)),
-        (", \"direct_connect_timeout_ms\": 30000", Some(MAX_DIRECT_CONNECT)),
+        (
+            ", \"direct_connect_timeout_ms\": 1000",
+            Some(MIN_DIRECT_CONNECT),
+        ),
+        (
+            ", \"direct_connect_timeout_ms\": 30000",
+            Some(MAX_DIRECT_CONNECT),
+        ),
         (", \"direct_connect_timeout_ms\": 999", None),
         (", \"direct_connect_timeout_ms\": 30001", None),
     ] {
@@ -331,10 +341,15 @@ fn direct_probe_profile_cannot_reach_the_bulk_or_pty_dialer() {
     let err = run_pty_control(
         &path,
         "lab/daemon",
-        IrohPtyRequest::Detach { session_id: "s".into() },
+        IrohPtyRequest::Detach {
+            session_id: "s".into(),
+        },
     )
     .unwrap_err();
-    assert_eq!(err.to_string(), "iroh probe_direct_via_relay is only supported for @ping");
+    assert_eq!(
+        err.to_string(),
+        "iroh probe_direct_via_relay is only supported for @ping"
+    );
 }
 
 #[test]

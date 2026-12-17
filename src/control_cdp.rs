@@ -141,8 +141,8 @@ pub fn parse_cdp_targets_request(payload: &str) -> io::Result<u16> {
 pub fn execute_cdp_targets(port: u16) -> io::Result<Value> {
     ensure_enabled()?;
     let body = http_get_json(port, "/json/list")?;
-    let targets: Value =
-        serde_json::from_str(&body).map_err(|e| io::Error::other(format!("targets 响应不是 JSON: {e}")))?;
+    let targets: Value = serde_json::from_str(&body)
+        .map_err(|e| io::Error::other(format!("targets 响应不是 JSON: {e}")))?;
     Ok(json!({
         "kind": "cdp-targets",
         "port": port,
@@ -154,7 +154,10 @@ pub fn execute_cdp_targets(port: u16) -> io::Result<Value> {
 pub fn execute_cdp(request: &CdpRequest) -> io::Result<Value> {
     ensure_enabled()?;
     let target_id = resolve_target_id(request.port, request.target_id.as_deref())?;
-    let ws_url = format!("ws://127.0.0.1:{port}/devtools/page/{target_id}", port = request.port);
+    let ws_url = format!(
+        "ws://127.0.0.1:{port}/devtools/page/{target_id}",
+        port = request.port
+    );
     let result = cdp_call(&ws_url, &request.method, request.params.as_ref())?;
     Ok(json!({
         "kind": "cdp-result",
@@ -169,7 +172,10 @@ pub fn execute_cdp(request: &CdpRequest) -> io::Result<Value> {
 pub fn execute_cdp_eval(request: &CdpEvalRequest) -> io::Result<Value> {
     ensure_enabled()?;
     let target_id = resolve_target_id(request.port, request.target_id.as_deref())?;
-    let ws_url = format!("ws://127.0.0.1:{port}/devtools/page/{target_id}", port = request.port);
+    let ws_url = format!(
+        "ws://127.0.0.1:{port}/devtools/page/{target_id}",
+        port = request.port
+    );
     let params = json!({
         "expression": request.expression,
         "returnByValue": true,
@@ -177,20 +183,15 @@ pub fn execute_cdp_eval(request: &CdpEvalRequest) -> io::Result<Value> {
     });
     let result = cdp_call(&ws_url, "Runtime.evaluate", Some(&params))?;
     // 拍平 Runtime.evaluate 的双壳 (result.result.value / result.exceptionDetails)
-    let value = result
-        .get("result")
-        .and_then(|r| r.get("value"))
-        .cloned();
-    let exception = result
-        .get("exceptionDetails")
-        .map(|e| {
-            e.get("exception")
-                .and_then(|x| x.get("description"))
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-                .or_else(|| Some(e.to_string()))
-                .unwrap_or_default()
-        });
+    let value = result.get("result").and_then(|r| r.get("value")).cloned();
+    let exception = result.get("exceptionDetails").map(|e| {
+        e.get("exception")
+            .and_then(|x| x.get("description"))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .or_else(|| Some(e.to_string()))
+            .unwrap_or_default()
+    });
     Ok(json!({
         "kind": "cdp-eval",
         "port": request.port,
@@ -211,8 +212,8 @@ fn resolve_target_id(port: u16, target_id: Option<&str>) -> io::Result<String> {
         return Ok(id.to_owned());
     }
     let body = http_get_json(port, "/json/list")?;
-    let targets: Value =
-        serde_json::from_str(&body).map_err(|e| io::Error::other(format!("targets 响应不是 JSON: {e}")))?;
+    let targets: Value = serde_json::from_str(&body)
+        .map_err(|e| io::Error::other(format!("targets 响应不是 JSON: {e}")))?;
     targets
         .as_array()
         .and_then(|list| {
@@ -236,9 +237,8 @@ fn http_get_json(port: u16, path: &str) -> io::Result<String> {
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
         .map_err(|e| io::Error::other(e.to_string()))?;
-    let request = format!(
-        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
-    );
+    let request =
+        format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
     stream
         .write_all(request.as_bytes())
         .map_err(|e| io::Error::other(format!("发送 HTTP 请求失败: {e}")))?;
@@ -255,9 +255,13 @@ fn split_http_body(raw: &[u8]) -> io::Result<String> {
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
         .ok_or_else(|| io::Error::other("HTTP 响应缺少头体分隔"))?;
-    let status_line = String::from_utf8_lossy(&raw[..raw.iter().position(|&b| b == b'\r').unwrap_or(0)]);
+    let status_line =
+        String::from_utf8_lossy(&raw[..raw.iter().position(|&b| b == b'\r').unwrap_or(0)]);
     if !status_line.contains(" 200 ") {
-        return Err(io::Error::other(format!("HTTP 状态异常: {}", status_line.trim())));
+        return Err(io::Error::other(format!(
+            "HTTP 状态异常: {}",
+            status_line.trim()
+        )));
     }
     Ok(String::from_utf8_lossy(&raw[header_end + 4..]).into_owned())
 }
@@ -293,7 +297,8 @@ fn cdp_call(ws_url: &str, method: &str, params: Option<&Value>) -> io::Result<Va
             }
             _ => continue,
         };
-        let value: Value = serde_json::from_str(&text).map_err(|e| io::Error::other(format!("CDP 响应不是 JSON: {e}")))?;
+        let value: Value = serde_json::from_str(&text)
+            .map_err(|e| io::Error::other(format!("CDP 响应不是 JSON: {e}")))?;
         if value.get("id").and_then(Value::as_u64) == Some(1) {
             if let Some(err) = value.get("error") {
                 return Err(io::Error::other(format!("CDP 错误 ({method}): {err}")));
@@ -338,10 +343,8 @@ mod tests {
 
     #[test]
     fn parse_cdp_request_defaults_port_and_accepts_params() {
-        let r = parse_cdp_request(
-            r#"{"method":"Runtime.evaluate","params":{"expression":"1+1"}}"#,
-        )
-        .unwrap();
+        let r = parse_cdp_request(r#"{"method":"Runtime.evaluate","params":{"expression":"1+1"}}"#)
+            .unwrap();
         assert_eq!(r.port, DEFAULT_CDP_PORT);
         assert_eq!(r.params.unwrap().get("expression").unwrap(), "1+1");
     }

@@ -9,11 +9,7 @@
 //!
 //! 每条测试上方都写了它对应的负对照 (把修法改回去会让它变红)。
 
-use std::{
-    io,
-    sync::Arc,
-    time::Duration,
-};
+use std::{io, sync::Arc, time::Duration};
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use rcgen::{generate_simple_self_signed, CertifiedKey};
@@ -88,7 +84,9 @@ async fn drip_read(peer: &mut TlsStream<TcpStream>, pause: Duration) -> Vec<u8> 
 async fn close_drains_accepted_records_under_backpressure() {
     timeout(TEST_TIMEOUT, async {
         let (link, mut peer) = tls_pair().await;
-        let payload = (0..8 * 1024 * 1024).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+        let payload = (0..8 * 1024 * 1024)
+            .map(|i| (i % 251) as u8)
+            .collect::<Vec<_>>();
 
         let writer = {
             let expected = payload.clone();
@@ -275,7 +273,9 @@ async fn close_must_not_wait_forever_for_a_backpressured_write() {
     const BOUND: Duration = Duration::from_secs(20);
     timeout(BOUND, async {
         let (link, peer) = tls_pair().await;
-        let payload = (0..8 * 1024 * 1024).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+        let payload = (0..8 * 1024 * 1024)
+            .map(|i| (i % 251) as u8)
+            .collect::<Vec<_>>();
 
         let writer = {
             let link = link.clone();
@@ -291,7 +291,10 @@ async fn close_must_not_wait_forever_for_a_backpressured_write() {
         let started = std::time::Instant::now();
         let closed = timeout(BOUND, link.close()).await;
         let elapsed = started.elapsed();
-        eprintln!("close={:?} after {elapsed:?}", closed.as_ref().map(|r| r.is_ok()));
+        eprintln!(
+            "close={:?} after {elapsed:?}",
+            closed.as_ref().map(|r| r.is_ok())
+        );
         let closed = closed.expect("close() never returned: waiting for write_gate has no bound");
         let err = closed.expect_err("close() must not report success when it could not drain");
         let text = err.to_string();
@@ -337,7 +340,9 @@ async fn close_must_not_kill_a_slow_but_progressing_write() {
     const BOUND: Duration = Duration::from_secs(120);
     timeout(BOUND, async {
         let (link, mut peer) = tls_pair().await;
-        let payload = (0..8 * 1024 * 1024).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+        let payload = (0..8 * 1024 * 1024)
+            .map(|i| (i % 251) as u8)
+            .collect::<Vec<_>>();
 
         let writer = {
             let link = link.clone();
@@ -345,11 +350,15 @@ async fn close_must_not_kill_a_slow_but_progressing_write() {
             tokio::spawn(async move { link.write_all(&payload).await })
         };
         // 对端慢读: 全程远超 5 s, 但每一小步都在推进。
-        let reader = tokio::spawn(async move { drip_read(&mut peer, Duration::from_millis(10)).await });
+        let reader =
+            tokio::spawn(async move { drip_read(&mut peer, Duration::from_millis(10)).await });
 
         // 让写入先跑起来并把 gate 拿住, 再从另一个任务发起关闭。
         sleep(Duration::from_millis(300)).await;
-        assert!(!writer.is_finished(), "写入本该还在进行, 否则测不到「慢但在推进」这一侧");
+        assert!(
+            !writer.is_finished(),
+            "写入本该还在进行, 否则测不到「慢但在推进」这一侧"
+        );
         let closer = {
             let link = link.clone();
             tokio::spawn(async move { link.close().await })
@@ -401,7 +410,8 @@ async fn concurrent_writes_should_not_interleave_frames() {
         let b = frame(0xBB);
 
         // 对端慢读, 否则一次 write_all 会一口气被受理, 交错窗口不出现。
-        let reader = tokio::spawn(async move { drip_read(&mut peer, Duration::from_millis(5)).await });
+        let reader =
+            tokio::spawn(async move { drip_read(&mut peer, Duration::from_millis(5)).await });
         // 两路写入并发进行, 一次 write_all 就是一个整调用。
         let (wa, wb) = tokio::join!(link.write_all(&a), link.write_all(&b));
         wa.unwrap();

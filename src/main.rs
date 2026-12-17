@@ -14,7 +14,6 @@ use crate::input::{
 };
 use crate::listener::{listen, Mode, Opts};
 
-mod build_info;
 mod agent_messaging;
 mod agent_runtime;
 mod auth_credentials;
@@ -22,6 +21,7 @@ mod ax_action;
 mod ax_diff;
 mod ax_input;
 mod ax_query;
+mod build_info;
 mod cancellation;
 mod coding;
 mod config;
@@ -40,7 +40,6 @@ mod control_file_transfer;
 mod control_flow;
 mod control_forward;
 mod control_frames;
-mod forward_cli;
 mod control_gui_bench;
 mod control_invocation;
 mod control_iroh;
@@ -49,6 +48,7 @@ mod control_mouse;
 mod control_observation;
 mod control_ocr;
 mod control_overlay;
+mod forward_cli;
 
 mod control_protocol;
 mod control_recording;
@@ -288,8 +288,15 @@ fn run(opts: input::Opts) -> Result<(), String> {
                 control_iroh::run_peers(&profile, &directory, json, probe)
                     .map_err(|err| err.to_string())?;
             } else {
-                zenoh_runtime::peers::run(entry_point, subnet.as_deref(), broadcast, port, probe, json)
-                    .map_err(|err| err.to_string())?;
+                zenoh_runtime::peers::run(
+                    entry_point,
+                    subnet.as_deref(),
+                    broadcast,
+                    port,
+                    probe,
+                    json,
+                )
+                .map_err(|err| err.to_string())?;
             }
         }
         Command::Forward {
@@ -411,12 +418,17 @@ fn run(opts: input::Opts) -> Result<(), String> {
                 let [name] = host.as_slice() else {
                     return Err("iroh control requires one NAMESPACE/NAME target".into());
                 };
-                if url.is_some() || namespace.is_some() || target_name.is_some()
-                    || !entry_point.is_empty() || ui_script.is_some()
+                if url.is_some()
+                    || namespace.is_some()
+                    || target_name.is_some()
+                    || !entry_point.is_empty()
+                    || ui_script.is_some()
                 {
                     return Err("iroh control only serves NAMESPACE/NAME targets".into());
                 }
-                let path = iroh_config.as_deref().ok_or("iroh control requires --iroh-config")?;
+                let path = iroh_config
+                    .as_deref()
+                    .ok_or("iroh control requires --iroh-config")?;
                 if put.is_some() || get.is_some() {
                     // bulk 只走准入 lane (需要 profile 里的准入策略), 而准入 lane 是一条长连接:
                     // 七条动词行共用它, 本端在每个边界读路径与 relay 计数。
@@ -469,10 +481,14 @@ fn run(opts: input::Opts) -> Result<(), String> {
                     }
                     return result.map(|_| ());
                 }
-                let lifecycle = [pty_close.is_some(), pty_detach.is_some(), pty_attach.is_some()]
-                    .into_iter()
-                    .filter(|set| *set)
-                    .count();
+                let lifecycle = [
+                    pty_close.is_some(),
+                    pty_detach.is_some(),
+                    pty_attach.is_some(),
+                ]
+                .into_iter()
+                .filter(|set| *set)
+                .count();
                 if lifecycle > 1 {
                     return Err("iroh PTY 生命周期请求之间互斥".to_string());
                 }
@@ -639,8 +655,8 @@ fn run(opts: input::Opts) -> Result<(), String> {
                         )?
                     }
                     (None, Some(remote)) => {
-                        let local = local_path
-                            .ok_or("`--get` 需要 `--local-path <LOCAL>`".to_string())?;
+                        let local =
+                            local_path.ok_or("`--get` 需要 `--local-path <LOCAL>`".to_string())?;
                         transfer_cli::run_get(&peer, &mut recorder, &remote, &local)?
                     }
                     _ => return Err("`--put` 与 `--get` 互斥".to_string()),
@@ -777,15 +793,13 @@ fn run(opts: input::Opts) -> Result<(), String> {
                             log::debug!(
                                 "control link: local-daemon -> zenoh (namespace={namespace:?}, daemon={daemon_name}, connect_endpoints={entry_points:?})"
                             );
-                            shell::control_remote_zenoh(
-                                namespace,
-                                Some(daemon_name),
-                                entry_points,
-                            )
-                            .map_err(|err| err.to_string())?;
+                            shell::control_remote_zenoh(namespace, Some(daemon_name), entry_points)
+                                .map_err(|err| err.to_string())?;
                         }
                         control_invocation::LocalControlTarget::Tcp { host, port } => {
-                            log::debug!("control link: local-daemon -> line-control tcp {host}:{port}");
+                            log::debug!(
+                                "control link: local-daemon -> line-control tcp {host}:{port}"
+                            );
                             shell::control_remote(&host, port).map_err(|err| err.to_string())?;
                         }
                     }

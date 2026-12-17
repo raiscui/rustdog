@@ -2,9 +2,9 @@ use super::request::{
     validate_mouse_move_shape, validate_wheel_shape, ClickRequest, DragRequest, MouseAnchor,
     MouseButtonMode, MouseButtonName, MouseButtonRequest, MouseCoordinateSpace, MouseDisplayGuard,
     MouseEndpoint, MouseMoveRequest, MousePoint, MouseRefTarget, MouseScreenshotTarget,
-    MouseSelectorTarget, WheelRequest, DEFAULT_MOUSE_CLICK_HOLD_MS, DEFAULT_MOUSE_CLICK_INTERVAL_MS,
-    DEFAULT_MOUSE_DRAG_DURATION_MS, DEFAULT_MOUSE_DRAG_STEPS, MAX_MOUSE_CLICK_COUNT,
-    MAX_MOUSE_DRAG_STEPS,
+    MouseSelectorTarget, WheelRequest, DEFAULT_MOUSE_CLICK_HOLD_MS,
+    DEFAULT_MOUSE_CLICK_INTERVAL_MS, DEFAULT_MOUSE_DRAG_DURATION_MS, DEFAULT_MOUSE_DRAG_STEPS,
+    MAX_MOUSE_CLICK_COUNT, MAX_MOUSE_DRAG_STEPS,
 };
 use crate::control_display_scope::parse_display_scope;
 use crate::control_observation::SelectorRefindPolicy;
@@ -222,9 +222,7 @@ pub fn parse_click_payload(input: &str) -> io::Result<ClickRequest> {
     // "x/y 到底属不属于 target"。
     let (x, y, target) = match (screenshot_id, target) {
         (Some(_), Some(_)) => {
-            return Err(invalid_data(
-                "@click 的 `screenshot` 不能与 `target` 混用",
-            ))
+            return Err(invalid_data("@click 的 `screenshot` 不能与 `target` 混用"))
         }
         (Some(screenshot_id), None) => (
             None,

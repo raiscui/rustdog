@@ -140,9 +140,7 @@ fn spawn_control_daemon_with_env(port: u16, extra: &[(&str, &str)]) -> Child {
     let stderr = if std::env::var_os("RDOG_TEST_DAEMON_STDERR").is_some() {
         Stdio::inherit()
     } else {
-        Stdio::from(
-            std::fs::File::create(daemon_stderr_path(port)).expect("daemon stderr file"),
-        )
+        Stdio::from(std::fs::File::create(daemon_stderr_path(port)).expect("daemon stderr file"))
     };
     command
         .stdin(Stdio::null())
@@ -160,7 +158,14 @@ fn daemon_stderr_tail(port: u16) -> String {
     let Ok(text) = std::fs::read_to_string(daemon_stderr_path(port)) else {
         return "<没有 stderr: 进程没起来就已经失败>".to_owned();
     };
-    let tail: String = text.chars().rev().take(2_000).collect::<Vec<_>>().into_iter().rev().collect();
+    let tail: String = text
+        .chars()
+        .rev()
+        .take(2_000)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
     if tail.trim().is_empty() {
         "<daemon stderr 为空>".to_owned()
     } else {
@@ -261,8 +266,12 @@ fn allocate_quiet_listen_port() -> u16 {
         match probe_connect(port) {
             // 没人应答 = 反向对照成立, 就用这个号。
             Err(err) if !matches!(err.kind(), std::io::ErrorKind::Interrupted) => return port,
-            Ok(()) => tried.push(format!("attempt {attempt}: 127.0.0.1:{port} 已有服务应答 (connect ok)")),
-            Err(err) => tried.push(format!("attempt {attempt}: 127.0.0.1:{port} 探测被中断: {err}")),
+            Ok(()) => tried.push(format!(
+                "attempt {attempt}: 127.0.0.1:{port} 已有服务应答 (connect ok)"
+            )),
+            Err(err) => tried.push(format!(
+                "attempt {attempt}: 127.0.0.1:{port} 探测被中断: {err}"
+            )),
         }
     }
     panic!(
@@ -387,7 +396,11 @@ fn serve_http(socket: &mut TcpStream, body: &[u8]) {
             }
             header.push_str(&line);
         }
-        let path = request_line.split_whitespace().nth(1).unwrap_or("/").to_owned();
+        let path = request_line
+            .split_whitespace()
+            .nth(1)
+            .unwrap_or("/")
+            .to_owned();
         let payload: Vec<u8> = if path.starts_with("/big") {
             body.to_vec()
         } else {
@@ -404,7 +417,10 @@ fn serve_http(socket: &mut TcpStream, body: &[u8]) {
         if let Err(err) = socket.write_all(&payload) {
             push_trace(
                 &trace,
-                format!("server body write failed after {} bytes: {err}", payload.len()),
+                format!(
+                    "server body write failed after {} bytes: {err}",
+                    payload.len()
+                ),
             );
             return;
         }
@@ -715,7 +731,10 @@ fn read_http_response(socket: &mut TcpStream) -> (String, Vec<u8>) {
     loop {
         match socket.read(&mut chunk) {
             Ok(0) => {
-                push_trace(&http_trace(), format!("app read EOF after {} bytes", buffer.len()));
+                push_trace(
+                    &http_trace(),
+                    format!("app read EOF after {} bytes", buffer.len()),
+                );
                 break;
             }
             Ok(len) => {
@@ -730,7 +749,10 @@ fn read_http_response(socket: &mut TcpStream) -> (String, Vec<u8>) {
                 }
             }
             Err(err) => {
-                push_trace(&http_trace(), format!("app read error after {} bytes: {err}", buffer.len()));
+                push_trace(
+                    &http_trace(),
+                    format!("app read error after {} bytes: {err}", buffer.len()),
+                );
                 break;
             }
         }
@@ -811,7 +833,10 @@ fn forward_should_carry_http_both_ways() {
         body.len(),
         "1 MiB body must arrive whole; forward stderr:\n{}\nserver trace:\n{}",
         forward.diagnostics(),
-        http_trace().lock().map(|text| text.clone()).unwrap_or_default()
+        http_trace()
+            .lock()
+            .map(|text| text.clone())
+            .unwrap_or_default()
     );
     assert!(payload == body, "1 MiB body must be byte-identical");
 
@@ -1513,9 +1538,7 @@ fn forward_should_carry_http_over_zenoh_session_bridge() {
 
     let ttl_started = Instant::now();
     let (mut expiring, expiring_port) = start_forward(&["--ttl", "10s"]);
-    assert!(
-        wait_for_zenoh_forward_exit(&mut expiring, Duration::from_secs(15), "TTL").success()
-    );
+    assert!(wait_for_zenoh_forward_exit(&mut expiring, Duration::from_secs(15), "TTL").success());
     assert!(ttl_started.elapsed() >= Duration::from_secs(10));
     assert!(wait_not_listening(expiring_port, Duration::from_secs(5)));
     assert_eq!(
@@ -1526,7 +1549,8 @@ fn forward_should_carry_http_over_zenoh_session_bridge() {
     daemon.kill().expect("simulate losing the owned daemon");
     daemon.wait().expect("reap the owned daemon");
     assert!(
-        !wait_for_zenoh_forward_exit(&mut surviving, Duration::from_secs(5), "disconnect").success()
+        !wait_for_zenoh_forward_exit(&mut surviving, Duration::from_secs(5), "disconnect")
+            .success()
     );
     assert!(wait_not_listening(surviving_port, Duration::from_secs(5)));
 }

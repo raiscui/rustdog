@@ -133,7 +133,12 @@ fn start_daemon() -> (Daemon, String) {
     let log_text = fs::read_to_string(&log).unwrap_or_default();
     panic!(
         "daemon never reported ready; last log lines:\n{}",
-        log_text.lines().rev().take(15).collect::<Vec<_>>().join("\n")
+        log_text
+            .lines()
+            .rev()
+            .take(15)
+            .collect::<Vec<_>>()
+            .join("\n")
     );
 }
 
@@ -186,10 +191,18 @@ fn declaration_self_check_should_make_first_message_deterministic() {
     let mut guarded_lost = Vec::new();
     let mut naive_lost = Vec::new();
     for round in 0..total {
-        if !deliver_one_round(&entrypoint, &format!("rdog/lab/propagation/guarded/{round}"), true) {
+        if !deliver_one_round(
+            &entrypoint,
+            &format!("rdog/lab/propagation/guarded/{round}"),
+            true,
+        ) {
             guarded_lost.push(round);
         }
-        if !deliver_one_round(&entrypoint, &format!("rdog/lab/propagation/naive/{round}"), false) {
+        if !deliver_one_round(
+            &entrypoint,
+            &format!("rdog/lab/propagation/naive/{round}"),
+            false,
+        ) {
             naive_lost.push(round);
         }
     }
@@ -215,7 +228,12 @@ fn probe_should_only_accept_its_own_nonce_carrying_reply() {
     let other = KeyExpr::try_from("rdog/lab/propagation/y/rdog-visibility-probe-1-7").unwrap();
     let expected = "visible-7";
 
-    assert!(propagation::is_probe_reply(&probe, Some(expected.to_owned()), &probe, expected));
+    assert!(propagation::is_probe_reply(
+        &probe,
+        Some(expected.to_owned()),
+        &probe,
+        expected
+    ));
     assert!(
         !propagation::is_probe_reply(&other, Some(expected.to_owned()), &probe, expected),
         "a reply from another keyexpr must not count"

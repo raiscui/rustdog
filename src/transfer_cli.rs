@@ -369,8 +369,7 @@ impl TransferIdStore {
     /// 用户级默认存储。`$HOME` 缺失时退化为不持久化 (读不到用户目录不是传输失败的理由)。
     pub(crate) fn user_default() -> Self {
         Self {
-            dir: crate::config::resolve_user_config_dir()
-                .map(|dir| dir.join("bulk-transfer-ids")),
+            dir: crate::config::resolve_user_config_dir().map(|dir| dir.join("bulk-transfer-ids")),
         }
     }
 
@@ -412,7 +411,10 @@ impl TransferIdStore {
             Ok(bytes) => bytes,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
             Err(err) => {
-                eprintln!("warning: 读不到 {}: {err}; 该键按无 id 处理", path.display());
+                eprintln!(
+                    "warning: 读不到 {}: {err}; 该键按无 id 处理",
+                    path.display()
+                );
                 return None;
             }
         };
@@ -467,10 +469,7 @@ impl TransferIdStore {
         // 文件, 能把写了一半的内容 rename 到位 (实测出现 `trailing characters` 与 `No such file`).
         // 后缀用进程级原子计数器: pid 区分进程, 计数器区分线程与同一线程的先后。
         let unique = TEMP_WRITE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let staging = path.with_extension(format!(
-            "{}.{unique}.tmp",
-            std::process::id()
-        ));
+        let staging = path.with_extension(format!("{}.{unique}.tmp", std::process::id()));
         if let Err(err) = std::fs::write(&staging, bytes) {
             eprintln!("warning: 写不进 {staging:?}: {err}");
             return;
@@ -728,8 +727,7 @@ impl BulkPathRecorder {
             if self.direct_addr.is_none() {
                 self.direct_addr = seen.direct_addr.clone();
             }
-            self.established
-                .insert(self.last_transfer_id.clone(), true);
+            self.established.insert(self.last_transfer_id.clone(), true);
         }
         self.path_class = seen.class;
         self.bracket.observe(seen.relay.as_ref());
@@ -1704,9 +1702,7 @@ fn run_put_inner(
         // `--restart` 要换新 id, 那就必须先把旧会话收掉 —— 否则"别的 id 持有同一暂存路径"
         // 会把它挡在门外, 而错误文本还会说"同路径重跑会用它续传"(那个 id 我们已经不用了)。
         if let Some(stale) = previous.as_ref() {
-            let _ = exchange_peer.request(&format!(
-                "@file-cancel:{{\"transfer_id\":\"{stale}\"}}"
-            ));
+            let _ = exchange_peer.request(&format!("@file-cancel:{{\"transfer_id\":\"{stale}\"}}"));
             ids.remove(target, local, remote);
         }
         // 计划好的 id 优先: 它在第一个 open 之前就定了, 重放轮也必须用它 (RAI-711 判据 2/7)。
@@ -1903,7 +1899,7 @@ fn run_put_inner(
             return Err(format!(
                 "@file-end 未确认提交: state={other:?} (回执 {})",
                 committed.payload
-            ))
+            ));
         }
     }
     // 提交成功: 这条 (目标, 本地, 远端) 不再有未完成尝试, 下一次从新 id 开始。
@@ -2029,7 +2025,10 @@ fn run_get_inner(
                 break;
             }
             if bytes.is_empty() {
-                return Err(format!("@{offset} 处读到空块且未到 EOF (回执 {})", read.payload));
+                return Err(format!(
+                    "@{offset} 处读到空块且未到 EOF (回执 {})",
+                    read.payload
+                ));
             }
         }
         file.flush()
@@ -2169,7 +2168,9 @@ mod tests {
             if line.starts_with("@file-chunk:") {
                 if let Some(index) = self.fail_chunk_index {
                     if self.chunk_count() > index {
-                        return Err(ExchangeError::without_evidence("模拟的对端故障".to_string()));
+                        return Err(ExchangeError::without_evidence(
+                            "模拟的对端故障".to_string(),
+                        ));
                     }
                 }
             }
@@ -2210,8 +2211,12 @@ mod tests {
                         .count();
                     if reads > after {
                         return match kind {
-                            "empty" => Ok(self.reply(serde_json::json!({"data": "", "eof": false}))),
-                            _ => Err(ExchangeError::without_evidence("模拟的读取故障".to_string())),
+                            "empty" => {
+                                Ok(self.reply(serde_json::json!({"data": "", "eof": false})))
+                            }
+                            _ => Err(ExchangeError::without_evidence(
+                                "模拟的读取故障".to_string(),
+                            )),
                         };
                     }
                 }
@@ -2227,9 +2232,14 @@ mod tests {
                 "file-cancel" => execute_file_cancel(payload),
                 "get-file" => execute_get_file(payload),
                 "file-read" => execute_file_read(payload),
-                other => return Err(ExchangeError::without_evidence(format!("未知动词: {other}"))),
+                other => {
+                    return Err(ExchangeError::without_evidence(format!(
+                        "未知动词: {other}"
+                    )))
+                }
             };
-            let mut value = result.map_err(|err| ExchangeError::without_evidence(err.to_string()))?;
+            let mut value =
+                result.map_err(|err| ExchangeError::without_evidence(err.to_string()))?;
             if verb == "get-file" {
                 if let Some(sha) = &self.download_sha_override {
                     value["sha256"] = Value::String(sha.clone());
@@ -2279,7 +2289,16 @@ mod tests {
         restart: bool,
     ) -> Result<TransferReceipt, String> {
         let ids = ids_for(&recorder.attempt_id.clone());
-        run_put(peer, recorder, &ids, "test-target", local, remote, restart, None)
+        run_put(
+            peer,
+            recorder,
+            &ids,
+            "test-target",
+            local,
+            remote,
+            restart,
+            None,
+        )
     }
 
     fn scratch_dir(tag: &str) -> std::path::PathBuf {
@@ -2870,7 +2889,14 @@ mod tests {
 
         let peer = LoopbackPeer::new(7).with_observations(vec![direct()]);
         let mut recorder = iroh_recorder(Some(out.clone()));
-        run_put_default_ids(&peer, &mut recorder, &local, &remote.to_string_lossy(), false).unwrap();
+        run_put_default_ids(
+            &peer,
+            &mut recorder,
+            &local,
+            &remote.to_string_lossy(),
+            false,
+        )
+        .unwrap();
 
         let value: Value = serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
         assert_eq!(value["path_aware"], true);
@@ -2894,7 +2920,14 @@ mod tests {
 
         let peer = LoopbackPeer::new(7).with_observations(vec![direct()]);
         let mut recorder = iroh_recorder(Some(out.clone()));
-        run_put_default_ids(&peer, &mut recorder, &local, &remote.to_string_lossy(), false).unwrap();
+        run_put_default_ids(
+            &peer,
+            &mut recorder,
+            &local,
+            &remote.to_string_lossy(),
+            false,
+        )
+        .unwrap();
 
         let value: Value = serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
         for key in [
@@ -2926,7 +2959,14 @@ mod tests {
             direct_with_relay(140, 70, &["relay:https://relay.invalid"]),
         ]);
         let mut recorder = iroh_recorder(Some(out.clone()));
-        run_put_default_ids(&peer, &mut recorder, &local, &remote.to_string_lossy(), false).unwrap();
+        run_put_default_ids(
+            &peer,
+            &mut recorder,
+            &local,
+            &remote.to_string_lossy(),
+            false,
+        )
+        .unwrap();
 
         let value: Value = serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
         assert_eq!(value["relay_tx_before"], 100);
@@ -2954,7 +2994,14 @@ mod tests {
             direct_with_relay(10, 0, &[]),
         ]);
         let mut recorder = iroh_recorder(Some(out.clone()));
-        run_put_default_ids(&peer, &mut recorder, &local, &remote.to_string_lossy(), false).unwrap();
+        run_put_default_ids(
+            &peer,
+            &mut recorder,
+            &local,
+            &remote.to_string_lossy(),
+            false,
+        )
+        .unwrap();
 
         let value: Value = serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
         assert!(value["relay_tx_before"].is_null());
@@ -2975,8 +3022,14 @@ mod tests {
 
         let peer = LoopbackPeer::new(7).with_observations(vec![direct(), relay()]);
         let mut recorder = iroh_recorder(None);
-        let err = run_put_default_ids(&peer, &mut recorder, &local, &remote.to_string_lossy(), false)
-            .unwrap_err();
+        let err = run_put_default_ids(
+            &peer,
+            &mut recorder,
+            &local,
+            &remote.to_string_lossy(),
+            false,
+        )
+        .unwrap_err();
         assert!(
             err.contains(crate::bulk_path::IROH_DIRECT_PATH_LOST),
             "中途掉 relay 必须是 lost: {err}"
@@ -2991,7 +3044,8 @@ mod tests {
         );
         // 不走 `@file-cancel`: 中途掉 relay 按规格 §2.5 B3 保留半成品, 留给下一次续传。
         assert!(
-            !peer.seen()
+            !peer
+                .seen()
                 .iter()
                 .any(|line| line.starts_with("@file-cancel:")),
             "中途掉路径是保留半成品重试, 不是取消这条会话"
@@ -3098,8 +3152,14 @@ mod tests {
 
         let peer = LoopbackPeer::new(7).with_observations(vec![relay()]);
         let mut recorder = iroh_recorder(None);
-        let err = run_put_default_ids(&peer, &mut recorder, &local, &remote.to_string_lossy(), false)
-            .unwrap_err();
+        let err = run_put_default_ids(
+            &peer,
+            &mut recorder,
+            &local,
+            &remote.to_string_lossy(),
+            false,
+        )
+        .unwrap_err();
         assert!(
             err.contains(crate::bulk_path::IROH_DIRECT_PATH_UNAVAILABLE),
             "{err}"
@@ -3145,7 +3205,14 @@ mod tests {
             .with_observations(vec![direct()])
             .with_evidence(evidence.clone());
         let mut recorder = iroh_recorder(Some(out.clone()));
-        run_put_default_ids(&peer, &mut recorder, &local, &remote.to_string_lossy(), false).unwrap();
+        run_put_default_ids(
+            &peer,
+            &mut recorder,
+            &local,
+            &remote.to_string_lossy(),
+            false,
+        )
+        .unwrap();
 
         let daemon_half = dir.join(DAEMON_HALF_FILE);
         let raw = std::fs::read_to_string(&daemon_half).expect("daemon 半快照必须落盘");
@@ -3166,7 +3233,14 @@ mod tests {
 
         let peer = LoopbackPeer::new(7).with_observations(vec![direct()]);
         let mut recorder = iroh_recorder(Some(out.clone()));
-        run_put_default_ids(&peer, &mut recorder, &local, &remote.to_string_lossy(), false).unwrap();
+        run_put_default_ids(
+            &peer,
+            &mut recorder,
+            &local,
+            &remote.to_string_lossy(),
+            false,
+        )
+        .unwrap();
 
         assert!(out.exists(), "本端那一半照写");
         assert!(
@@ -3206,7 +3280,14 @@ mod tests {
             direct_with_relay(140, 70, &[]),
         ]);
         let mut recorder = iroh_recorder(Some(out.clone()));
-        run_put_default_ids(&peer, &mut recorder, &local, &remote.to_string_lossy(), false).unwrap();
+        run_put_default_ids(
+            &peer,
+            &mut recorder,
+            &local,
+            &remote.to_string_lossy(),
+            false,
+        )
+        .unwrap();
 
         let value: Value = serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
         for key in [
@@ -3305,8 +3386,7 @@ mod tests {
     fn a_hash_collision_reads_as_missing_not_as_someone_elses_id() {
         // 文件名按哈希分, 一旦两个键撞到同一个文件名, 后写的会覆盖前一个。文件内容里存了真实键,
         // 所以读取时能看出来: 键不一致必须按**缺失**处理, 绝不把别人的 id 当本键的返回。
-        let dir =
-            std::env::temp_dir().join(format!("rdog-cli-ids-collide-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("rdog-cli-ids-collide-{}", std::process::id()));
         let local = std::path::PathBuf::from("/tmp/collide.bin");
         let store = TransferIdStore::at(dir.clone());
         store.put("t", &local, "/tmp/other.bin", "id-other");
@@ -3379,7 +3459,10 @@ mod tests {
             resume_honored: Some(true),
         }
         .render();
-        assert!(put.ends_with("resume=honored"), "put 尾列必须是 resume: {put}");
+        assert!(
+            put.ends_with("resume=honored"),
+            "put 尾列必须是 resume: {put}"
+        );
         assert!(put.contains(" build="), "{put}");
 
         let get = TransferReceipt {
@@ -3390,10 +3473,7 @@ mod tests {
             resume_honored: None,
         }
         .render();
-        assert!(
-            get.ends_with("sha256=abc"),
-            "get 尾列必须是 sha256: {get}"
-        );
+        assert!(get.ends_with("sha256=abc"), "get 尾列必须是 sha256: {get}");
         assert!(get.contains(" build="), "{get}");
     }
 
@@ -3401,7 +3481,11 @@ mod tests {
     fn progress_is_reported_at_most_twenty_times() {
         assert_eq!(progress_step(20 * 1024 * 1024), 1024 * 1024);
         assert_eq!(progress_step(200 * 1024 * 1024), 10 * 1024 * 1024);
-        assert_eq!(progress_step(1_000), 1024 * 1024, "下限 1 MiB, 小文件只报首尾");
+        assert_eq!(
+            progress_step(1_000),
+            1024 * 1024,
+            "下限 1 MiB, 小文件只报首尾"
+        );
     }
 
     #[test]
@@ -3419,7 +3503,14 @@ mod tests {
             direct_with_relay(0, 0, &[]),
         ]);
         let mut recorder = iroh_recorder(Some(out.clone()));
-        run_put_default_ids(&peer, &mut recorder, &local, &remote.to_string_lossy(), false).unwrap();
+        run_put_default_ids(
+            &peer,
+            &mut recorder,
+            &local,
+            &remote.to_string_lossy(),
+            false,
+        )
+        .unwrap();
 
         let value: Value = serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
         assert_eq!(value["relay_tx_before"], 0);
@@ -3454,7 +3545,10 @@ mod tests {
             None,
         )
         .unwrap_err();
-        assert!(err.contains("poison"), "错误要把 lane 的真实原因带出来: {err}");
+        assert!(
+            err.contains("poison"),
+            "错误要把 lane 的真实原因带出来: {err}"
+        );
         assert!(
             err.contains(&transfer_id_of(&peer)),
             "错误里要能看出下一步会复用哪个 id: {err}"
@@ -3557,8 +3651,8 @@ mod tests {
                 &local,
                 &remote.to_string_lossy(),
                 false,
-            None,
-        )
+                None,
+            )
             .unwrap_err();
             assert!(err.contains("poison"), "{err}");
             transfer_id_of(&peer)
@@ -3587,18 +3681,12 @@ mod tests {
             peer2.seen()
         );
         assert!(
-            peer2
-                .seen()
-                .iter()
-                .any(|line| line.contains(&format!("\"transfer_id\":\"{id_at_failure}\""))
-                    && line.starts_with("@file-cancel:")),
+            peer2.seen().iter().any(|line| line
+                .contains(&format!("\"transfer_id\":\"{id_at_failure}\""))
+                && line.starts_with("@file-cancel:")),
             "cancel 的必须是 store 里那个旧 id"
         );
-        assert_ne!(
-            transfer_id_of(&peer2),
-            id_at_failure,
-            "--restart 要换新 id"
-        );
+        assert_ne!(transfer_id_of(&peer2), id_at_failure, "--restart 要换新 id");
         assert_eq!(receipt.resume_honored, Some(false), "restart 是从 0 开始");
 
         // 第三次不带 --restart: 不该再撞 `path_in_use` —— 旧会话已经收干净了。
@@ -3675,7 +3763,14 @@ mod tests {
 
         let peer = LoopbackPeer::new(7).with_observations(vec![direct()]);
         let mut recorder = iroh_recorder(Some(out.clone()));
-        run_put_default_ids(&peer, &mut recorder, &local, &remote.to_string_lossy(), false).unwrap();
+        run_put_default_ids(
+            &peer,
+            &mut recorder,
+            &local,
+            &remote.to_string_lossy(),
+            false,
+        )
+        .unwrap();
 
         assert!(
             !dir.join(DAEMON_HALF_FILE).exists(),
@@ -3768,7 +3863,10 @@ mod tests {
         let probe = transfer_id_of(&peer);
         assert_ne!(probe, old_id);
         assert!(err.contains(&format!("transfer_id={old_id};")), "{err}");
-        assert!(err.contains(&format!("zero_load_evidence_transfer_id={probe}")), "{err}");
+        assert!(
+            err.contains(&format!("zero_load_evidence_transfer_id={probe}")),
+            "{err}"
+        );
         let open: Value = serde_json::from_str(open.strip_prefix("@put-file:").unwrap()).unwrap();
         let cancel: Value =
             serde_json::from_str(cancel.strip_prefix("@file-cancel:").unwrap()).unwrap();
@@ -3941,15 +4039,25 @@ mod tests {
             IROH_BULK_PATH_PIN_UNAVAILABLE, IROH_DIRECT_PATH_LOST, IROH_DIRECT_PATH_UNAVAILABLE,
             IROH_PATH_UNKNOWN,
         };
-        assert_eq!(kind_for_code(Some(IROH_PATH_UNKNOWN)), FailureKind::PathUnknown);
+        assert_eq!(
+            kind_for_code(Some(IROH_PATH_UNKNOWN)),
+            FailureKind::PathUnknown
+        );
         for code in [
             IROH_DIRECT_PATH_LOST,
             IROH_DIRECT_PATH_UNAVAILABLE,
             IROH_BULK_PATH_PIN_UNAVAILABLE,
         ] {
-            assert_eq!(kind_for_code(Some(code)), FailureKind::PathRefused, "{code}");
+            assert_eq!(
+                kind_for_code(Some(code)),
+                FailureKind::PathRefused,
+                "{code}"
+            );
         }
         assert_eq!(kind_for_code(None), FailureKind::Local);
-        assert_eq!(kind_for_code(Some("file_transfer_id_in_use")), FailureKind::Local);
+        assert_eq!(
+            kind_for_code(Some("file_transfer_id_in_use")),
+            FailureKind::Local
+        );
     }
 }

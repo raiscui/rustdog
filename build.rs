@@ -15,7 +15,9 @@ fn main() {
     println!("cargo:rerun-if-env-changed=GIT_SHA");
 
     let from_env = std::env::var("GIT_SHA").ok().filter(|sha| !sha.is_empty());
-    let sha = from_env.or_else(workspace_head).unwrap_or_else(|| "unknown".to_string());
+    let sha = from_env
+        .or_else(workspace_head)
+        .unwrap_or_else(|| "unknown".to_string());
     println!("cargo:rustc-env=GIT_SHA={sha}");
 }
 

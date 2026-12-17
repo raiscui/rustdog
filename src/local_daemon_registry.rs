@@ -71,7 +71,9 @@ impl LocalDaemonRecord {
     /// udp lane 上,请求就打到别的服务去了。
     pub(crate) fn lane_serves_tcp_port(&self, port: u16) -> bool {
         match &self.lane {
-            LocalControlLane::LineTcp { port: lane_port, .. } => *lane_port == port,
+            LocalControlLane::LineTcp {
+                port: lane_port, ..
+            } => *lane_port == port,
             LocalControlLane::Zenoh {
                 connect_endpoints, ..
             } => connect_endpoints
@@ -95,8 +97,7 @@ fn is_loopback_tcp_endpoint(endpoint: &str, port: u16) -> bool {
     let Ok(endpoint_port) = endpoint_port.parse::<u16>() else {
         return false;
     };
-    endpoint_port == port
-        && matches!(host, "127.0.0.1" | "localhost" | "[::1]" | "::1")
+    endpoint_port == port && matches!(host, "127.0.0.1" | "localhost" | "[::1]" | "::1")
 }
 
 /// daemon 生命周期内持有的登记 guard;drop 时撤销记录并释放 lock。
@@ -382,9 +383,7 @@ fn local_daemon_dir() -> io::Result<PathBuf> {
 
     match crate::config::resolve_user_config_dir() {
         Some(dir) => Ok(dir.join("run").join("local-daemon")),
-        None => Ok(std::env::temp_dir()
-            .join("rustdog")
-            .join("local-daemon")),
+        None => Ok(std::env::temp_dir().join("rustdog").join("local-daemon")),
     }
 }
 
