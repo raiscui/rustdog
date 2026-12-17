@@ -48,6 +48,7 @@ CLASSIFICATION: dict[str, str] = {
     "iroh_reverse_upload": "unix",
     "control_lanes": "unix",
     "control_forward": "unix",
+    "control_forward_credit": "all",
     "control_mode": "unix",
     "control_pty": "unix",
     "control_tty": "unix",

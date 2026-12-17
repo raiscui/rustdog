@@ -499,6 +499,7 @@ fn describe_pty_bridge_frame(frame: &ControlFrame) -> (&'static str, usize) {
         ControlFrame::ForwardConnected(_) => ("forward-connected", 0),
         ControlFrame::ForwardConnectFailed(_) => ("forward-connect-failed", 0),
         ControlFrame::ForwardData(frame) => ("forward-data", frame.data.len()),
+        ControlFrame::ForwardCredit(_) => ("forward-credit", 0),
         ControlFrame::ForwardEof(_) => ("forward-eof", 0),
         ControlFrame::ForwardStreamClosed(_) => ("forward-stream-closed", 0),
         ControlFrame::ForwardClosed(_) => ("forward-closed", 0),

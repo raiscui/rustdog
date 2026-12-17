@@ -20,12 +20,13 @@ use crate::config::ForwardDialMode;
 
 pub(crate) mod client;
 pub(crate) mod daemon;
+mod stream;
 
 /// 单块字节上限 (原始字节)。base64 后约 43 KiB, 远低于
 /// `control_line_read::MAX_CONTROL_MESSAGE_BYTES` (8 MiB)。
 pub(crate) const FORWARD_CHUNK_BYTES: usize = 32 * 1024;
 
-/// 每条 stream 的发送队列容量 (块数)。队列满即对读侧施加背压, 不丢字节、不涨内存。
+/// 每流的 v1 写队列容量及信用窗口上限 (块数)。
 pub(crate) const FORWARD_STREAM_QUEUE_CHUNKS: usize = 64;
 
 /// 远端拨号超时。

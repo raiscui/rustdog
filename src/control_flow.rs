@@ -1294,6 +1294,7 @@ impl FlowRuntimeState {
                 | ControlFrame::ForwardConnected(_)
                 | ControlFrame::ForwardConnectFailed(_)
                 | ControlFrame::ForwardData(_)
+                | ControlFrame::ForwardCredit(_)
                 | ControlFrame::ForwardEof(_)
                 | ControlFrame::ForwardStreamClosed(_)
                 | ControlFrame::ForwardClosed(_) => {

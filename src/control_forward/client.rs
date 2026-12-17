@@ -21,11 +21,13 @@ use std::{
 
 use crate::control_frames::{
     ControlFrame, ForwardClosedFrame, ForwardConnectFailedFrame, ForwardConnectFrame,
-    ForwardDataFrame, ForwardEofFrame, ForwardReadyFrame, ForwardStreamClosedFrame,
+    ForwardCreditFrame, ForwardDataFrame, ForwardEofFrame, ForwardReadyFrame,
+    ForwardStreamClosedFrame,
 };
 use crate::control_protocol::ForwardOpenRequest;
 
 use super::{
+    stream::{Stream, StreamCommand, MAX_WINDOW_CHUNKS},
     ForwardEndpoint, ERROR_LOCAL_LISTEN_FAILED, ERROR_LOCAL_PORT_IN_USE, FORWARD_CHUNK_BYTES,
     FORWARD_STREAM_QUEUE_CHUNKS, READY_TIMEOUT,
 };
@@ -78,23 +80,9 @@ impl ForwardRunEnd {
     }
 }
 
-enum StreamCommand {
-    Data(Vec<u8>),
-    Eof,
-    Close,
-}
-
 enum OutboundFrame {
     Control(ControlFrame),
     Data { stream_id: u32, bytes: Vec<u8> },
-}
-
-struct ClientStream {
-    tx: SyncSender<StreamCommand>,
-    socket: Mutex<Option<TcpStream>>,
-    closed: AtomicBool,
-    reader_done: AtomicBool,
-    remote_eof: AtomicBool,
 }
 
 struct ForwardCounters {
@@ -106,7 +94,7 @@ struct ForwardCounters {
     rejected: AtomicU64,
 }
 
-type StreamMap = Arc<Mutex<HashMap<u32, Arc<ClientStream>>>>;
+type StreamMap = Arc<Mutex<HashMap<u32, Arc<Stream>>>>;
 
 /// 跑一条 forward 直到结束。
 pub(crate) fn run_forward_client(
@@ -150,7 +138,7 @@ pub(crate) fn run_forward_client(
 
     // 建立失败必须先收掉会话 (Zenoh 上是显式 `@session-close`, 否则 daemon 侧
     // 的 bridge 线程与 subscriber 会挂到重启为止)。
-    let ready = match open_forward_session(&write, read.as_mut(), &open_line) {
+    let (ready, window) = match open_forward_session(&write, read.as_mut(), &open_line) {
         Ok(ready) => ready,
         Err(err) => {
             let _ = close();
@@ -226,6 +214,7 @@ pub(crate) fn run_forward_client(
                     &control_lost,
                     &remote_closed,
                     &stop_flag,
+                    window,
                 )
             })?
     };
@@ -270,6 +259,7 @@ pub(crate) fn run_forward_client(
                     &streams,
                     &frame_tx,
                     &counters,
+                    window,
                 );
             }
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
@@ -356,10 +346,22 @@ fn open_forward_session(
     write: &Arc<dyn Fn(&str) -> io::Result<()> + Send + Sync>,
     read: &mut (dyn FnMut() -> io::Result<Option<String>> + Send),
     open_line: &str,
-) -> io::Result<ForwardReadyFrame> {
+) -> io::Result<(ForwardReadyFrame, Option<u32>)> {
     (write)(open_line)?;
     match wait_for_ready(read)? {
-        ReadyOutcome::Ready(ready) => Ok(ready),
+        ReadyOutcome::Ready(ready) => {
+            let offer = ForwardCreditFrame {
+                forward_id: ready.forward_id.clone(),
+                stream_id: None,
+                chunks: MAX_WINDOW_CHUNKS,
+            };
+            (write)(&offer.to_wire_message())?;
+            let window = wait_for_credit_window(read, &offer)?;
+            if window.is_some() {
+                (write)("@forward-credit {\"ready\":true}")?;
+            }
+            Ok((ready, window))
+        }
         ReadyOutcome::Rejected { code, message } => Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             format!(
@@ -398,6 +400,7 @@ fn accept_stream(
     streams: &StreamMap,
     frame_tx: &SyncSender<OutboundFrame>,
     counters: &Arc<ForwardCounters>,
+    window: Option<u32>,
 ) {
     // 监听 socket 是 nonblocking 的; BSD/macOS 会把 O_NONBLOCK 继承给 accept 出来的
     // socket (Linux 不会)。不显式清掉, 本机连接第一次读不到字节就会以 `local_reset`
@@ -409,8 +412,13 @@ fn accept_stream(
     let Ok(read_socket) = socket.try_clone() else {
         return;
     };
-    let (tx, rx) = sync_channel::<StreamCommand>(FORWARD_STREAM_QUEUE_CHUNKS);
-    let (stream_id, slot) = {
+    // Windows 上 shutdown 叫不醒另一句柄上阻塞的 read; 定时醒来才能看到 closed。
+    let _ = read_socket.set_read_timeout(Some(Duration::from_millis(250)));
+    let (slot, rx) = Stream::new(window);
+    if slot.attach_socket(&socket).is_err() {
+        return;
+    }
+    let stream_id = {
         let mut map = match streams.lock() {
             Ok(map) => map,
             Err(_) => return,
@@ -425,24 +433,19 @@ fn accept_stream(
         let stream_id = counters.streams_total.load(Ordering::SeqCst) as u32 + 1;
         counters.streams_total.fetch_add(1, Ordering::SeqCst);
         counters.streams_open.fetch_add(1, Ordering::SeqCst);
-        let slot = Arc::new(ClientStream {
-            tx,
-            socket: Mutex::new(socket.try_clone().ok()),
-            closed: AtomicBool::new(false),
-            reader_done: AtomicBool::new(false),
-            remote_eof: AtomicBool::new(false),
-        });
         map.insert(stream_id, Arc::clone(&slot));
-        (stream_id, slot)
+        stream_id
     };
 
-    log::debug!("forward stream accepted: forward_id={forward_id}, stream_id={stream_id}, peer={peer}");
+    log::debug!(
+        "forward stream accepted: forward_id={forward_id}, stream_id={stream_id}, peer={peer}"
+    );
     let connect = ControlFrame::ForwardConnect(ForwardConnectFrame {
         forward_id: forward_id.to_owned(),
         stream_id,
     });
     if frame_tx.send(OutboundFrame::Control(connect)).is_err() {
-        finish_stream(streams, counters, stream_id);
+        abort_stream(streams, counters, stream_id);
         return;
     }
 
@@ -456,12 +459,19 @@ fn accept_stream(
             .name(format!("rdog-forward-stream-w-{stream_id}"))
             .spawn(move || {
                 stream_writer(
-                    socket, rx, slot, streams, counters, frame_tx, &forward_id, stream_id,
+                    socket,
+                    rx,
+                    slot,
+                    streams,
+                    counters,
+                    frame_tx,
+                    &forward_id,
+                    stream_id,
                 )
             })
     };
     if writer.is_err() {
-        finish_stream(streams, counters, stream_id);
+        abort_stream(streams, counters, stream_id);
         return;
     }
 
@@ -486,7 +496,7 @@ fn accept_stream(
             })
     };
     if reader.is_err() {
-        finish_stream(streams, counters, stream_id);
+        abort_stream(streams, counters, stream_id);
     }
 }
 
@@ -494,7 +504,7 @@ fn accept_stream(
 fn stream_writer(
     mut socket: TcpStream,
     commands: Receiver<StreamCommand>,
-    slot: Arc<ClientStream>,
+    slot: Arc<Stream>,
     streams: StreamMap,
     counters: Arc<ForwardCounters>,
     frame_tx: SyncSender<OutboundFrame>,
@@ -502,6 +512,9 @@ fn stream_writer(
     stream_id: u32,
 ) {
     while let Ok(command) = commands.recv() {
+        if slot.closed.load(Ordering::SeqCst) {
+            break;
+        }
         match command {
             StreamCommand::Data(bytes) => {
                 if let Err(err) = socket.write_all(&bytes) {
@@ -515,18 +528,22 @@ fn stream_writer(
                             reason: "local_reset".to_owned(),
                         }),
                     ));
-                    let _ = socket.shutdown(Shutdown::Both);
-                    finish_stream(&streams, &counters, stream_id);
+                    abort_stream(&streams, &counters, stream_id);
                     return;
                 }
                 counters
                     .bytes_down
                     .fetch_add(bytes.len() as u64, Ordering::SeqCst);
+                if let Some(frame) = slot.credit_after_write(forward_id, stream_id) {
+                    if frame_tx.send(OutboundFrame::Control(frame)).is_err() {
+                        break;
+                    }
+                }
             }
             StreamCommand::Eof => {
-                slot.remote_eof.store(true, Ordering::SeqCst);
                 let _ = socket.shutdown(Shutdown::Write);
-                if slot.reader_done.load(Ordering::SeqCst) {
+                slot.write_eof.store(true, Ordering::SeqCst);
+                if slot.read_eof.load(Ordering::SeqCst) {
                     break;
                 }
             }
@@ -538,18 +555,17 @@ fn stream_writer(
     }
     log::debug!(
         "forward stream 写线程退出: forward_id={forward_id}, stream_id={stream_id}, remote_eof={}",
-        slot.remote_eof.load(Ordering::SeqCst)
+        slot.write_eof.load(Ordering::SeqCst)
     );
     // 队列已排空 (Close/Eof 都是队列里的最后一件事), 这时才关 socket:
     // 先 shutdown 会把还没写给本机应用的字节一起丢掉。
-    let _ = socket.shutdown(Shutdown::Both);
-    finish_stream_quiet(&streams, &counters, stream_id);
+    abort_stream(&streams, &counters, stream_id);
 }
 
 #[allow(clippy::too_many_arguments)]
 fn stream_reader(
     mut socket: TcpStream,
-    slot: Arc<ClientStream>,
+    slot: Arc<Stream>,
     streams: StreamMap,
     counters: Arc<ForwardCounters>,
     frame_tx: SyncSender<OutboundFrame>,
@@ -557,9 +573,12 @@ fn stream_reader(
     stream_id: u32,
 ) {
     let mut buffer = vec![0_u8; FORWARD_CHUNK_BYTES];
-    loop {
+    while slot.wait_to_read() {
         match socket.read(&mut buffer) {
             Ok(0) => {
+                if slot.closed.load(Ordering::SeqCst) {
+                    return;
+                }
                 log::debug!(
                     "forward 本机应用半关闭: forward_id={forward_id}, stream_id={stream_id}"
                 );
@@ -569,23 +588,38 @@ fn stream_reader(
                         stream_id,
                     },
                 )));
-                slot.reader_done.store(true, Ordering::SeqCst);
-                if slot.remote_eof.load(Ordering::SeqCst) {
+                slot.read_eof.store(true, Ordering::SeqCst);
+                if slot.write_eof.load(Ordering::SeqCst) {
                     finish_stream(&streams, &counters, stream_id);
                 }
                 return;
             }
             Ok(len) => {
+                if !slot.spend_credit() {
+                    return;
+                }
                 let frame = OutboundFrame::Data {
                     stream_id,
                     bytes: buffer[..len].to_vec(),
                 };
                 if frame_tx.send(frame).is_err() {
-                    finish_stream(&streams, &counters, stream_id);
+                    abort_stream(&streams, &counters, stream_id);
                     return;
                 }
             }
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::Interrupted
+                ) =>
+            {
+                if slot.closed.load(Ordering::SeqCst) {
+                    return;
+                }
+                continue;
+            }
             Err(err) => {
                 if !slot.closed.load(Ordering::SeqCst) {
                     log::debug!(
@@ -599,99 +633,54 @@ fn stream_reader(
                         }),
                     ));
                 }
-                slot.reader_done.store(true, Ordering::SeqCst);
-                finish_stream(&streams, &counters, stream_id);
+                abort_stream(&streams, &counters, stream_id);
                 return;
             }
         }
     }
 }
 
-/// 下行帧投递 —— 与 daemon 侧同一条纪律: **绝不阻塞会话读循环**。
-///
-/// 队列满 = 本机应用读得太慢, 已经落后 N 块: 关掉这条流 (对端看到
-/// `@forward-stream-closed`), 不静默丢字节, 也不让控制帧排在它后面。
-fn push_stream(streams: &StreamMap, counters: &Arc<ForwardCounters>, stream_id: u32, command: StreamCommand) {
-    let slot = streams
-        .lock()
-        .ok()
-        .and_then(|map| map.get(&stream_id).cloned());
-    let Some(slot) = slot else {
-        return;
-    };
-    match slot.tx.try_send(command) {
-        Ok(()) => {}
-        Err(std::sync::mpsc::TrySendError::Full(_)) => {
+fn stream_slot(streams: &StreamMap, stream_id: u32) -> Option<Arc<Stream>> {
+    streams.lock().ok()?.get(&stream_id).cloned()
+}
+
+fn push_stream(
+    streams: &StreamMap,
+    counters: &ForwardCounters,
+    stream_id: u32,
+    command: StreamCommand,
+) -> io::Result<()> {
+    if let Some(slot) = stream_slot(streams, stream_id) {
+        if !slot.push(command)? {
             log::warn!("forward 本地写入积压超过队列上限, 关闭该流: stream_id={stream_id}");
             abort_stream(streams, counters, stream_id);
         }
-        Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {}
     }
+    Ok(())
 }
 
-/// 收掉一条 stream (幂等): 把 `Close` 排到写队列**尾部**。
-///
-/// 关键在「排在尾部」: 直接 shutdown 会丢掉队列里已经收到的字节 (半关闭场景下
-/// 响应尾段正好排在 `@forward-stream-closed` 之前), 表现就是「头到了, 正文没了」。
-fn finish_stream(streams: &StreamMap, counters: &Arc<ForwardCounters>, stream_id: u32) {
-    let slot = take_stream(streams, counters, stream_id);
-    if let Some(slot) = slot {
-        // 对端宣告这条流结束: 把 `Close` 排在写队列**尾部**, 由写线程把已收到的字节写完后
-        // 再 shutdown。这里就地 shutdown 会把还在队列里的响应尾段丢掉 (半关闭场景实测
-        // 约一半概率丢正文)。真正「写不动了」的情形由 `abort_stream` 处理。
-        let _ = slot.tx.try_send(StreamCommand::Close);
-    }
+fn finish_stream(streams: &StreamMap, counters: &ForwardCounters, stream_id: u32) {
+    let _ = push_stream(streams, counters, stream_id, StreamCommand::Close);
 }
 
-/// 本机应用不读了 (队列积压到上限) 时的硬收口: 断 socket 叫醒写线程。
-fn abort_stream(streams: &StreamMap, counters: &Arc<ForwardCounters>, stream_id: u32) {
-    let slot = take_stream(streams, counters, stream_id);
-    if let Some(slot) = slot {
-        let locked = slot.socket.lock();
-        if let Ok(mut guard) = locked {
-            if let Some(socket) = guard.take() {
-                let _ = socket.shutdown(Shutdown::Both);
-            }
-        }
-        let _ = slot.tx.try_send(StreamCommand::Close);
-    }
-}
-
-/// 写线程自己收尾用: 队列已空, 不必再排队。
-fn finish_stream_quiet(streams: &StreamMap, counters: &Arc<ForwardCounters>, stream_id: u32) {
-    let _ = take_stream(streams, counters, stream_id);
-}
-
-fn take_stream(
-    streams: &StreamMap,
-    counters: &Arc<ForwardCounters>,
-    stream_id: u32,
-) -> Option<Arc<ClientStream>> {
+fn abort_stream(streams: &StreamMap, counters: &ForwardCounters, stream_id: u32) {
     let slot = streams
         .lock()
         .ok()
-        .and_then(|mut map| map.remove(&stream_id))?;
-    if !slot.closed.swap(true, Ordering::SeqCst) {
+        .and_then(|mut map| map.remove(&stream_id));
+    if let Some(slot) = slot {
         counters.streams_open.fetch_sub(1, Ordering::SeqCst);
+        slot.close();
     }
-    Some(slot)
 }
 
 fn shutdown_all_streams(streams: &StreamMap) {
-    let drained: Vec<(u32, Arc<ClientStream>)> = match streams.lock() {
-        Ok(mut map) => map.drain().collect(),
+    let drained = match streams.lock() {
+        Ok(mut map) => std::mem::take(&mut *map),
         Err(_) => return,
     };
-    for (_, stream) in drained {
-        stream.closed.store(true, Ordering::SeqCst);
-        if let Ok(mut guard) = stream.socket.lock() {
-            if let Some(socket) = guard.take() {
-                let _ = socket.shutdown(Shutdown::Both);
-            }
-        }
-        // 让每个 stream 的写线程收到最后一条命令并退出: 它们各自握着写队列的
-        // 一个发送端, 不退出主写线程的 join 就永远等不到通道关闭。
-        let _ = stream.tx.send(StreamCommand::Close);
+    for slot in drained.into_values() {
+        slot.close();
     }
 }
 
@@ -740,6 +729,7 @@ fn dispatch_frames(
     control_lost: &Arc<AtomicBool>,
     remote_closed: &Arc<Mutex<Option<String>>>,
     stop_flag: &Arc<AtomicBool>,
+    window: Option<u32>,
 ) {
     loop {
         match read() {
@@ -752,6 +742,9 @@ fn dispatch_frames(
                     handle_downstream_frame(trimmed, forward_id, streams, counters, remote_closed)
                 {
                     log::warn!("forward 下行帧处理失败: {err}");
+                    if window.is_some() {
+                        break;
+                    }
                 }
             }
             Ok(None) => break,
@@ -789,6 +782,18 @@ fn handle_downstream_frame(
     counters: &Arc<ForwardCounters>,
     remote_closed: &Arc<Mutex<Option<String>>>,
 ) -> io::Result<()> {
+    if let Some(frame) = ForwardCreditFrame::parse_wire_message(line)? {
+        if frame.forward_id == forward_id {
+            if let Some(slot) = frame
+                .stream_id
+                .and_then(|stream_id| stream_slot(streams, stream_id))
+            {
+                slot.grant_credit(frame.chunks)?;
+            }
+        }
+        return Ok(());
+    }
+
     if let Some(payload) = line.strip_prefix("@forward-data ") {
         let frame = ForwardDataFrame::parse_object_payload(payload)?;
         if frame.forward_id != forward_id {
@@ -801,14 +806,19 @@ fn handle_downstream_frame(
                 return Ok(());
             }
         };
-        push_stream(streams, counters, frame.stream_id, StreamCommand::Data(bytes));
+        push_stream(
+            streams,
+            counters,
+            frame.stream_id,
+            StreamCommand::Data(bytes),
+        )?;
         return Ok(());
     }
 
     if let Some(payload) = line.strip_prefix("@forward-eof ") {
         let frame = ForwardEofFrame::parse_object_payload(payload)?;
         if frame.forward_id == forward_id {
-            push_stream(streams, counters, frame.stream_id, StreamCommand::Eof);
+            push_stream(streams, counters, frame.stream_id, StreamCommand::Eof)?;
         }
         return Ok(());
     }
@@ -821,7 +831,11 @@ fn handle_downstream_frame(
                 frame.stream_id,
                 frame.reason
             );
-            finish_stream(streams, counters, frame.stream_id);
+            if frame.reason == "peer_closed" {
+                finish_stream(streams, counters, frame.stream_id);
+            } else {
+                abort_stream(streams, counters, frame.stream_id);
+            }
         }
         return Ok(());
     }
@@ -835,7 +849,7 @@ fn handle_downstream_frame(
                 frame.code,
                 frame.message
             );
-            finish_stream(streams, counters, frame.stream_id);
+            abort_stream(streams, counters, frame.stream_id);
         }
         return Ok(());
     }
@@ -894,9 +908,9 @@ fn wait_for_ready(
 
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if let Some(payload) = trimmed.strip_prefix("@forward-ready ") {
-            return Ok(ReadyOutcome::Ready(ForwardReadyFrame::parse_object_payload(
-                payload,
-            )?));
+            return Ok(ReadyOutcome::Ready(
+                ForwardReadyFrame::parse_object_payload(payload)?,
+            ));
         }
 
         if trimmed.starts_with("@response ") {
@@ -906,6 +920,67 @@ fn wait_for_ready(
         // ready 之前出现别的帧 (例如 pong) 不该发生, 记一行继续等。
         log::debug!("forward ready 前收到意外帧: {trimmed}");
     }
+}
+
+fn wait_for_credit_window(
+    read: &mut (dyn FnMut() -> io::Result<Option<String>> + Send),
+    offer: &ForwardCreditFrame,
+) -> io::Result<Option<u32>> {
+    let deadline = Instant::now() + READY_TIMEOUT;
+    while Instant::now() < deadline {
+        let line = match read() {
+            Ok(Some(line)) => line,
+            Ok(None) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "forward closed during credit negotiation",
+                ))
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                ) =>
+            {
+                continue
+            }
+            Err(err) => return Err(err),
+        };
+        let line = line.trim_end_matches(['\r', '\n']);
+        if let Some(response) = line.strip_prefix("@response ") {
+            let response: serde_json::Value = serde_json::from_str(response)?;
+            if response["code"] == 64 && response["error"] == "不支持的控制指令类型: forward-credit"
+            {
+                return Ok(None);
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("forward credit negotiation rejected: {response}"),
+            ));
+        }
+        if line.starts_with("@forward-closed ") {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "forward closed during credit negotiation",
+            ));
+        }
+        if let Some(reply) = ForwardCreditFrame::parse_wire_message(line)? {
+            if reply.forward_id == offer.forward_id
+                && reply.stream_id.is_none()
+                && (1..=offer.chunks).contains(&reply.chunks)
+            {
+                return Ok(Some(reply.chunks));
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid forward credit window reply",
+            ));
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::TimedOut,
+        "forward credit negotiation timed out",
+    ))
 }
 
 /// 把「期待 `@forward-ready` 却收到 `@response`」分成三类:
@@ -956,9 +1031,7 @@ fn print_receipt(
         ready.remote, options.target_label, ready.forward_id
     );
     if exposed {
-        println!(
-            "warning: 监听在 {bound} 上, 本机之外也能连进来 (只有显式 --listen 才会这样)"
-        );
+        println!("warning: 监听在 {bound} 上, 本机之外也能连进来 (只有显式 --listen 才会这样)");
     }
     println!(
         "ttl={}s dial_policy={}  ctrl-c 结束; `rdog forward --list` 查看, `rdog forward --close {}` 结束",

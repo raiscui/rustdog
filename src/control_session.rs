@@ -371,6 +371,13 @@ impl ControlPeerSession {
                     frame.data.len()
                 ),
             },
+            ControlFrame::ForwardCredit(frame) => ControlPeerFrameLogRecord {
+                frame_kind: "@forward-credit",
+                session_id: Some(frame.forward_id.clone()),
+                target_name: None,
+                request_id: None,
+                payload_summary: format!("stream={:?} chunks={}", frame.stream_id, frame.chunks),
+            },
             ControlFrame::ForwardEof(frame) => ControlPeerFrameLogRecord {
                 frame_kind: "@forward-eof",
                 session_id: Some(frame.forward_id.clone()),
@@ -464,6 +471,7 @@ where
         | ControlFrame::ForwardConnected(_)
         | ControlFrame::ForwardConnectFailed(_)
         | ControlFrame::ForwardData(_)
+        | ControlFrame::ForwardCredit(_)
         | ControlFrame::ForwardEof(_)
         | ControlFrame::ForwardStreamClosed(_)
         | ControlFrame::ForwardClosed(_) => Err(io::Error::new(
@@ -522,6 +530,7 @@ fn collect_request_ids(frames: &[ControlFrame]) -> Vec<u64> {
             | ControlFrame::ForwardConnected(_)
             | ControlFrame::ForwardConnectFailed(_)
             | ControlFrame::ForwardData(_)
+            | ControlFrame::ForwardCredit(_)
             | ControlFrame::ForwardEof(_)
             | ControlFrame::ForwardStreamClosed(_)
             | ControlFrame::ForwardClosed(_)
