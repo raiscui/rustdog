@@ -71,11 +71,116 @@ const CHUNK_BASE64_LIMIT: usize = (MAX_CONTROL_MESSAGE_BYTES * 4) / 5;
 
 use crate::control_line_read::MAX_CONTROL_MESSAGE_BYTES;
 
+mod ownership;
+pub(crate) use ownership::{OwnerLease, TransferOwner};
+
+/// bulk 会话 owner 校验失败的稳定错误码 (transfer_cli 据此区分"别人在途"与一般失败)。
+pub(crate) const FILE_TRANSFER_OWNER_MISMATCH: &str = "file_transfer_owner_mismatch";
+/// 同暂存路径被另一个所有者的在途会话占着 (不能接手/换新 id 撞路径)。
+pub(crate) const FILE_TRANSFER_OWNER_CONFLICT: &str = "file_transfer_owner_conflict";
+
 /// 传输会话表。OnceLock + Mutex 与 task_control 的 TASKS 同模式。
 static TRANSFERS: OnceLock<Mutex<HashMap<String, TransferSession>>> = OnceLock::new();
 
+#[cfg(test)]
+thread_local! {
+    static TEST_TRANSFERS: std::cell::Cell<Option<&'static Mutex<HashMap<String, TransferSession>>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+struct TestTransfersGuard;
+
+#[cfg(test)]
+impl Drop for TestTransfersGuard {
+    fn drop(&mut self) {
+        TEST_TRANSFERS.with(|cell| cell.set(None));
+    }
+}
+
+#[cfg(test)]
+fn install_test_transfers(
+    table: &'static Mutex<HashMap<String, TransferSession>>,
+) -> TestTransfersGuard {
+    TEST_TRANSFERS.with(|cell| cell.set(Some(table)));
+    TestTransfersGuard
+}
+
+/// owner 租约测试用独立会话表: 不占进程级单例, 不与并行用例的 persist_index 串台。
+#[cfg(test)]
+fn isolated_test_transfers() -> (
+    &'static Mutex<HashMap<String, TransferSession>>,
+    TestTransfersGuard,
+) {
+    let table: &'static Mutex<HashMap<String, TransferSession>> =
+        Box::leak(Box::new(Mutex::new(HashMap::new())));
+    (table, install_test_transfers(table))
+}
+
 fn transfers() -> &'static Mutex<HashMap<String, TransferSession>> {
+    #[cfg(test)]
+    if let Some(table) = TEST_TRANSFERS.with(|cell| cell.get()) {
+        return table;
+    }
     TRANSFERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 会话 -> owner 租约侧表。会话表本身的结构不变 (既有测试直接构造 TransferSession),
+/// 没有条目 = 无主 (通用通道 / 重启恢复 / owner 退出后)。
+static SESSION_OWNERS: OnceLock<Mutex<HashMap<String, TransferOwner>>> = OnceLock::new();
+
+fn session_owners() -> &'static Mutex<HashMap<String, TransferOwner>> {
+    SESSION_OWNERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn session_owner(transfer_id: &str) -> Option<TransferOwner> {
+    session_owners()
+        .lock()
+        .expect("session owner table poisoned")
+        .get(transfer_id)
+        .cloned()
+}
+
+fn set_session_owner(transfer_id: &str, owner: Option<&TransferOwner>) {
+    let mut owners = session_owners()
+        .lock()
+        .expect("session owner table poisoned");
+    match owner {
+        Some(owner) => {
+            owners.insert(transfer_id.to_owned(), owner.clone());
+        }
+        None => {
+            owners.remove(transfer_id);
+        }
+    }
+}
+
+fn claim_session_owner(transfer_id: &str, caller: Option<&TransferOwner>) {
+    if let Some(caller) = caller {
+        session_owners()
+            .lock()
+            .expect("session owner table poisoned")
+            .entry(transfer_id.to_owned())
+            .or_insert_with(|| caller.clone());
+    }
+}
+
+fn forget_session_owner(transfer_id: &str) {
+    session_owners()
+        .lock()
+        .expect("session owner table poisoned")
+        .remove(transfer_id);
+}
+
+fn remove_session_owner_locked(
+    sessions: &mut HashMap<String, TransferSession>,
+    transfer_id: &str,
+) -> Option<TransferSession> {
+    let removed = sessions.remove(transfer_id);
+    if removed.is_some() {
+        forget_session_owner(transfer_id);
+    }
+    removed
 }
 
 /// 一条进行中的传输。上传会话在 @put-file 建立、@file-end 提交后移除;
@@ -252,7 +357,41 @@ fn staging_path(target: &Path) -> std::io::Result<PathBuf> {
 // 上传: put-file / file-chunk / file-end
 // ============================================================
 
+fn owner_mismatch_error(action: &str, transfer_id: &str) -> std::io::Error {
+    std::io::Error::other(format!(
+        "{FILE_TRANSFER_OWNER_MISMATCH}: {action} 被拒: 会话 {transfer_id} 属于另一个 owner; 等所有者完成或退出后再接手"
+    ))
+}
+
+fn require_session_owner(
+    transfer_id: &str,
+    action: &str,
+    caller: Option<&TransferOwner>,
+) -> std::io::Result<()> {
+    match session_owner(transfer_id) {
+        Some(holder) if caller != Some(&holder) => Err(owner_mismatch_error(action, transfer_id)),
+        _ => Ok(()),
+    }
+}
+
+/// owner 退出 (lane 结束) 时释放它名下仍活跃的会话: 只清 owner, 不删半成品。
+pub(crate) fn release_owner_sessions(owner: &TransferOwner) -> usize {
+    let mut owners = session_owners()
+        .lock()
+        .expect("session owner table poisoned");
+    let before = owners.len();
+    owners.retain(|_, holder| holder != owner);
+    before - owners.len()
+}
+
 pub fn execute_put_file(payload: &str) -> std::io::Result<Value> {
+    execute_put_file_for_owner(payload, None)
+}
+
+pub(crate) fn execute_put_file_for_owner(
+    payload: &str,
+    owner: Option<&TransferOwner>,
+) -> std::io::Result<Value> {
     const VERB: &str = "put-file";
     let value = parse_object(payload, VERB)?;
     let transfer_id = require_string(&value, "transfer_id", VERB)?.to_owned();
@@ -290,6 +429,7 @@ pub fn execute_put_file(payload: &str) -> std::io::Result<Value> {
     // 回到从 0 开始.
     admit_new_session(&sessions, &transfer_id, limits.max_concurrent_sessions)?;
     if let Some(existing) = sessions.get_mut(&transfer_id) {
+        require_session_owner(&transfer_id, "@put-file", owner)?;
         // 与下面的路径占用检查用同一个比较口径: 两处若对"同一个文件"判断不一致,
         // ./a.bin 与 a.bin 这种同义写法就会一边算续传、另一边算换目标.
         let same_target = temp_path_matches(existing.temp_path.as_deref(), &temp_path);
@@ -298,6 +438,7 @@ pub fn execute_put_file(payload: &str) -> std::io::Result<Value> {
             existing.size = size;
             existing.expected_sha256 = expected_sha256;
             existing.last_activity_ms = now_ms();
+            claim_session_owner(&transfer_id, owner);
             let written = existing.written;
             // 只有真的从非 0 接着写才算 resumed: 会话存在但一个字节都没收到时, 报 "resumed" 是
             // 在撒谎 —— 客户端会以为续上了. resume_honored 就是这个事实的判定位.
@@ -324,7 +465,7 @@ pub fn execute_put_file(payload: &str) -> std::io::Result<Value> {
                     .expect("orphan table poisoned")
                     .insert(old_temp, existing.last_activity_ms);
             }
-            sessions.remove(&transfer_id);
+            remove_session_owner_locked(&mut sessions, &transfer_id);
         } else {
             return Err(std::io::Error::other(format!(
                 "file_transfer_id_in_use: transfer_id {transfer_id} 已有活跃会话 (已收 {} 字节, 目标 {}); 续传请用 resume:true, 换目标请先 @file-cancel",
@@ -341,6 +482,14 @@ pub fn execute_put_file(payload: &str) -> std::io::Result<Value> {
         .find(|(_, other)| temp_path_matches(other.temp_path.as_deref(), &temp_path))
         .map(|(other_id, _)| other_id.clone())
     {
+        if let Some(holder_owner) = session_owner(&holder) {
+            if owner != Some(&holder_owner) {
+                return Err(std::io::Error::other(format!(
+                    "{FILE_TRANSFER_OWNER_CONFLICT}: 暂存路径 {} 由另一个所有者的在途会话 {holder} 持有; 拒绝接手",
+                    temp_path.display()
+                )));
+            }
+        }
         return Err(std::io::Error::other(format!(
             "file_transfer_path_in_use: 暂存路径 {} 已被活跃会话 {holder} 持有; 等它完成或先 @file-cancel 它",
             temp_path.display()
@@ -395,6 +544,7 @@ pub fn execute_put_file(payload: &str) -> std::io::Result<Value> {
             last_activity_ms: now_ms(),
         },
     );
+    set_session_owner(&transfer_id, owner);
     persist_index(&sessions);
     // resume:true 但半成品不存在 (从没上传过, 或已被 sweep 按窗口删掉) 时起始 offset 是 0.
     // 这时报 "resumed" 会把"重来了"伪装成"续上了", 而后者正是本模块反复要防的静默重传.
@@ -411,6 +561,13 @@ pub fn execute_put_file(payload: &str) -> std::io::Result<Value> {
 }
 
 pub fn execute_file_chunk(payload: &str) -> std::io::Result<Value> {
+    execute_file_chunk_for_owner(payload, None)
+}
+
+pub(crate) fn execute_file_chunk_for_owner(
+    payload: &str,
+    owner: Option<&TransferOwner>,
+) -> std::io::Result<Value> {
     const VERB: &str = "file-chunk";
     let value = parse_object(payload, VERB)?;
     let transfer_id = require_string(&value, "transfer_id", VERB)?.to_owned();
@@ -433,6 +590,7 @@ pub fn execute_file_chunk(payload: &str) -> std::io::Result<Value> {
             "@file-chunk 未知 transfer_id: {transfer_id} (先 @put-file)"
         )));
     };
+    require_session_owner(&transfer_id, "@file-chunk", owner)?;
     if !session.is_upload {
         return Err(std::io::Error::other(
             "@file-chunk 只用于上传会话 (下载用 @file-read)",
@@ -494,6 +652,7 @@ pub fn execute_file_chunk(payload: &str) -> std::io::Result<Value> {
     }
     session.written += bytes.len() as u64;
     session.last_activity_ms = now_ms();
+    claim_session_owner(&transfer_id, owner);
     Ok(json!({
         "kind": "file-transfer",
         "state": "accepting",
@@ -504,6 +663,13 @@ pub fn execute_file_chunk(payload: &str) -> std::io::Result<Value> {
 }
 
 pub fn execute_file_end(payload: &str) -> std::io::Result<Value> {
+    execute_file_end_for_owner(payload, None)
+}
+
+pub(crate) fn execute_file_end_for_owner(
+    payload: &str,
+    owner: Option<&TransferOwner>,
+) -> std::io::Result<Value> {
     const VERB: &str = "file-end";
     let value = parse_object(payload, VERB)?;
     let transfer_id = require_string(&value, "transfer_id", VERB)?.to_owned();
@@ -521,6 +687,7 @@ pub fn execute_file_end(payload: &str) -> std::io::Result<Value> {
             "@file-end 未知 transfer_id: {transfer_id}"
         )));
     };
+    require_session_owner(&transfer_id, "@file-end", owner)?;
     if !session.is_upload {
         return Err(std::io::Error::other("@file-end 只用于上传会话"));
     }
@@ -533,7 +700,7 @@ pub fn execute_file_end(payload: &str) -> std::io::Result<Value> {
     // 双校验: 字节数先查 (便宜), 摘要后算 (贵)
     if written != size {
         reap_file(&temp_path);
-        sessions.remove(&transfer_id);
+        remove_session_owner_locked(&mut sessions, &transfer_id);
         persist_index(&sessions);
         return Err(std::io::Error::other(format!(
             "@file-end 字节数不符: 已写 {written}, 声明 {size} — 半成品已清理"
@@ -542,7 +709,7 @@ pub fn execute_file_end(payload: &str) -> std::io::Result<Value> {
     let actual_sha256 = sha256_file(&temp_path)?;
     if !actual_sha256.eq_ignore_ascii_case(&declared_sha256) {
         reap_file(&temp_path);
-        sessions.remove(&transfer_id);
+        remove_session_owner_locked(&mut sessions, &transfer_id);
         persist_index(&sessions);
         return Err(std::io::Error::other(format!(
             "@file-end 摘要不符: 声明 {declared_sha256}, 实际 {actual_sha256} — 半成品已清理"
@@ -552,7 +719,7 @@ pub fn execute_file_end(payload: &str) -> std::io::Result<Value> {
     if let Some(expected) = &declared_in_put {
         if !actual_sha256.eq_ignore_ascii_case(expected) {
             reap_file(&temp_path);
-            sessions.remove(&transfer_id);
+            remove_session_owner_locked(&mut sessions, &transfer_id);
             persist_index(&sessions);
             return Err(std::io::Error::other(
                 "@file-end 与 @put-file 声明摘要不一致 — 半成品已清理",
@@ -564,7 +731,7 @@ pub fn execute_file_end(payload: &str) -> std::io::Result<Value> {
     if std::fs::rename(&temp_path, &final_path).is_err() {
         std::fs::copy(&temp_path, &final_path).map_err(|e| {
             reap_file(&temp_path);
-            sessions.remove(&transfer_id);
+            remove_session_owner_locked(&mut sessions, &transfer_id);
             persist_index(&sessions);
             std::io::Error::other(format!("提交文件失败 (rename 与 copy 均失败): {e}"))
         })?;
@@ -572,7 +739,7 @@ pub fn execute_file_end(payload: &str) -> std::io::Result<Value> {
     }
     // 提交成功即退役会话. 不退的话, 这条已完成的条目会在 TTL 到期时被 sweep 拿去"回收"它的
     // 暂存路径 —— 而那个路径是按目标文件推导的, 同一目标的**下一次**上传正用着它.
-    sessions.remove(&transfer_id);
+    remove_session_owner_locked(&mut sessions, &transfer_id);
     persist_index(&sessions);
     // 提交把暂存文件 rename 走了, 保留目录可能因此变空; 收掉它, 免得每次上传都在目标目录里
     // 留下一个空的 .rdog-partial (remove_dir 只对空目录成功, 别的传输还在用就不会误删).
@@ -594,6 +761,13 @@ pub fn execute_file_end(payload: &str) -> std::io::Result<Value> {
 // ============================================================
 
 pub fn execute_get_file(payload: &str) -> std::io::Result<Value> {
+    execute_get_file_for_owner(payload, None)
+}
+
+pub(crate) fn execute_get_file_for_owner(
+    payload: &str,
+    owner: Option<&TransferOwner>,
+) -> std::io::Result<Value> {
     const VERB: &str = "get-file";
     let value = parse_object(payload, VERB)?;
     let transfer_id = require_string(&value, "transfer_id", VERB)?.to_owned();
@@ -606,6 +780,9 @@ pub fn execute_get_file(payload: &str) -> std::io::Result<Value> {
     }
     let sha256 = sha256_file(&path)?;
     let mut sessions = transfers().lock().expect("transfer table poisoned");
+    if let Some(existing) = sessions.get(&transfer_id) {
+        require_session_owner(&transfer_id, "@get-file", owner)?;
+    }
     sessions.insert(
         transfer_id.clone(),
         TransferSession {
@@ -618,6 +795,7 @@ pub fn execute_get_file(payload: &str) -> std::io::Result<Value> {
             last_activity_ms: now_ms(),
         },
     );
+    set_session_owner(&transfer_id, owner);
     Ok(json!({
         "kind": "file-transfer",
         "state": "reading",
@@ -628,6 +806,13 @@ pub fn execute_get_file(payload: &str) -> std::io::Result<Value> {
 }
 
 pub fn execute_file_read(payload: &str) -> std::io::Result<Value> {
+    execute_file_read_for_owner(payload, None)
+}
+
+pub(crate) fn execute_file_read_for_owner(
+    payload: &str,
+    owner: Option<&TransferOwner>,
+) -> std::io::Result<Value> {
     const VERB: &str = "file-read";
     let value = parse_object(payload, VERB)?;
     let transfer_id = require_string(&value, "transfer_id", VERB)?.to_owned();
@@ -644,9 +829,11 @@ pub fn execute_file_read(payload: &str) -> std::io::Result<Value> {
                 "@file-read 未知 transfer_id: {transfer_id} (先 @get-file)"
             )));
         };
+        require_session_owner(&transfer_id, "@file-read", owner)?;
         if session.is_upload {
             return Err(std::io::Error::other("@file-read 只用于下载会话"));
         }
+        claim_session_owner(&transfer_id, owner);
         session.last_activity_ms = now_ms();
         (
             session.path.clone(),
@@ -667,10 +854,8 @@ pub fn execute_file_read(payload: &str) -> std::io::Result<Value> {
     // 读到 EOF 且校验通过则移除下载会话 (无状态残留); 校验由控制端比对
     // @get-file 返回的 sha256 — 被控端已在打开时算过, 这里不重复算
     if eof {
-        transfers()
-            .lock()
-            .expect("transfer table poisoned")
-            .remove(&transfer_id);
+        let mut sessions = transfers().lock().expect("transfer table poisoned");
+        remove_session_owner_locked(&mut sessions, &transfer_id);
     }
     Ok(json!({
         "kind": "file-transfer",
@@ -762,7 +947,7 @@ fn remove_session_locked(
     sessions: &mut HashMap<String, TransferSession>,
     transfer_id: &str,
 ) -> Option<(TransferSession, bool)> {
-    let session = sessions.remove(transfer_id)?;
+    let session = remove_session_owner_locked(sessions, transfer_id)?;
     let partial_removed = match session.temp_path.as_deref() {
         Some(temp_path) => {
             let held_by_other = sessions
@@ -790,19 +975,29 @@ fn remove_session_locked_keep_partial(
     sessions: &mut HashMap<String, TransferSession>,
     transfer_id: &str,
 ) -> Option<(TransferSession, bool)> {
-    sessions.remove(transfer_id).map(|session| (session, false))
+    remove_session_owner_locked(sessions, transfer_id).map(|session| (session, false))
 }
 
 /// `@file-cancel`: 主动取消一次传输 (上传或下载), 语义与空闲过期完全相同 ——
 /// 移除会话条目 + 删半成品。只删暂存文件, **不碰**目标路径上已有的文件。
 /// 幂等: 未知 transfer_id 返回 `state:"absent"`, 不算错误 (重复取消是正常调用顺序)。
 pub fn execute_file_cancel(payload: &str) -> std::io::Result<Value> {
+    execute_file_cancel_for_owner(payload, None)
+}
+
+pub(crate) fn execute_file_cancel_for_owner(
+    payload: &str,
+    owner: Option<&TransferOwner>,
+) -> std::io::Result<Value> {
     const VERB: &str = "file-cancel";
     let value = parse_object(payload, VERB)?;
     let transfer_id = require_string(&value, "transfer_id", VERB)?.to_owned();
 
     let (state, partial_removed) = {
         let mut sessions = transfers().lock().expect("transfer table poisoned");
+        if sessions.contains_key(&transfer_id) {
+            require_session_owner(&transfer_id, "@file-cancel", owner)?;
+        }
         let outcome = match remove_session_locked(&mut sessions, &transfer_id) {
             Some((_, partial_removed)) => ("cancelled", partial_removed),
             None => ("absent", false),
@@ -935,7 +1130,7 @@ pub(crate) fn forget_sessions_for_tests(transfer_ids: &[&str]) {
     // (同 docs/solutions/best-practices/parallel-test-global-state-single-lock.md 的纪律)。
     let mut sessions = transfers().lock().expect("transfer table poisoned");
     for id in transfer_ids {
-        sessions.remove(*id);
+        remove_session_owner_locked(&mut sessions, id);
     }
 }
 
@@ -1343,6 +1538,7 @@ fn restore_index() -> usize {
                 last_activity_ms,
             },
         );
+        set_session_owner(transfer_id, None);
         restored += 1;
     }
     restored

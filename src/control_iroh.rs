@@ -35,6 +35,7 @@ use tokio::{
 use crate::{
     bulk_path::{BulkDecision, PathCapability, PathClass, UploadPolicy},
     control_core::execute_ping,
+    control_file_transfer::{OwnerLease, TransferOwner},
     control_protocol::{parse_control_line, ControlCommand, ControlParseResult, ControlRequest},
     control_session::ControlPeerSession,
     control_transport::ControlTransport,
@@ -1543,6 +1544,7 @@ fn serve_bulk_request(
     gate: &mut BulkPathGate,
     evidence: &mut DaemonPathEvidence,
     upload: Option<&mut UploadAdmission>,
+    owner: &TransferOwner,
 ) -> io::Result<()> {
     use crate::control_core::FileTransferVerb;
 
@@ -1612,7 +1614,7 @@ fn serve_bulk_request(
         GateVerdict::Ungated => {}
     }
 
-    let Some(outcome) = crate::control_core::execute_file_transfer_request(request_id, command)
+    let Some(outcome) = crate::control_core::execute_file_transfer_request(request_id, command, Some(owner))
     else {
         return refuse_frame(transport, request_id, LANE_REFUSED_CODE, LANE_REFUSED);
     };
@@ -3649,6 +3651,8 @@ fn serve_admitted(
     evidence.protection = tracking.map(|(lanes, connection)| {
         roaming::LaneProtection::new(lanes, connection, admission.clone(), lease.clone())
     });
+    let owner = TransferOwner::iroh(peer, &lease);
+    let _owner_lease = OwnerLease::new(owner.clone());
     let result = serve_lane(
         &mut transport,
         peer,
@@ -3657,6 +3661,7 @@ fn serve_admitted(
         sampler,
         gate,
         &mut evidence,
+        &owner,
     );
     if let PathSampler::Lane { conn, .. } = sampler {
         log_lane_closed(conn, &lease);
@@ -3784,6 +3789,7 @@ fn serve_lane(
     sampler: &PathSampler,
     gate: &mut BulkPathGate,
     evidence: &mut DaemonPathEvidence,
+    owner: &TransferOwner,
 ) -> io::Result<()> {
     let subject = peer.to_string();
     let mut upload: Option<UploadAdmission> = None;
@@ -4084,6 +4090,7 @@ fn serve_lane(
                     gate,
                     evidence,
                     upload.as_mut(),
+                    owner,
                 )?;
             }
             _ => refuse_frame(transport, None, LANE_REFUSED_CODE, LANE_REFUSED)?,

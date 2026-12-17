@@ -352,30 +352,50 @@ pub(crate) const DAEMON_HALF_FILE: &str = "bulk-path.daemon.json";
 /// 旧的单文件 `<rdog 用户目录>/bulk-transfer-ids.json` 不迁移也不读: 这个 store 是同一个 PR 里
 /// 引入的, 从未随发布版本出去, 盘上可能存在的那份只是本分支早期构建留下的。它原样留着不动。
 ///
-/// # 已知边界: 没有在途 owner
+/// # 在途 owner 租约 (RAI-526)
 ///
-/// 键是 `(target, local, remote)`, **不含进程身份, 也没有"谁在用这条 id"的守卫**。于是同一键上
-/// 有另一个进程正在传时: 它写的 id 会覆盖这条, 而 `--restart` 读到那个 id 后发的 `@file-cancel`
-/// 会把**那条在途会话**一起取消 (daemon 的 cancel 只认 `transfer_id`, 不认发起者)。
-///
-/// 规避是"同一键不要并发"; 根治要给 daemon 侧的会话加 owner 租约 (RAI-526, Backlog/low)。
+/// 每个 store 实例带一个 owner 身份 (`<pid>:<uuid>`), 在键的条目旁写一份侧车
+/// `<FNV-1a 64>.lease.json` (`{"key": ..., "owner": ...}`): 键被一个 owner 持有时, 别的
+/// owner 的 `put` / `remove` 不覆盖它。daemon 侧会话同样记 owner (iroh 准入 lane 的
+/// 对端 + 租约 session), 续传 / 分块 / 提交 / 读取 / 取消都要过 owner 校验: 另一所有者的
+/// `--restart` 发 `@file-cancel` 会被 `file_transfer_owner_mismatch` 拒掉, 不取消在途会话;
+/// 同暂存路径换新 id 会被 `file_transfer_owner_conflict` 拒掉。owner 退出 (lane 结束 /
+/// store guard drop) 释放租约, 下一位 owner 可续传接手。
 #[derive(Clone)]
 pub(crate) struct TransferIdStore {
     /// 存储目录; `None` = 不持久化 (`$HOME` 缺失)。
     dir: Option<PathBuf>,
+    /// 本实例的 owner 身份 (`<pid>:<uuid>`): 同进程两条并发 `--put` 各用各的 store。
+    owner: String,
 }
 
 impl TransferIdStore {
     /// 用户级默认存储。`$HOME` 缺失时退化为不持久化 (读不到用户目录不是传输失败的理由)。
     pub(crate) fn user_default() -> Self {
+        Self::new(
+            crate::config::resolve_user_config_dir().map(|dir| dir.join("bulk-transfer-ids")),
+        )
+    }
+
+    fn new(dir: Option<PathBuf>) -> Self {
         Self {
-            dir: crate::config::resolve_user_config_dir().map(|dir| dir.join("bulk-transfer-ids")),
+            dir,
+            owner: format!("{}:{}", std::process::id(), uuid::Uuid::new_v4()),
         }
     }
 
     #[cfg(test)]
     pub(crate) fn at(dir: PathBuf) -> Self {
-        Self { dir: Some(dir) }
+        Self::new(Some(dir))
+    }
+
+    pub(crate) fn owner(&self) -> &str {
+        &self.owner
+    }
+
+    /// 本 store 的租约 guard: drop 时释放本 owner 名下所有键租约 (命令退出语义)。
+    pub(crate) fn lease_guard(&self) -> TransferIdLeaseGuard {
+        TransferIdLeaseGuard { store: self.clone() }
     }
 
     /// 测试专用: 预置一条"上一次尝试用过这个 id"的记录。
@@ -403,6 +423,19 @@ impl TransferIdStore {
 
     fn entry_path(&self, key: &str) -> Option<PathBuf> {
         self.dir.as_ref().map(|dir| dir.join(Self::file_name(key)))
+    }
+
+    fn lease_file_name(key: &str) -> String {
+        format!(
+            "{}.lease.json",
+            Self::file_name(key).trim_end_matches(".json")
+        )
+    }
+
+    fn lease_path(&self, key: &str) -> Option<PathBuf> {
+        self.dir
+            .as_ref()
+            .map(|dir| dir.join(Self::lease_file_name(key)))
     }
 
     fn read(&self, key: &str) -> Option<String> {
@@ -480,23 +513,177 @@ impl TransferIdStore {
         }
     }
 
-    fn get(&self, target: &str, local: &Path, remote: &str) -> Option<String> {
+    fn read_lease(&self, key: &str) -> Option<String> {
+        let path = self.lease_path(key)?;
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(err) => {
+                eprintln!("warning: 读不到 {}: {err}; 该键按无租约处理", path.display());
+                return None;
+            }
+        };
+        match serde_json::from_slice::<StoredKeyLease>(&bytes) {
+            Ok(stored) if stored.key == key => Some(stored.owner),
+            Ok(_) => None,
+            Err(err) => {
+                eprintln!("warning: 读不懂 {}: {err}; 该键按无租约处理", path.display());
+                None
+            }
+        }
+    }
+
+    fn write_lease(&self, key: &str) {
+        let Some(path) = self.lease_path(key) else {
+            return;
+        };
+        if let Some(dir) = self.dir.as_ref() {
+            if let Err(err) = std::fs::create_dir_all(dir) {
+                eprintln!("warning: 建不出 {}: {err}", dir.display());
+                return;
+            }
+        }
+        let bytes = match serde_json::to_vec(&StoredKeyLease {
+            key: key.to_string(),
+            owner: self.owner.clone(),
+        }) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                eprintln!("warning: 序列化 owner 租约失败: {err}");
+                return;
+            }
+        };
+        let unique = TEMP_WRITE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let staging = path.with_extension(format!("{}.{unique}.tmp", std::process::id()));
+        if let Err(err) = std::fs::write(&staging, bytes) {
+            eprintln!("warning: 写不进 {staging:?}: {err}");
+            return;
+        }
+        if let Err(err) = std::fs::rename(&staging, &path) {
+            eprintln!("warning: 换不上 {path:?}: {err}");
+            let _ = std::fs::remove_file(&staging);
+        }
+    }
+
+    pub(crate) fn get(&self, target: &str, local: &Path, remote: &str) -> Option<String> {
         self.read(&Self::key(target, local, remote))
     }
 
-    fn put(&self, target: &str, local: &Path, remote: &str, transfer_id: &str) {
-        self.write(&Self::key(target, local, remote), transfer_id);
+    /// 写本键的 id 与 owner 租约; 键被另一个 owner 持有时不覆盖并返回 false。
+    pub(crate) fn put(&self, target: &str, local: &Path, remote: &str, transfer_id: &str) -> bool {
+        let key = Self::key(target, local, remote);
+        if let Some(holder) = self.read_lease(&key) {
+            if holder != self.owner {
+                return false;
+            }
+        }
+        self.write(&key, transfer_id);
+        self.write_lease(&key);
+        true
     }
 
-    fn remove(&self, target: &str, local: &Path, remote: &str) {
-        let Some(path) = self.entry_path(&Self::key(target, local, remote)) else {
-            return;
+    /// 无条件认领这个键 (daemon 已确认会话归本 owner 后调用)。
+    pub(crate) fn claim(&self, target: &str, local: &Path, remote: &str, transfer_id: &str) {
+        let key = Self::key(target, local, remote);
+        self.write(&key, transfer_id);
+        self.write_lease(&key);
+    }
+
+    pub(crate) fn lease_holder(&self, target: &str, local: &Path, remote: &str) -> Option<String> {
+        self.read_lease(&Self::key(target, local, remote))
+    }
+
+    /// 删本键的记录与租约; 键被另一个 owner 持有时不动。
+    pub(crate) fn remove(&self, target: &str, local: &Path, remote: &str) {
+        let key = Self::key(target, local, remote);
+        if let Some(holder) = self.read_lease(&key) {
+            if holder != self.owner {
+                return;
+            }
+        }
+        self.force_remove_key(&key);
+    }
+
+    /// 无条件删本键的记录与租约 (daemon 已确认旧会话不在后调用)。
+    pub(crate) fn force_remove(&self, target: &str, local: &Path, remote: &str) {
+        self.force_remove_key(&Self::key(target, local, remote));
+    }
+
+    fn force_remove_key(&self, key: &str) {
+        if let Some(path) = self.entry_path(key) {
+            match std::fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => eprintln!("warning: 删不掉 {:?}: {err}", path),
+            }
+        }
+        if let Some(path) = self.lease_path(key) {
+            match std::fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => eprintln!("warning: 删不掉 {:?}: {err}", path),
+            }
+        }
+    }
+
+    /// 释放本 owner 在这个键上的租约 (保留 id 记录供续传)。返回是否真的删了租约文件。
+    pub(crate) fn release_lease(&self, target: &str, local: &Path, remote: &str) -> bool {
+        let key = Self::key(target, local, remote);
+        if self.read_lease(&key).as_deref() != Some(self.owner.as_str()) {
+            return false;
+        }
+        let Some(path) = self.lease_path(&key) else {
+            return false;
         };
         match std::fs::remove_file(&path) {
-            Ok(()) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => eprintln!("warning: 删不掉 {:?}: {err}", path),
+            Ok(()) => true,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+            Err(err) => {
+                eprintln!("warning: 删不掉 {:?}: {err}", path);
+                false
+            }
         }
+    }
+
+    /// 释放本 owner 名下所有键租约 (命令退出 / guard drop)。
+    pub(crate) fn release_own_leases(&self) -> usize {
+        let Some(dir) = self.dir.as_ref() else {
+            return 0;
+        };
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return 0;
+        };
+        let mut released = 0;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            if !name.ends_with(".lease.json") {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(&path) else {
+                continue;
+            };
+            let Ok(stored) = serde_json::from_slice::<StoredKeyLease>(&bytes) else {
+                continue;
+            };
+            if stored.owner == self.owner && std::fs::remove_file(&path).is_ok() {
+                released += 1;
+            }
+        }
+        released
+    }
+}
+
+/// store 的 owner 租约 guard: drop 时释放本 owner 的所有键租约。
+pub(crate) struct TransferIdLeaseGuard {
+    store: TransferIdStore,
+}
+
+impl Drop for TransferIdLeaseGuard {
+    fn drop(&mut self) {
+        self.store.release_own_leases();
     }
 }
 
@@ -508,6 +695,16 @@ static TEMP_WRITE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU
 struct StoredTransferId {
     key: String,
     transfer_id: String,
+}
+
+/// 键的在途 owner 租约侧车 (`<hash>.lease.json`): 谁正在用这条键。
+///
+/// 与 `StoredTransferId` 分文件存放, 既有条目文件格式不变; 租约只活在本端命令
+/// (store 实例) 期间, 退出/出错由 guard 释放, 不覆盖他人的在途键。
+#[derive(serde::Serialize, serde::Deserialize)]
+struct StoredKeyLease {
+    key: String,
+    owner: String,
 }
 
 /// 本端这一半的 `rdog.bulk-path.v1` 证据 (规格 §4.3: 两端各发一半, 不替对端填数)。
@@ -1239,6 +1436,7 @@ pub(crate) fn run_iroh_bulk(
     // ID 在**第一个 open 之前**就定下来, 并在整条命令内固定 (RAI-711 判据 2): 若第一次 open 的
     // 回执丢了, 下一轮才知道该回到哪一个会话 —— 等回执再落盘会让重放拿不到同一个 id。
     let ids = TransferIdStore::user_default();
+    let _ids_lease = ids.lease_guard();
     let mut dial = match &request {
         IrohBulkRequest::Put {
             local,
@@ -1698,12 +1896,37 @@ fn run_put_inner(
     // 同一条 (目标, 本地, 远端) 上一次没走完就复用它的 id: daemon 的会话还在, 新 id 会撞
     // `file_transfer_path_in_use` (那条检查先于 `resume:false` 的清理), 一直挡到续传窗口过期。
     let previous = ids.get(target, local, remote);
+    let previous_holder = ids.lease_holder(target, local, remote);
+    let held_by_other = previous_holder
+        .as_deref()
+        .is_some_and(|holder| holder != ids.owner());
     let transfer_id = if restart {
         // `--restart` 要换新 id, 那就必须先把旧会话收掉 —— 否则"别的 id 持有同一暂存路径"
         // 会把它挡在门外, 而错误文本还会说"同路径重跑会用它续传"(那个 id 我们已经不用了)。
         if let Some(stale) = previous.as_ref() {
-            let _ = exchange_peer.request(&format!("@file-cancel:{{\"transfer_id\":\"{stale}\"}}"));
-            ids.remove(target, local, remote);
+            if held_by_other {
+                match exchange_peer.request(&format!(
+                    r#"@file-cancel:{{"transfer_id":"{stale}"}}"#
+                )) {
+                    Ok(_) => ids.force_remove(target, local, remote),
+                    Err(err)
+                        if err.message.contains(
+                            crate::control_file_transfer::FILE_TRANSFER_OWNER_MISMATCH,
+                        ) =>
+                    {
+                        return Err(format!(
+                            "{}: 同键在途会话 {stale} 属于另一个 owner, --restart 不能取消它; 等它完成或退出后再试",
+                            crate::control_file_transfer::FILE_TRANSFER_OWNER_CONFLICT
+                        ));
+                    }
+                    Err(_) => {}
+                }
+            } else {
+                let _ = exchange_peer.request(&format!(
+                    r#"@file-cancel:{{"transfer_id":"{stale}"}}"#
+                ));
+                ids.remove(target, local, remote);
+            }
         }
         // 计划好的 id 优先: 它在第一个 open 之前就定了, 重放轮也必须用它 (RAI-711 判据 2/7)。
         planned
@@ -1724,7 +1947,7 @@ fn run_put_inner(
     // 就得知道该回到哪个 id —— "等回执再落盘"在那种情况下等于把 id 丢掉, 重放只能换新 id, 于是
     // 撞上暂存路径占用。代价是 open 被拒时 store 里会留一条指向"没有会话"的 id, 而那条下一轮会被
     // 当作续传候选: daemon 那边没有会话也没有半成品时它会如实报 `written:0` (从 0 开始)。
-    ids.put(target, local, remote, &transfer_id);
+    let claimed = ids.put(target, local, remote, &transfer_id);
     let open_line = serde_json::json!({
         "transfer_id": transfer_id,
         // 两端快照要按 `attempt_id` 对齐 (§4.3): 客户端把自己这一半的身份交给 daemon,
@@ -1742,6 +1965,10 @@ fn run_put_inner(
     let opened = exchange_peer
         .request(&format!("@put-file:{}", open_line))
         .map_err(|err| note_error(recorder, err, &transfer_id, false))?;
+    if !claimed {
+        // daemon 已按本次请求把会话交给本 owner (旧租约已不在), 本端记录跟上。
+        ids.claim(target, local, remote, &transfer_id);
+    }
     let ack_offset = opened.get("written").and_then(Value::as_u64);
     if recorder.upload_source.is_some()
         && (opened.get("transfer_id").and_then(Value::as_str) != Some(&transfer_id)
