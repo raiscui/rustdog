@@ -41,6 +41,7 @@ pub enum ControlFrame {
     ForwardConnected(ForwardConnectedFrame),
     ForwardConnectFailed(ForwardConnectFailedFrame),
     ForwardData(ForwardDataFrame),
+    ForwardCredit(ForwardCreditFrame),
     ForwardEof(ForwardEofFrame),
     ForwardStreamClosed(ForwardStreamClosedFrame),
     ForwardClosed(ForwardClosedFrame),
@@ -194,6 +195,13 @@ pub struct ForwardDataFrame {
     pub forward_id: String,
     pub stream_id: u32,
     pub data: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForwardCreditFrame {
+    pub forward_id: String,
+    pub stream_id: Option<u32>,
+    pub chunks: u32,
 }
 
 /// `@forward-eof`: 半关闭, 对端只需 `shutdown(SHUT_WR)`。
@@ -374,6 +382,7 @@ impl ControlFrame {
             Self::ForwardConnected(frame) => frame.to_wire_message(),
             Self::ForwardConnectFailed(frame) => frame.to_wire_message(),
             Self::ForwardData(frame) => frame.to_wire_message(),
+            Self::ForwardCredit(frame) => frame.to_wire_message(),
             Self::ForwardEof(frame) => frame.to_wire_message(),
             Self::ForwardStreamClosed(frame) => frame.to_wire_message(),
             Self::ForwardClosed(frame) => frame.to_wire_message(),
@@ -467,6 +476,10 @@ impl ControlFrame {
             return Ok(Self::ForwardData(ForwardDataFrame::parse_object_payload(
                 payload,
             )?));
+        }
+
+        if let Some(frame) = ForwardCreditFrame::parse_wire_message(trimmed)? {
+            return Ok(Self::ForwardCredit(frame));
         }
 
         if let Some(payload) = trimmed.strip_prefix("@forward-eof ") {
@@ -1174,6 +1187,39 @@ impl ForwardDataFrame {
             stream_id: stream_id.ok_or_else(|| missing_forward_field("@forward-data", "stream_id"))?,
             data: data.unwrap_or_default(),
         })
+    }
+}
+
+impl ForwardCreditFrame {
+    pub fn to_wire_message(&self) -> String {
+        let stream_id = self.stream_id.map_or_else(String::new, |id| format!(",\"stream_id\":{id}"));
+        format!(
+            "@forward-credit {{\"forward_id\":\"{}\"{stream_id},\"chunks\":{}}}",
+            escape_json_string(&self.forward_id),
+            self.chunks,
+        )
+    }
+
+    pub fn parse_wire_message(message: &str) -> io::Result<Option<Self>> {
+        let Some(payload) = message.strip_prefix("@forward-credit ") else {
+            return Ok(None);
+        };
+        let mut forward_id = None;
+        let mut stream_id = None;
+        let mut chunks = None;
+        for (name, value) in parse_object_fields(payload)? {
+            match name.as_str() {
+                "forward_id" => forward_id = Some(parse_json_string(value)?),
+                "stream_id" => stream_id = Some(parse_u32(value, "stream_id")?),
+                "chunks" => chunks = Some(parse_u32(value, "chunks")?),
+                _ => return Err(unknown_pty_field("@forward-credit", &name)),
+            }
+        }
+        Ok(Some(Self {
+            forward_id: require_string_field("@forward-credit", "forward_id", forward_id)?,
+            stream_id,
+            chunks: chunks.ok_or_else(|| missing_forward_field("@forward-credit", "chunks"))?,
+        }))
     }
 }
 

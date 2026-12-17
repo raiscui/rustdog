@@ -800,6 +800,7 @@ fn collect_control_exchange_from_frames(
             | control_frames::ControlFrame::ForwardConnected(_)
             | control_frames::ControlFrame::ForwardConnectFailed(_)
             | control_frames::ControlFrame::ForwardData(_)
+            | control_frames::ControlFrame::ForwardCredit(_)
             | control_frames::ControlFrame::ForwardEof(_)
             | control_frames::ControlFrame::ForwardStreamClosed(_)
             | control_frames::ControlFrame::ForwardClosed(_) => {

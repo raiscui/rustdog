@@ -132,6 +132,16 @@ sequenceDiagram
 控制指令回 `@response {"code":64,"error":"不支持的控制指令类型: forward"}`; 客户端读到"期待
 `@forward-ready` 却收到 `@response`"必须报 `unsupported by target` 并立刻退出 (不挂住、不重试)。
 
+### 信用窗口协商
+
+客户端收到 `@forward-ready` 后，在首条 `@forward-connect` 前发
+`@forward-credit {"forward_id":"...","chunks":64}`。daemon 回同形帧，取提议上限与本端
+上限的较小值。这个值是每条流每个方向的初始信用。提议及答复省略 `stream_id`，块数上限
+见 `src/control_forward/stream.rs::MAX_WINDOW_CHUNKS`。
+
+支持转发的旧 daemon 会回 code 64 并指明 `forward-credit` 是未知指令，客户端据此走 v1。
+旧客户端直接发 `@forward-connect`，daemon 用 v1。旧帧的字段形状及 CLI 回执保持原样。
+
 ### 流生命周期
 
 | 帧 | 方向 | 语义 |
@@ -140,6 +150,7 @@ sequenceDiagram
 | `@forward-connected {"forward_id","stream_id","remote_addr"}` | daemon → 客户端 | 远端拨号成功, 可以传数据 |
 | `@forward-connect-failed {"forward_id","stream_id","code","message"}` | daemon → 客户端 | 远端拨号失败 (目标没开/被拒), 这条本地连接立即关 |
 | `@forward-data {"forward_id","stream_id","encoding":"base64","data":"..."}` | 双向 | 字节块 |
+| `@forward-credit {"forward_id","stream_id","chunks":1}` | 双向 | 接收方把一个数据块完整写入目标 socket 后归还信用 |
 | `@forward-eof {"forward_id","stream_id"}` | 双向 | 半关闭: 我这边不再发字节, 请对端 `shutdown(SHUT_WR)` |
 | `@forward-stream-closed {"forward_id","stream_id","reason"}` | 双向 | 这条 stream 彻底结束, 双向都可以回收 |
 | `@forward-close:{forward_id}` | 客户端 → daemon | 结束整条转发 |
@@ -268,22 +279,17 @@ max_ttl_ms = 86400000
 - **Zenoh**: `@ping` 与 session-open 走 `control_query_handler` 的 **probe 直通 lane**
   (既有 `diagnostic_ping_should_bypass_busy_query_worker_and_preserve_queue` 守的就是这件事),
   forward 走它自己的 session bridge 线程。forward 数据帧**不进** query FIFO。
-- **同一条 forward 会话上的 `@ping`**: 读循环逐行处理, 遇到 `@ping` 就地回 pong, 不排队。
-  唯一例外是 daemon→socket 写侧积压到流控阈值时 (见下), 读循环被 TCP 背压顶住, 同一条会话
-  上的 ping 会一起等 —— 这是**有意的**: 宁可让慢读者把这条流顶住, 也不让字节堆进内存。
-  跨连接的 ping 不受影响, 验收按跨连接测。
+- **同一条 forward 会话上的 `@ping`** 由会话读循环就地回答。某条流的目标 socket 慢读时，
+  只有这条流对应方向的源 socket 读线程等待信用。控制连接自身的传输仍需两端持续读取。
 
-流控与「读循环永不阻塞」(2026-12-09 过载复现实测后收紧):
+流控与会话读循环：
 
-- 每条 stream 一个**有界**发送队列 (64 块 × 32 KiB = 2 MiB) + 独立写线程。
-- 会话读循环上的任何投递都用 `try_send`。**任何阻塞 `send` 都是缺陷**: 读循环一旦卡在满队列上,
-  TTL / `@forward-close` / 客户端断开全都处理不到, 会话永久泄漏 (8 条过载转发即可让 daemon
-  线程 4 → 36 且不回、下一条转发直接 `forward_session_limit_reached`)。
-- 队列满 = 该流已经落后 2 MiB: **关掉这条流**并给 `reason:"stream_overloaded"`,
-  对端看到显式 `@forward-stream-closed`。不静默丢字节, 也不让控制帧排在它后面。
-- 每条流终态收口时 (含被上面这种原因结束的) 必须同时 `shutdown` 该 socket:
-  只排队 `Close` 叫不醒一个阻塞在 `write_all` 上的写线程。
-- 同一纪律在客户端一侧 (下行帧投递) 一样成立。
+- 每个非空数据块消耗一份信用，原始块大小由 `src/control_forward.rs::FORWARD_CHUNK_BYTES` 限定。
+  信用为零时暂停读源 socket，TCP 将压力传回发送应用。接收方的独立写线程写完该块后发带
+  `stream_id` 的 `@forward-credit`，唤醒相应的读线程。每流每方向的未确认数据量受窗口限定。
+- 会话读循环用 `try_send` 投递数据与终态。信用队列为 EOF 和收尾保留位置。v1 保留有界队列和
+  满队列时的 `stream_overloaded` 行为。
+- 强制结束流或会话时，关闭 socket 并唤醒等待信用的读线程。正常半关闭仍按队列顺序交付 EOF。
 
 单会话并发流上限: **128** (`MAX_STREAMS_PER_SESSION`, 双方各自执行)。超限时 daemon 直接回
 `@forward-connect-failed{code:"forward_stream_limit_reached"}` 而不 spawn; 客户端同步拒并计数,
@@ -381,7 +387,7 @@ rdog forward <TARGET> <LOCAL> <REMOTE>    # 例: lab 127.0.0.1:9222 127.0.0.1:92
 
 ## 验证矩阵
 
-e2e 全部走真实二进制 + 真实 socket (`tests/control_forward.rs`, unix):
+e2e 走真实二进制 + 真实 socket。既有用例在 `tests/control_forward.rs` (Unix)，信用协议回归在 `tests/control_forward_credit.rs` (Unix / Windows)。
 
 | # | 场景 | 判据 |
 | --- | --- | --- |
@@ -390,6 +396,7 @@ e2e 全部走真实二进制 + 真实 socket (`tests/control_forward.rs`, unix):
 | 3 | CDP 形态: websocket 握手 + 双向文本帧回显 | 握手 101、帧内容双向一致、关闭帧正常收尾 |
 | 4 | 半关闭: 客户端 `SHUT_WR` 后仍收完响应 | 收到完整正文 + EOF |
 | 5 | 饱和对照: 慢读者压满转发 + 另一连接 `@ping` | pong 在 3s 预算内返回 |
+| 5a | 会话内耗尽某流信用 | 同会话 `@ping`、另一条流及 `@forward-close` 继续，补信用后按序继续发送 |
 | 6 | 会话断: 杀掉 daemon | 本端监听在 5s 内不可连, 客户端进程退出且不留 socket |
 | 7 | 策略对照 (loopback_only): 非 loopback 目标, 不带开关 / 带开关 | `forward_remote_policy_denied` / `forward_non_loopback_dial_disabled` + 原因码 |
 | 7b | `dial_policy="any"`: 打非 loopback 真服务, 客户端**不带** `--allow-remote-host` | 正文逐字节一致; 回执 `dial_policy=daemon_any` |
@@ -404,7 +411,6 @@ e2e 全部走真实二进制 + 真实 socket (`tests/control_forward.rs`, unix):
 
 ## 未覆盖面 (写进 PR 描述)
 
-- Windows 运行期未验 (CI 只编译; e2e 按 `unix` 归类)。
+- 既有 Unix 专用用例的 Windows 运行路径需要单独验收。
 - Zenoh 链路的吞吐未做基准 (功能路径在 e2e 里覆盖与否见 PR 描述)。
-- 单条会话上的 `@ping` 在写侧背压时会被一并顶住 (见「不饿死控制面」)。
 - iOS/Android 客户端、以及 `rdog` 之外的第二实现不在本版范围。

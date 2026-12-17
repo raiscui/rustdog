@@ -849,6 +849,11 @@ fn summarize_control_frames(frames: &[control_frames::ControlFrame]) -> Vec<serd
                 "stream_id": frame.stream_id,
                 "bytes": frame.data.len(),
             }),
+            control_frames::ControlFrame::ForwardCredit(frame) => serde_json::json!({
+                "kind": "forward-credit",
+                "stream_id": frame.stream_id,
+                "chunks": frame.chunks,
+            }),
             control_frames::ControlFrame::ForwardEof(frame) => {
                 serde_json::json!({"kind": "forward-eof", "stream_id": frame.stream_id})
             }
