@@ -7,9 +7,7 @@ use std::io::{self, stdin, stdout, Read, Result, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::thread::{self, JoinHandle};
 
-use crate::control_line_read::{
-    read_line_limited, LineOutcome, MAX_CONTROL_MESSAGE_BYTES,
-};
+use crate::control_line_read::{read_line_limited, LineOutcome, MAX_CONTROL_MESSAGE_BYTES};
 
 #[cfg(unix)]
 mod termios_handler;
@@ -292,14 +290,12 @@ fn line_reader_decorator(
             return Ok(());
         }
 
-        match read_line_limited(&mut reader, &mut line_state, MAX_CONTROL_MESSAGE_BYTES)?
-        {
+        match read_line_limited(&mut reader, &mut line_state, MAX_CONTROL_MESSAGE_BYTES)? {
             // 管道喂进来的超长行: 丢弃后继续, 不让无界读拖垮 shell 模式
             LineOutcome::TooLong { consumed_bytes } => {
                 eprintln!(
                     "[rdog] 输入行超过 {} 字节上限, 已丢弃 ({} 字节)",
-                    MAX_CONTROL_MESSAGE_BYTES,
-                    consumed_bytes
+                    MAX_CONTROL_MESSAGE_BYTES, consumed_bytes
                 );
                 continue;
             }

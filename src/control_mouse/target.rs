@@ -385,9 +385,7 @@ fn prepare_endpoint(
         }),
         MouseEndpoint::ObservationRef(target) => resolve_observation_ref_endpoint(target, action),
         MouseEndpoint::Selector(target) => selector_endpoint_handoff(target, action),
-        MouseEndpoint::ScreenshotPoint(target) => {
-            resolve_screenshot_point_endpoint(target, action)
-        }
+        MouseEndpoint::ScreenshotPoint(target) => resolve_screenshot_point_endpoint(target, action),
     }
 }
 

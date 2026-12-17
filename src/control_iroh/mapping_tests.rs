@@ -192,7 +192,10 @@ async fn upnp_is_never_deleted_because_its_delete_has_no_owner_condition() {
 fn a_renewal_is_due_at_half_the_lease_not_every_tick() {
     // Asking every 5 s turned a two-hour lease into 720 requests an hour, which is
     // what gateways rate-limit. The cadence follows the grant instead.
-    assert_eq!(renew_after(Duration::from_secs(7200)), Some(Duration::from_secs(3600)));
+    assert_eq!(
+        renew_after(Duration::from_secs(7200)),
+        Some(Duration::from_secs(3600))
+    );
     assert_eq!(
         renew_after(Duration::from_secs(10 * 60)),
         Some(Duration::from_secs(5 * 60))

@@ -40,8 +40,8 @@ fn shell_builder_suppresses_powershell_progress_without_hiding_errors() {
 fn shell_builder_should_not_allocate_a_console() {
     // 被测对象是 builder 的建台标志, 不是 PowerShell 自己能不能起来 —— 见
     // run_powershell_probe 里对两种环境性失败的说明。
-    let output = run_powershell_probe(&console_probe::script())
-        .expect("应启动无控制台的 PowerShell probe");
+    let output =
+        run_powershell_probe(&console_probe::script()).expect("应启动无控制台的 PowerShell probe");
 
     console_probe::assert_no_console(
         output.status.code(),
@@ -78,7 +78,11 @@ fn console_probe_should_report_instrument_failure_not_console_allocation() {
     let message = outcome
         .downcast_ref::<String>()
         .cloned()
-        .or_else(|| outcome.downcast_ref::<&str>().map(|text| (*text).to_owned()))
+        .or_else(|| {
+            outcome
+                .downcast_ref::<&str>()
+                .map(|text| (*text).to_owned())
+        })
         .unwrap_or_default();
     assert!(
         message.starts_with("console 探针不可用"),

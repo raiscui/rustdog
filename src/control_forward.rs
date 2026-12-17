@@ -78,9 +78,10 @@ pub(crate) fn install_policy(policy: ForwardPolicy) {
 }
 
 pub(crate) fn policy() -> ForwardPolicy {
-    POLICY.get().cloned().unwrap_or_else(|| {
-        ForwardPolicy::from_config(&crate::config::ForwardConfig::default())
-    })
+    POLICY
+        .get()
+        .cloned()
+        .unwrap_or_else(|| ForwardPolicy::from_config(&crate::config::ForwardConfig::default()))
 }
 
 pub(crate) fn active_sessions() -> &'static std::sync::atomic::AtomicU64 {
@@ -135,10 +136,7 @@ impl ForwardEndpoint {
     pub(crate) fn parse(input: &str) -> io::Result<Self> {
         let trimmed = input.trim();
         if trimmed.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "端点不能为空",
-            ));
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "端点不能为空"));
         }
 
         // 端口简写 `9222` = `127.0.0.1:9222`

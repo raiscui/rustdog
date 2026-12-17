@@ -856,9 +856,7 @@ pub(crate) fn execute_script_with_timeout(
 ///
 /// 唯一调用方传的是 `ChildStdout` / `ChildStderr` (管道句柄), 两者都是
 /// `'static + Send` 的拥有型句柄, 所以这两条约束由 std 的管道类型兑现, 不外溢到调用方。
-fn spill_stream_to_vec<R: io::Read + Send + 'static>(
-    mut reader: R,
-) -> thread::JoinHandle<Vec<u8>> {
+fn spill_stream_to_vec<R: io::Read + Send + 'static>(mut reader: R) -> thread::JoinHandle<Vec<u8>> {
     thread::spawn(move || {
         let mut bytes = Vec::new();
         // 读失败 (管道被强杀打断) 时把已读部分带回去, 不让半个输出静默消失
@@ -2386,9 +2384,9 @@ pub(crate) fn execute_run(req: &RunRequest) -> io::Result<ActionExecutionResult>
     }
 
     let started_at = Instant::now();
-    let mut child = command.spawn().map_err(|e| {
-        io::Error::other(format!("启动 {} 失败: {e}", req.path))
-    })?;
+    let mut child = command
+        .spawn()
+        .map_err(|e| io::Error::other(format!("启动 {} 失败: {e}", req.path)))?;
 
     let wait = req.wait.unwrap_or(true);
     if !wait {

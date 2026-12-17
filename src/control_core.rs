@@ -236,37 +236,32 @@ pub fn execute_explicit_control_request<E: ControlActionExecutor>(
                 ),
             }
         }
-        ControlCommand::Cdp(cdp_request) => {
-            match crate::control_cdp::execute_cdp(&cdp_request) {
-                Ok(value) => ControlExecutionOutcome::from_response_line(
-                    render_structured_success_response(
-                        request.request_id,
-                        &serde_json::to_string(&value)
-                            .expect("cdp result should serialize"),
-                    ),
-                ),
-                Err(err) => cdp_denied_or_error_response(request.request_id, &err),
+        ControlCommand::Cdp(cdp_request) => match crate::control_cdp::execute_cdp(&cdp_request) {
+            Ok(value) => {
+                ControlExecutionOutcome::from_response_line(render_structured_success_response(
+                    request.request_id,
+                    &serde_json::to_string(&value).expect("cdp result should serialize"),
+                ))
             }
-        }
-        ControlCommand::CdpTargets(port) => {
-            match crate::control_cdp::execute_cdp_targets(*port) {
-                Ok(value) => ControlExecutionOutcome::from_response_line(
-                    render_structured_success_response(
-                        request.request_id,
-                        &serde_json::to_string(&value).expect("cdp targets should serialize"),
-                    ),
-                ),
-                Err(err) => cdp_denied_or_error_response(request.request_id, &err),
+            Err(err) => cdp_denied_or_error_response(request.request_id, &err),
+        },
+        ControlCommand::CdpTargets(port) => match crate::control_cdp::execute_cdp_targets(*port) {
+            Ok(value) => {
+                ControlExecutionOutcome::from_response_line(render_structured_success_response(
+                    request.request_id,
+                    &serde_json::to_string(&value).expect("cdp targets should serialize"),
+                ))
             }
-        }
+            Err(err) => cdp_denied_or_error_response(request.request_id, &err),
+        },
         ControlCommand::CdpEval(cdp_eval_request) => {
             match crate::control_cdp::execute_cdp_eval(&cdp_eval_request) {
-                Ok(value) => ControlExecutionOutcome::from_response_line(
-                    render_structured_success_response(
+                Ok(value) => {
+                    ControlExecutionOutcome::from_response_line(render_structured_success_response(
                         request.request_id,
                         &serde_json::to_string(&value).expect("cdp eval should serialize"),
-                    ),
-                ),
+                    ))
+                }
                 Err(err) => cdp_denied_or_error_response(request.request_id, &err),
             }
         }
@@ -532,10 +527,7 @@ fn file_transfer_outcome(
 ) -> ControlExecutionOutcome {
     match execute() {
         Ok(value) => ControlExecutionOutcome::from_response_line(
-            render_structured_success_response(
-                request_id,
-                &value.to_string(),
-            ),
+            render_structured_success_response(request_id, &value.to_string()),
         ),
         Err(err) => ControlExecutionOutcome::from_response_line(
             render_control_action_error_response(request_id, &err),
@@ -630,9 +622,10 @@ fn cdp_denied_or_error_response(
             &envelope.to_string(),
         ))
     } else {
-        ControlExecutionOutcome::from_response_line(
-            render_control_action_error_response(request_id, &io::Error::other(err.to_string())),
-        )
+        ControlExecutionOutcome::from_response_line(render_control_action_error_response(
+            request_id,
+            &io::Error::other(err.to_string()),
+        ))
     }
 }
 

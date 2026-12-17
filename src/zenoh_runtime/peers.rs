@@ -254,7 +254,10 @@ async fn query_endpoints(
                 }
             }
             Err(err) if active_probe && probe_failure.is_none() => {
-                probe_failure = Some(io::Error::new(err.kind(), format!("Zenoh {endpoint}: {err}")));
+                probe_failure = Some(io::Error::new(
+                    err.kind(),
+                    format!("Zenoh {endpoint}: {err}"),
+                ));
             }
             Err(err) => eprintln!("Zenoh {endpoint}: {err}"),
         }

@@ -494,8 +494,8 @@ fn parse_should_support_screenshot_include_ocr_field() {
     );
 
     // 字段重复必须显式报错, 与 include_ax 行为一致
-    let err = parse_control_line(r#"@screenshot:{include_ocr:true,include_ocr:false}"#)
-        .unwrap_err();
+    let err =
+        parse_control_line(r#"@screenshot:{include_ocr:true,include_ocr:false}"#).unwrap_err();
     assert!(err.to_string().contains("`include_ocr` 字段重复"));
 }
 

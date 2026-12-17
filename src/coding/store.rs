@@ -799,7 +799,9 @@ impl Store {
         };
         match &request {
             CodingRequest::SessionStatus { .. } => with_host_failure(state.session_json()),
-            CodingRequest::TaskStatus { task_id, .. } => with_host_failure(state.task_json(task_id)?),
+            CodingRequest::TaskStatus { task_id, .. } => {
+                with_host_failure(state.task_json(task_id)?)
+            }
             CodingRequest::InteractionList { .. } => Ok(state.interactions_json()),
             CodingRequest::TaskOutput {
                 task_id,

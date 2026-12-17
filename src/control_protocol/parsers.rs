@@ -54,9 +54,8 @@ pub(crate) fn parse_file_cancel_payload(input: &str) -> io::Result<String> {
             }
         }
     }
-    let transfer_id = transfer_id.ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidData, "@file-cancel 缺 transfer_id")
-    })?;
+    let transfer_id = transfer_id
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "@file-cancel 缺 transfer_id"))?;
     if transfer_id.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -967,8 +966,8 @@ mod tests {
     #[test]
     fn cmd_quoted_windows_path_should_be_rechecked_after_unescaping() {
         // 引号是 rdog 自己剥掉的, 剥完还是劈开的裸路径就必须在这里拦下。
-        let err = parse_cmd_payload(r#""C:\Program Files\Yino\uninstall.exe" --silent"#)
-            .unwrap_err();
+        let err =
+            parse_cmd_payload(r#""C:\Program Files\Yino\uninstall.exe" --silent"#).unwrap_err();
         assert!(err.to_string().contains("调用运算符"));
     }
 

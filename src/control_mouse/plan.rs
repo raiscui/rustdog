@@ -64,8 +64,12 @@ pub fn build_mouse_move_plan(request: &MouseMoveRequest) -> io::Result<MouseExec
 
     Ok(MouseExecutionPlan {
         steps: vec![MousePlanStep::Move { x, y, coordinate }],
-        report: base_report(MouseAction::Move, Some(request.coordinate_space), MOUSE_BACKEND_NAME)
-            .with_point_fields(report_x, report_y, report_dx, report_dy),
+        report: base_report(
+            MouseAction::Move,
+            Some(request.coordinate_space),
+            MOUSE_BACKEND_NAME,
+        )
+        .with_point_fields(report_x, report_y, report_dx, report_dy),
     })
 }
 
@@ -140,8 +144,12 @@ pub fn build_click_plan(request: &ClickRequest) -> io::Result<MouseExecutionPlan
 
     Ok(MouseExecutionPlan {
         steps,
-        report: base_report(MouseAction::Click, Some(request.coordinate_space), MOUSE_BACKEND_NAME)
-            .with_click_fields(request, point),
+        report: base_report(
+            MouseAction::Click,
+            Some(request.coordinate_space),
+            MOUSE_BACKEND_NAME,
+        )
+        .with_click_fields(request, point),
     })
 }
 
@@ -192,8 +200,12 @@ pub fn build_drag_plan(request: &DragRequest) -> io::Result<MouseExecutionPlan> 
 
     Ok(MouseExecutionPlan {
         steps,
-        report: base_report(MouseAction::Drag, Some(request.coordinate_space), MOUSE_BACKEND_NAME)
-            .with_drag_fields(request, from, to),
+        report: base_report(
+            MouseAction::Drag,
+            Some(request.coordinate_space),
+            MOUSE_BACKEND_NAME,
+        )
+        .with_drag_fields(request, from, to),
     })
 }
 
@@ -357,10 +369,7 @@ mod tests {
     #[test]
     fn mouse_receipt_reports_the_backend_that_actually_runs() {
         let plans = [
-            (
-                "click",
-                build_click_plan(&click_request()).unwrap(),
-            ),
+            ("click", build_click_plan(&click_request()).unwrap()),
             (
                 "move",
                 build_mouse_move_plan(&MouseMoveRequest {

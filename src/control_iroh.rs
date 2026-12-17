@@ -193,7 +193,6 @@ const ADDRESS_REFRESH: Duration = Duration::from_secs(60);
 /// stays ours until it expires either way.
 const UNANSWERED_LIMIT: u8 = 3;
 
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RendezvousConfig {
@@ -364,11 +363,14 @@ impl DaemonConfig {
         match self.bind {
             Some(DaemonBind::Mode(BindMode::Auto)) => {
                 if !self.routable || self.gateway_port_mapping {
-                    return Err("iroh bind:auto requires routable mode without gateway_port_mapping"
-                        .into());
+                    return Err(
+                        "iroh bind:auto requires routable mode without gateway_port_mapping".into(),
+                    );
                 }
                 if matches!(self.relay.url.host(), Some(url::Host::Ipv6(_))) {
-                    return Err("iroh bind:auto requires an IPv4 route to the configured relay".into());
+                    return Err(
+                        "iroh bind:auto requires an IPv4 route to the configured relay".into(),
+                    );
                 }
                 Ok(None)
             }
@@ -426,7 +428,9 @@ impl ClientConfig {
         let direct_budget = self.direct_connect_budget()?;
         let path = self.path()?;
         if self.probe_direct_via_relay && (!self.routable || path != Route::Direct) {
-            return Err("iroh probe_direct_via_relay requires routable mode and path=direct".into());
+            return Err(
+                "iroh probe_direct_via_relay requires routable mode and path=direct".into(),
+            );
         }
         Ok(direct_budget)
     }
@@ -466,7 +470,9 @@ enum DirectoryRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         generation: Option<u64>,
     },
-    Lookup { name: String },
+    Lookup {
+        name: String,
+    },
     List,
 }
 
@@ -712,8 +718,7 @@ const DEFAULT_LANE_PATH_CAPABILITY: PathCapability = PathCapability::PATH_AWARE_
 /// 刻意**不是** `PATH_AWARE_PINNED`: `conn.paths()` 是事后快照, 它禁不了 QUIC 的路径迁移,
 /// 也看不见排队/重传里改走 relay 的字节 (§3.5 的两条 pin 义务)。把逐 chunk 检查登记成 pin,
 /// 就是拿"每个边界上都直连"去顶替"边界之间不会改路"。真做传输层 pin 另开票。
-const ADMITTED_LANE_PATH_CAPABILITY: PathCapability =
-    PathCapability::PATH_AWARE_CHECKED_PER_CHUNK;
+const ADMITTED_LANE_PATH_CAPABILITY: PathCapability = PathCapability::PATH_AWARE_CHECKED_PER_CHUNK;
 
 /// 默认 lane 拒绝 bulk 的码: 查自己声明的能力, 不手写字符串。
 fn default_lane_bulk_refusal() -> &'static str {
@@ -1118,9 +1123,7 @@ impl PathSampler<'_> {
     /// 快照与 JSON —— 中间任何一层把它当 0 处理, `relay_bytes_zero` 就会在"没接仪表"时成立。
     fn relay_read(&self) -> Option<RelayReading> {
         match self {
-            Self::Lane { conn, ledger, .. } => {
-                RelayReading::read(&conn.paths(), *ledger)
-            }
+            Self::Lane { conn, ledger, .. } => RelayReading::read(&conn.paths(), *ledger),
             #[cfg(test)]
             Self::Script { relay, .. } => {
                 let mut readings = relay.lock().expect("relay readings poisoned");
@@ -1503,7 +1506,9 @@ fn decoded_base64_len(encoded: &str) -> u64 {
         .rev()
         .take_while(|byte| **byte == b'=')
         .count() as u64;
-    (encoded.len() as u64 / 4).saturating_mul(3).saturating_sub(padding)
+    (encoded.len() as u64 / 4)
+        .saturating_mul(3)
+        .saturating_sub(padding)
 }
 
 /// 响应里的载荷对象: 带 id 的信封取 `value`, 错误信与裸对象取它自己。
@@ -1650,7 +1655,10 @@ fn serve_bulk_request(
                     let data = serde_json::from_str::<serde_json::Value>(payload)
                         .ok()
                         .and_then(|value| {
-                            value.get("data").and_then(serde_json::Value::as_str).map(str::to_owned)
+                            value
+                                .get("data")
+                                .and_then(serde_json::Value::as_str)
+                                .map(str::to_owned)
                         });
                     if let Some(data) = data {
                         evidence.note_confirmed(id, decoded_base64_len(&data), data.len() as u64);
@@ -2112,14 +2120,12 @@ impl Registry {
                 self.leases.insert(name, (addr, Instant::now() + LEASE));
                 DirectoryReply::Registered
             }
-            DirectoryRequest::Lookup { name } => {
-                match self.leases.get(&name) {
-                    Some((addr, expires)) if *expires > Instant::now() => {
-                        DirectoryReply::Found { addr: addr.clone() }
-                    }
-                    _ => reject("iroh_target_not_registered"),
+            DirectoryRequest::Lookup { name } => match self.leases.get(&name) {
+                Some((addr, expires)) if *expires > Instant::now() => {
+                    DirectoryReply::Found { addr: addr.clone() }
                 }
-            }
+                _ => reject("iroh_target_not_registered"),
+            },
             DirectoryRequest::List => {
                 let now = Instant::now();
                 let mut entries: Vec<_> = self
@@ -2256,11 +2262,11 @@ pub(crate) fn run_rendezvous(path: &Path) -> Result<()> {
     })
 }
 
+use mapping as lease_driver;
 /// The socket and gateway one lease belongs to. A lease is only valid for the
 /// link that asked for it: the same external port published for a different
 /// gateway or a different listening socket is a different promise.
 pub(crate) use mapping::{renew_after, Lease, Link, ReleaseFact};
-use mapping as lease_driver;
 
 struct ReceiverMapping {
     /// The link as the machine is right now, re-read on every tick.
@@ -2324,8 +2330,7 @@ impl ReceiverMapping {
         Some(Link {
             source: local,
             gateway,
-            local_port: self
-                .port(),
+            local_port: self.port(),
         })
     }
 
@@ -2364,7 +2369,9 @@ impl ReceiverMapping {
             self.link = observed;
             self.publish = false;
             if let Some(held) = self.lease.take() {
-                let fact = lease_driver::release(&held).await.unwrap_or(ReleaseFact::ExpiryBound);
+                let fact = lease_driver::release(&held)
+                    .await
+                    .unwrap_or(ReleaseFact::ExpiryBound);
                 return Some(fact);
             }
         }
@@ -2456,7 +2463,11 @@ impl ReceiverMapping {
     /// Give the lease back and report only what the driver can show.
     async fn release(&mut self) -> Option<ReleaseFact> {
         let held = self.lease.take()?;
-        Some(lease_driver::release(&held).await.unwrap_or(ReleaseFact::ExpiryBound))
+        Some(
+            lease_driver::release(&held)
+                .await
+                .unwrap_or(ReleaseFact::ExpiryBound),
+        )
     }
 }
 
@@ -2574,7 +2585,9 @@ async fn renew_registration(
         if mapped != published {
             log::info!(
                 "iroh receiver mapping candidate={}",
-                mapped.map(|addr| addr.to_string()).unwrap_or_else(|| "-".into())
+                mapped
+                    .map(|addr| addr.to_string())
+                    .unwrap_or_else(|| "-".into())
             );
             published = mapped;
         }
@@ -3784,7 +3797,9 @@ fn serve_lane(
         log::debug!(
             "iroh lane line bytes={} verb={}",
             line.len(),
-            line.split_once(':').map(|(verb, _)| verb).unwrap_or(line.as_str())
+            line.split_once(':')
+                .map(|(verb, _)| verb)
+                .unwrap_or(line.as_str())
         );
         if line.starts_with('{') {
             match serde_json::from_str::<Handshake>(&line) {
@@ -4585,10 +4600,16 @@ async fn dial_direct_probe_reverse<E: std::fmt::Display>(
 ) -> Option<Connection> {
     let peer = forward.remote_id();
     let lane = forward.stable_id();
-    log::info!("iroh direct probe reverse dial peer={peer} lane={lane} at_ms={}", utc_ms());
+    log::info!(
+        "iroh direct probe reverse dial peer={peer} lane={lane} at_ms={}",
+        utc_ms()
+    );
     match timeout(budget, dial).await {
         Ok(Ok(conn)) => {
-            log::info!("iroh direct probe reverse connected peer={peer} lane={lane} at_ms={}", utc_ms());
+            log::info!(
+                "iroh direct probe reverse connected peer={peer} lane={lane} at_ms={}",
+                utc_ms()
+            );
             Some(conn)
         }
         Ok(Err(err)) => {
@@ -4596,7 +4617,9 @@ async fn dial_direct_probe_reverse<E: std::fmt::Display>(
             None
         }
         Err(_) => {
-            log::info!("iroh direct probe reverse unavailable peer={peer} lane={lane}: deadline elapsed");
+            log::info!(
+                "iroh direct probe reverse unavailable peer={peer} lane={lane}: deadline elapsed"
+            );
             None
         }
     }
@@ -4604,7 +4627,10 @@ async fn dial_direct_probe_reverse<E: std::fmt::Display>(
 
 async fn accept_direct_probe_reverse(data: &Endpoint, peer: EndpointId) -> Result<Connection> {
     loop {
-        let incoming = data.accept().await.ok_or("iroh direct probe endpoint closed")?;
+        let incoming = data
+            .accept()
+            .await
+            .ok_or("iroh direct probe endpoint closed")?;
         let Ok(Ok(conn)) = timeout(IO, incoming).await else {
             continue;
         };
@@ -5534,14 +5560,7 @@ async fn query_directory(
         .transpose()?;
     let directory =
         directory_endpoint(key.clone(), Some(bind), dial.relay.as_ref(), cfg.routable).await?;
-    let reply = directory_call(
-        &directory,
-        dial,
-        request,
-        cfg.routable,
-        DIRECTORY_CONNECT,
-    )
-    .await;
+    let reply = directory_call(&directory, dial, request, cfg.routable, DIRECTORY_CONNECT).await;
     directory.close().await;
     reply
 }

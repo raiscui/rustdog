@@ -390,7 +390,8 @@ impl BulkPathSnapshot {
                 Some(number) => number.as_u64().map(Some).ok_or(BULK_PATH_SCHEMA_MISMATCH),
             }
         };
-        let path_class = match text("path_class")?.as_str() {            "direct" => PathClass::Direct,
+        let path_class = match text("path_class")?.as_str() {
+            "direct" => PathClass::Direct,
             "relay" => PathClass::Relay,
             "unknown" => PathClass::Unknown,
             "not_applicable" => PathClass::NotApplicable,
@@ -581,14 +582,20 @@ pub(crate) fn join_inputs(values: &[Value]) -> Vec<JoinReport> {
     for value in values {
         match BulkPathSnapshot::from_json(value) {
             Ok(snapshot) => {
-                let bucket = match buckets.iter_mut().find(|(id, _)| *id == snapshot.transfer_id) {
+                let bucket = match buckets
+                    .iter_mut()
+                    .find(|(id, _)| *id == snapshot.transfer_id)
+                {
                     Some((_, bucket)) => bucket,
                     None => {
                         buckets.push((snapshot.transfer_id.clone(), Vec::new()));
                         &mut buckets.last_mut().expect("just pushed").1
                     }
                 };
-                match bucket.iter_mut().find(|(attempt, _)| *attempt == snapshot.attempt_id) {
+                match bucket
+                    .iter_mut()
+                    .find(|(attempt, _)| *attempt == snapshot.attempt_id)
+                {
                     Some((_, halves)) => halves.push(snapshot),
                     None => bucket.push((snapshot.attempt_id.clone(), vec![snapshot])),
                 }
@@ -611,8 +618,7 @@ pub(crate) fn join_inputs(values: &[Value]) -> Vec<JoinReport> {
     for (transfer_id, attempts) in buckets {
         // 一次尝试被交成了两个 `attempt_id` 各一半: 这不是"缺一端", 是"两端对不上号"。
         if let Some((client, daemon)) = split_attempt(&attempts) {
-            let mut report =
-                JoinReport::unknown(Some(transfer_id), BULK_PATH_ATTEMPT_MISMATCH);
+            let mut report = JoinReport::unknown(Some(transfer_id), BULK_PATH_ATTEMPT_MISMATCH);
             report.client = Some(HalfReport::of(&client));
             report.daemon = Some(HalfReport::of(&daemon));
             reports.push(report);
@@ -665,8 +671,7 @@ fn join_group(transfer_id: String, halves: Vec<BulkPathSnapshot>) -> JoinReport 
             // 照实列出两半 (与 missing / attempt_mismatch 一致): 它们确实存在, 只是配不成对。
             // 丢成 `null` 会让"为什么没配上"在证据里没有着落。
             let existing = slot.as_ref().expect("just checked");
-            let mut report =
-                JoinReport::unknown(Some(transfer_id), BULK_PATH_ENDPOINT_DUPLICATED);
+            let mut report = JoinReport::unknown(Some(transfer_id), BULK_PATH_ENDPOINT_DUPLICATED);
             match existing.endpoint.as_str() {
                 "client" => {
                     report.client = Some(HalfReport::of(existing));
@@ -706,8 +711,8 @@ fn join_group(transfer_id: String, halves: Vec<BulkPathSnapshot>) -> JoinReport 
         (Some(_), Some(_)) => Some(BULK_PATH_BUILD_MISMATCH.to_owned()),
         _ => Some(BULK_PATH_BUILD_UNVERIFIED.to_owned()),
     };
-    let suspect = client.concurrency_suspected == Some(true)
-        || daemon.concurrency_suspected == Some(true);
+    let suspect =
+        client.concurrency_suspected == Some(true) || daemon.concurrency_suspected == Some(true);
     let (relay_bytes_zero, reason) = if let Some(build_reason) = build_reason {
         (None, Some(build_reason))
     } else if suspect {
@@ -716,7 +721,8 @@ fn join_group(transfer_id: String, halves: Vec<BulkPathSnapshot>) -> JoinReport 
     } else if client.relay_bytes_zero_own_half() && daemon.relay_bytes_zero_own_half() {
         // §4.3 的判定式, 逐字: 两端各自的 `relay_bytes_zero_own_half()` 都为真。
         (Some(true), None)
-    } else if client.verdict() == "relay_bytes_nonzero" || daemon.verdict() == "relay_bytes_nonzero" {
+    } else if client.verdict() == "relay_bytes_nonzero" || daemon.verdict() == "relay_bytes_nonzero"
+    {
         // 只有"真的量到非零"才是 `false`。其余一律没结论 —— 见 `JoinReport` 的三态表。
         (Some(false), None)
     } else {
@@ -738,8 +744,8 @@ fn join_group(transfer_id: String, halves: Vec<BulkPathSnapshot>) -> JoinReport 
 /// 空串、`unknown`、别的字符串都不算 —— 它们不能证明同源, 也不能证明不同源。
 fn build_id(build: &str) -> Option<&str> {
     let trimmed = build.trim();
-    let plausible = (7..=40).contains(&trimmed.len())
-        && trimmed.bytes().all(|byte| byte.is_ascii_hexdigit());
+    let plausible =
+        (7..=40).contains(&trimmed.len()) && trimmed.bytes().all(|byte| byte.is_ascii_hexdigit());
     plausible.then_some(trimmed)
 }
 
@@ -796,7 +802,10 @@ pub(crate) fn run_join(inputs: &[std::path::PathBuf]) -> Result<i32, String> {
 /// 退出码只回答前一半 —— `relay_bytes_zero: false` 同样是一次"得到了结论", 也照样退 0。所以
 /// 摘要必须**逐组**把三态值写出来: 少了这一行, `exit 0` 会被读成"通过"。
 fn summary_line(report: &JoinReport) -> String {
-    let transfer = report.transfer_id.as_deref().unwrap_or("<unknown-transfer>");
+    let transfer = report
+        .transfer_id
+        .as_deref()
+        .unwrap_or("<unknown-transfer>");
     let attempt = report.attempt_id.as_deref().unwrap_or("-");
     let reason = report.reason.as_deref().unwrap_or("-");
     let (zero, conclusion) = match report.relay_bytes_zero {
@@ -945,7 +954,10 @@ mod tests {
 
     #[test]
     fn relay_bytes_zero_requires_direct_and_both_counters_flat() {
-        let mut direct = snapshot(PathCapability::PATH_AWARE_CHECKED_PER_CHUNK, PathClass::Direct);
+        let mut direct = snapshot(
+            PathCapability::PATH_AWARE_CHECKED_PER_CHUNK,
+            PathClass::Direct,
+        );
         assert_eq!(direct.verdict(), "relay_bytes_zero");
 
         direct.relay_tx_after = Some(1);
@@ -957,11 +969,17 @@ mod tests {
         direct.relay_rx_after = Some(0);
 
         // 路径不是 direct 时, 计数器再干净也不构成结论
-        let relay = snapshot(PathCapability::PATH_AWARE_CHECKED_PER_CHUNK, PathClass::Relay);
+        let relay = snapshot(
+            PathCapability::PATH_AWARE_CHECKED_PER_CHUNK,
+            PathClass::Relay,
+        );
         assert_eq!(relay.verdict(), "relay_bytes_nonzero");
 
         let aborted = {
-            let mut value = snapshot(PathCapability::PATH_AWARE_CHECKED_PER_CHUNK, PathClass::Direct);
+            let mut value = snapshot(
+                PathCapability::PATH_AWARE_CHECKED_PER_CHUNK,
+                PathClass::Direct,
+            );
             value.aborted = true;
             value
         };
@@ -972,7 +990,10 @@ mod tests {
     fn unsampled_counters_never_read_as_zero() {
         // 计数器没接上时 relay_tx/rx 也是 0, 与"一字节没走 relay"数值上完全一样。
         // 这一格与"永远为假"的判定式一起, 保证那种零只能读成"不知道"。
-        let mut value = snapshot(PathCapability::PATH_AWARE_CHECKED_PER_CHUNK, PathClass::Direct);
+        let mut value = snapshot(
+            PathCapability::PATH_AWARE_CHECKED_PER_CHUNK,
+            PathClass::Direct,
+        );
         // 只有一端有计数 = 未采样: 类型上就是 None, 不是 0。
         value.relay_tx_after = None;
         assert_eq!(value.verdict(), "relay_sample_unavailable");
@@ -990,7 +1011,10 @@ mod tests {
         // relay path 关闭后又以同一 RelayUrl 重建: 新 path 计数从 0 起, 于是 after < before。
         // `saturating_sub` 会把 1000 → 100 算成一个漂亮的 0, verdict 就成了"测得零" —— 那是
         // 把矛盾藏起来。倒退 = 这份读数作废。
-        let mut value = snapshot(PathCapability::PATH_AWARE_CHECKED_PER_CHUNK, PathClass::Direct);
+        let mut value = snapshot(
+            PathCapability::PATH_AWARE_CHECKED_PER_CHUNK,
+            PathClass::Direct,
+        );
         value.relay_tx_before = Some(1000);
         value.relay_tx_after = Some(100);
         assert_eq!(value.relay_tx_delta(), None);
@@ -1008,7 +1032,10 @@ mod tests {
     fn a_transfer_that_moved_nothing_is_not_evidence() {
         // 一次"续传时半成品已经完整"的尝试一个字节都不用发 —— 它的 relay 计数当然是零, 而这
         // 与"bulk 没走 relay"在数值上完全一样。这条不依赖任何失败路径, 是最纯的空真。
-        let mut value = snapshot(PathCapability::PATH_AWARE_CHECKED_PER_CHUNK, PathClass::Direct);
+        let mut value = snapshot(
+            PathCapability::PATH_AWARE_CHECKED_PER_CHUNK,
+            PathClass::Direct,
+        );
         value.chunks = 0;
         value.bulk_bytes = 0;
         value.wire_bytes = 0;
@@ -1025,21 +1052,33 @@ mod tests {
     #[test]
     fn positive_control_uses_a_strict_inequality() {
         // 全零的探针不许通过 —— 那正是"计数器根本没接上"的读数。
-        let broken = snapshot(PathCapability::PATH_AWARE_CHECKED_PER_CHUNK, PathClass::Relay);
+        let broken = snapshot(
+            PathCapability::PATH_AWARE_CHECKED_PER_CHUNK,
+            PathClass::Relay,
+        );
         assert!(!BulkPathSnapshot::positive_control_holds(&broken));
 
-        let mut healthy = snapshot(PathCapability::PATH_AWARE_CHECKED_PER_CHUNK, PathClass::Relay);
+        let mut healthy = snapshot(
+            PathCapability::PATH_AWARE_CHECKED_PER_CHUNK,
+            PathClass::Relay,
+        );
         healthy.relay_tx_after = Some(42);
         assert!(BulkPathSnapshot::positive_control_holds(&healthy));
 
-        let mut healthy_rx = snapshot(PathCapability::PATH_AWARE_CHECKED_PER_CHUNK, PathClass::Relay);
+        let mut healthy_rx = snapshot(
+            PathCapability::PATH_AWARE_CHECKED_PER_CHUNK,
+            PathClass::Relay,
+        );
         healthy_rx.relay_rx_after = Some(7);
         assert!(BulkPathSnapshot::positive_control_holds(&healthy_rx));
     }
 
     /// 一份可以改成"另外一端"的快照: 客户端与 daemon 的差别只有 `endpoint` 与计数。
     fn half(endpoint: &str, relay_tx_after: Option<u64>) -> Value {
-        let mut value = snapshot(PathCapability::PATH_AWARE_CHECKED_PER_CHUNK, PathClass::Direct);
+        let mut value = snapshot(
+            PathCapability::PATH_AWARE_CHECKED_PER_CHUNK,
+            PathClass::Direct,
+        );
         value.endpoint = endpoint.to_owned();
         value.relay_tx_after = relay_tx_after;
         value.to_json()
@@ -1047,11 +1086,14 @@ mod tests {
 
     #[test]
     fn snapshot_json_round_trips_through_from_json() {
-        let mut original = snapshot(PathCapability::PATH_AWARE_CHECKED_PER_CHUNK, PathClass::Direct);
+        let mut original = snapshot(
+            PathCapability::PATH_AWARE_CHECKED_PER_CHUNK,
+            PathClass::Direct,
+        );
         original.direct_addr = Some("10.0.0.2:4242".into());
         original.endpoint = "daemon".to_owned();
-        let read_back = BulkPathSnapshot::from_json(&original.to_json())
-            .expect("自己写出去的快照必须能读回来");
+        let read_back =
+            BulkPathSnapshot::from_json(&original.to_json()).expect("自己写出去的快照必须能读回来");
         assert_eq!(read_back.verdict(), original.verdict());
         assert_eq!(read_back.endpoint, "daemon");
         assert_eq!(read_back.direct_addr.as_deref(), Some("10.0.0.2:4242"));
@@ -1190,7 +1232,10 @@ mod tests {
     fn two_empty_halves_are_a_pair_without_a_conclusion() {
         // 两端都是空传输: 传输本身成功 (由正常回执表达), 但路径结论被扣掉 —— `null`, 不是 `false`。
         let empty = |endpoint: &str| {
-            let mut value = snapshot(PathCapability::PATH_AWARE_CHECKED_PER_CHUNK, PathClass::Direct);
+            let mut value = snapshot(
+                PathCapability::PATH_AWARE_CHECKED_PER_CHUNK,
+                PathClass::Direct,
+            );
             value.endpoint = endpoint.to_owned();
             value.chunks = 0;
             value.bulk_bytes = 0;
@@ -1206,12 +1251,23 @@ mod tests {
             Some("bulk_path_inconclusive_no_bulk_bytes")
         );
         // 两端的 verdict 相同, 原因码里就不重复列两次。
-        assert_eq!(report.reason.as_deref().expect("reason").matches('+').count(), 0);
+        assert_eq!(
+            report
+                .reason
+                .as_deref()
+                .expect("reason")
+                .matches('+')
+                .count(),
+            0
+        );
     }
 
     #[test]
     fn an_aborted_half_makes_the_join_inconclusive_not_negative() {
-        let mut aborted = snapshot(PathCapability::PATH_AWARE_CHECKED_PER_CHUNK, PathClass::Direct);
+        let mut aborted = snapshot(
+            PathCapability::PATH_AWARE_CHECKED_PER_CHUNK,
+            PathClass::Direct,
+        );
         aborted.endpoint = "daemon".to_owned();
         aborted.aborted = true;
         let reports = join_inputs(&[half("client", Some(0)), aborted.to_json()]);
@@ -1227,12 +1283,18 @@ mod tests {
     #[test]
     fn two_different_inconclusive_verdicts_are_both_named() {
         // 客户端那半没搬字节, daemon 那半没采到计数: 两个原因都要出现在码里, 别只报一个。
-        let mut client = snapshot(PathCapability::PATH_AWARE_CHECKED_PER_CHUNK, PathClass::Direct);
+        let mut client = snapshot(
+            PathCapability::PATH_AWARE_CHECKED_PER_CHUNK,
+            PathClass::Direct,
+        );
         client.chunks = 0;
         client.bulk_bytes = 0;
         client.wire_bytes = 0;
         let daemon = {
-            let mut value = snapshot(PathCapability::PATH_AWARE_CHECKED_PER_CHUNK, PathClass::Direct);
+            let mut value = snapshot(
+                PathCapability::PATH_AWARE_CHECKED_PER_CHUNK,
+                PathClass::Direct,
+            );
             value.endpoint = "daemon".to_owned();
             value.relay_tx_after = None;
             value
@@ -1263,12 +1325,19 @@ mod tests {
         broken["schema"] = json!("rdog.bulk-path.v0");
         broken["transfer_id"] = json!("transfer");
 
-        let reports = join_inputs(&[half("client", Some(0)), half("daemon", Some(0)), other, broken]);
+        let reports = join_inputs(&[
+            half("client", Some(0)),
+            half("daemon", Some(0)),
+            other,
+            broken,
+        ]);
         // 两条分组各一条, 坏文件单独立一条 —— 它不能把 "transfer" 那组的配对结果改坏。
         assert_eq!(reports.len(), 3);
         let joined = reports
             .iter()
-            .find(|report| report.transfer_id.as_deref() == Some("transfer") && report.status == "joined")
+            .find(|report| {
+                report.transfer_id.as_deref() == Some("transfer") && report.status == "joined"
+            })
             .expect("正常的那一组必须组成结论");
         assert_eq!(joined.relay_bytes_zero, Some(true));
         let unknown = reports
@@ -1324,7 +1393,10 @@ mod tests {
             })
             .collect::<Vec<_>>();
         attempts.sort();
-        assert_eq!(attempts, vec!["attempt-1".to_owned(), "attempt-2".to_owned()]);
+        assert_eq!(
+            attempts,
+            vec!["attempt-1".to_owned(), "attempt-2".to_owned()]
+        );
     }
 
     #[test]
@@ -1418,7 +1490,10 @@ mod tests {
 
     #[test]
     fn snapshot_json_carries_the_schema_and_both_byte_units() {
-        let mut value = snapshot(PathCapability::PATH_AWARE_CHECKED_PER_CHUNK, PathClass::Direct);
+        let mut value = snapshot(
+            PathCapability::PATH_AWARE_CHECKED_PER_CHUNK,
+            PathClass::Direct,
+        );
         value.direct_addr = Some("10.0.0.2:4242".into());
         let json = value.to_json();
         assert_eq!(json["schema"], "rdog.bulk-path.v1");

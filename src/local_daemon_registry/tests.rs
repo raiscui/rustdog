@@ -1,9 +1,4 @@
-use std::{
-    fs::OpenOptions,
-    io,
-    path::PathBuf,
-    time::Duration,
-};
+use std::{fs::OpenOptions, io, path::PathBuf, time::Duration};
 
 use super::{
     find_local_daemon, find_local_daemon_by_port, loopback_zenoh_endpoints, register_local_daemon,
@@ -99,7 +94,10 @@ fn multiple_registered_daemons_should_report_ambiguity_instead_of_picking_one() 
     let err = find_local_daemon(None).expect_err("two daemons must be ambiguous");
     assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
     let message = err.to_string();
-    assert!(message.contains("a.lab") && message.contains("b.lab"), "{message}");
+    assert!(
+        message.contains("a.lab") && message.contains("b.lab"),
+        "{message}"
+    );
 
     let filtered = find_local_daemon(Some("lab")).expect_err("namespace alone is still ambiguous");
     assert_eq!(filtered.kind(), io::ErrorKind::AlreadyExists);

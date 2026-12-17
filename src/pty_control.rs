@@ -354,7 +354,10 @@ fn escalate_pty_group_kill(session_id: Option<String>, pid: u32) {
         while Instant::now() < deadline {
             // A session that left the registry early needs no further waiting; a
             // caller without one waits the whole grace period.
-            if session_id.as_deref().is_some_and(|id| !pty_session_registered(id)) {
+            if session_id
+                .as_deref()
+                .is_some_and(|id| !pty_session_registered(id))
+            {
                 break;
             }
             thread::sleep(Duration::from_millis(25));

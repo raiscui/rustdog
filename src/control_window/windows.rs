@@ -886,14 +886,8 @@ pub(super) fn resize(request: &WindowResizeRequest) -> io::Result<WindowActionRe
     // `WindowResizeRequest` 契约里没有 `allow_ambiguous` / `select`
     // (歧义消解只属于 activate/close 两个字), 所以 resize 的目标解析
     // 恒为 fail closed 的唯一匹配 —— 与 macOS 侧同一条约束。
-    let (window, snapshot_id, observed_at_unix_ms) = resolve_single_window(
-        &find_response,
-        &request.target,
-        false,
-        None,
-        None,
-        "resize",
-    )?;
+    let (window, snapshot_id, observed_at_unix_ms) =
+        resolve_single_window(&find_response, &request.target, false, None, None, "resize")?;
 
     let mut report = WindowActionReport::unsupported("resize", "windows");
     report.window_id = Some(window_id(&window));

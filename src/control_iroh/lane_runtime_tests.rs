@@ -68,7 +68,10 @@ async fn read_line(recv: &mut RecvStream) -> Result<String> {
             }
         }
     }
-    let end = buffer.iter().position(|byte| *byte == b'\n').unwrap_or(buffer.len());
+    let end = buffer
+        .iter()
+        .position(|byte| *byte == b'\n')
+        .unwrap_or(buffer.len());
     Ok(String::from_utf8_lossy(&buffer[..end]).into_owned())
 }
 
@@ -127,9 +130,14 @@ fn a_ping_over_the_real_line_transport_survives_the_single_runtime() {
     let rt = runtime().expect("runtime");
     let server_key = SecretKey::generate();
     let (server, addr) = rt.block_on(async {
-        let server = endpoint(server_key, Some("127.0.0.1:0".parse().unwrap()), TEST_ALPN, None)
-            .await
-            .expect("fixture endpoint");
+        let server = endpoint(
+            server_key,
+            Some("127.0.0.1:0".parse().unwrap()),
+            TEST_ALPN,
+            None,
+        )
+        .await
+        .expect("fixture endpoint");
         let addr = server.addr();
         (server, addr)
     });
@@ -170,9 +178,14 @@ fn a_bulk_sized_chunk_line_is_read_and_answered() {
     let rt = runtime().expect("runtime");
     let server_key = SecretKey::generate();
     let (server, addr) = rt.block_on(async {
-        let server = endpoint(server_key, Some("127.0.0.1:0".parse().unwrap()), TEST_ALPN, None)
-            .await
-            .expect("fixture endpoint");
+        let server = endpoint(
+            server_key,
+            Some("127.0.0.1:0".parse().unwrap()),
+            TEST_ALPN,
+            None,
+        )
+        .await
+        .expect("fixture endpoint");
         let addr = server.addr();
         (server, addr)
     });
@@ -219,9 +232,14 @@ fn a_read_timeout_on_a_live_connection_maps_to_the_ack_unanswered_code() {
     let rt = runtime().expect("runtime");
     let server_key = SecretKey::generate();
     let (server, addr) = rt.block_on(async {
-        let server = endpoint(server_key, Some("127.0.0.1:0".parse().unwrap()), TEST_ALPN, None)
-            .await
-            .expect("fixture endpoint");
+        let server = endpoint(
+            server_key,
+            Some("127.0.0.1:0".parse().unwrap()),
+            TEST_ALPN,
+            None,
+        )
+        .await
+        .expect("fixture endpoint");
         let addr = server.addr();
         (server, addr)
     });
@@ -426,9 +444,14 @@ fn a_download_runs_over_the_real_line_transport() {
     let rt = runtime().expect("runtime");
     let server_key = SecretKey::generate();
     let (server, addr) = rt.block_on(async {
-        let server = endpoint(server_key, Some("127.0.0.1:0".parse().unwrap()), TEST_ALPN, None)
-            .await
-            .expect("fixture endpoint");
+        let server = endpoint(
+            server_key,
+            Some("127.0.0.1:0".parse().unwrap()),
+            TEST_ALPN,
+            None,
+        )
+        .await
+        .expect("fixture endpoint");
         let addr = server.addr();
         (server, addr)
     });
@@ -508,7 +531,12 @@ fn a_download_runs_over_the_real_line_transport() {
             crate::bulk_path::PathCapability::PATH_AWARE_CHECKED_PER_CHUNK,
             target_for_lane.with_file_name("bulk-path.json").into(),
         );
-        run_get(&exchange_peer, &mut recorder, "/remote/file.bin", &target_for_lane)
+        run_get(
+            &exchange_peer,
+            &mut recorder,
+            "/remote/file.bin",
+            &target_for_lane,
+        )
     })
     .map_err(|err| err.to_string())
     .expect("the lane ran")
@@ -556,7 +584,9 @@ fn serve_real_daemon_lane(
                 ledger: Some(&ledger),
             };
             let mut gate = BulkPathGate::new(ADMITTED_LANE_PATH_CAPABILITY);
-            serve_admitted(transport, peer, "loopback", admission, &sampler, &mut gate, None)
+            serve_admitted(
+                transport, peer, "loopback", admission, &sampler, &mut gate, None,
+            )
         })
         .await;
     })
@@ -572,12 +602,8 @@ fn loopback_admission(dir: &Path, target: EndpointId) -> Arc<Mutex<admission::Ad
         allow: std::collections::BTreeSet::from([client]),
         ..admission::Policy::default()
     };
-    std::fs::write(&policy, serde_json::to_vec(&body).expect("policy json"))
-        .expect("policy file");
-    Arc::new(Mutex::new(admission::Admission::new(
-        policy,
-        target,
-    )))
+    std::fs::write(&policy, serde_json::to_vec(&body).expect("policy json")).expect("policy file");
+    Arc::new(Mutex::new(admission::Admission::new(policy, target)))
 }
 
 #[test]
@@ -599,9 +625,14 @@ fn a_lane_aborted_mid_upload_still_resumes_on_the_next_attempt() {
     let rt = runtime().expect("runtime");
     let server_key = SecretKey::generate();
     let (server, addr) = rt.block_on(async {
-        let server = endpoint(server_key.clone(), Some("127.0.0.1:0".parse().unwrap()), TEST_ALPN, None)
-            .await
-            .expect("fixture endpoint");
+        let server = endpoint(
+            server_key.clone(),
+            Some("127.0.0.1:0".parse().unwrap()),
+            TEST_ALPN,
+            None,
+        )
+        .await
+        .expect("fixture endpoint");
         let addr = server.addr();
         (server, addr)
     });
@@ -631,7 +662,9 @@ fn a_lane_aborted_mid_upload_still_resumes_on_the_next_attempt() {
         move |lane| {
             let opened = lane.request(&open, CONNECT).expect("open must be answered");
             assert!(opened.contains("\"written\""), "{opened}");
-            let accepted = lane.request(&chunk, CONNECT).expect("chunk must be answered");
+            let accepted = lane
+                .request(&chunk, CONNECT)
+                .expect("chunk must be answered");
             assert!(accepted.contains("\"written\""), "{accepted}");
         }
     });
@@ -642,7 +675,13 @@ fn a_lane_aborted_mid_upload_still_resumes_on_the_next_attempt() {
     // 端点本身不重启 —— 判据要求的是"不重启 daemon 也能恢复", 这里连进程都没换。
     let staged: Vec<u64> = std::fs::read_dir(dir.join(".rdog-partial"))
         .expect("the daemon keeps the partial under .rdog-partial")
-        .map(|entry| entry.expect("partial entry").metadata().expect("metadata").len())
+        .map(|entry| {
+            entry
+                .expect("partial entry")
+                .metadata()
+                .expect("metadata")
+                .len()
+        })
         .collect();
     assert_eq!(
         staged,
@@ -652,7 +691,12 @@ fn a_lane_aborted_mid_upload_still_resumes_on_the_next_attempt() {
 
     // 第二次尝试: 同一条 (目标, 本地, 远端) 复用同一个 transfer_id。
     let ids = TransferIdStore::at(dir.join("ids"));
-    ids.seed("loopback", &local, &remote.display().to_string(), &transfer_id);
+    ids.seed(
+        "loopback",
+        &local,
+        &remote.display().to_string(),
+        &transfer_id,
+    );
     let second_serve = serve_real_daemon_lane(&rt, &server, Arc::clone(&admission));
     let remote_text = remote.display().to_string();
     let evidence_out = dir.join("bulk-path.json");

@@ -240,9 +240,7 @@ fn send_mouse_input(flags: u32, wheel_delta: i32, dx: i32, dy: i32) -> Result<()
     };
     let mut input = INPUT {
         r#type: INPUT_MOUSE,
-        Anonymous: windows_sys::Win32::UI::Input::KeyboardAndMouse::INPUT_0 {
-            mi: mouse_input,
-        },
+        Anonymous: windows_sys::Win32::UI::Input::KeyboardAndMouse::INPUT_0 { mi: mouse_input },
     };
     // SAFETY: input 是合法的单一 MOUSEEVENT, SendInput 只注入输入事件。
     let sent = unsafe { SendInput(1, &mut input, std::mem::size_of::<INPUT>() as i32) };

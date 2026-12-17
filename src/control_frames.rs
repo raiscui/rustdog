@@ -483,7 +483,9 @@ impl ControlFrame {
         }
 
         if let Some(payload) = trimmed.strip_prefix("@forward-eof ") {
-            return Ok(Self::ForwardEof(ForwardEofFrame::parse_object_payload(payload)?));
+            return Ok(Self::ForwardEof(ForwardEofFrame::parse_object_payload(
+                payload,
+            )?));
         }
 
         if let Some(payload) = trimmed.strip_prefix("@forward-stream-closed ") {
@@ -1101,7 +1103,8 @@ impl ForwardConnectedFrame {
 
         Ok(Self {
             forward_id: require_string_field("@forward-connected", "forward_id", forward_id)?,
-            stream_id: stream_id.ok_or_else(|| missing_forward_field("@forward-connected", "stream_id"))?,
+            stream_id: stream_id
+                .ok_or_else(|| missing_forward_field("@forward-connected", "stream_id"))?,
             remote_addr,
         })
     }
@@ -1135,11 +1138,7 @@ impl ForwardConnectFailedFrame {
         }
 
         Ok(Self {
-            forward_id: require_string_field(
-                "@forward-connect-failed",
-                "forward_id",
-                forward_id,
-            )?,
+            forward_id: require_string_field("@forward-connect-failed", "forward_id", forward_id)?,
             stream_id: stream_id
                 .ok_or_else(|| missing_forward_field("@forward-connect-failed", "stream_id"))?,
             code: require_string_field("@forward-connect-failed", "code", code)?,
@@ -1184,7 +1183,8 @@ impl ForwardDataFrame {
 
         Ok(Self {
             forward_id: require_string_field("@forward-data", "forward_id", forward_id)?,
-            stream_id: stream_id.ok_or_else(|| missing_forward_field("@forward-data", "stream_id"))?,
+            stream_id: stream_id
+                .ok_or_else(|| missing_forward_field("@forward-data", "stream_id"))?,
             data: data.unwrap_or_default(),
         })
     }
@@ -1192,7 +1192,9 @@ impl ForwardDataFrame {
 
 impl ForwardCreditFrame {
     pub fn to_wire_message(&self) -> String {
-        let stream_id = self.stream_id.map_or_else(String::new, |id| format!(",\"stream_id\":{id}"));
+        let stream_id = self
+            .stream_id
+            .map_or_else(String::new, |id| format!(",\"stream_id\":{id}"));
         format!(
             "@forward-credit {{\"forward_id\":\"{}\"{stream_id},\"chunks\":{}}}",
             escape_json_string(&self.forward_id),
@@ -1246,7 +1248,8 @@ impl ForwardEofFrame {
 
         Ok(Self {
             forward_id: require_string_field("@forward-eof", "forward_id", forward_id)?,
-            stream_id: stream_id.ok_or_else(|| missing_forward_field("@forward-eof", "stream_id"))?,
+            stream_id: stream_id
+                .ok_or_else(|| missing_forward_field("@forward-eof", "stream_id"))?,
         })
     }
 }

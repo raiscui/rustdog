@@ -150,10 +150,7 @@ fn run_over_tcp(
         .map_err(|err| render_client_error(&err))
 }
 
-fn run_over_websocket(
-    url: &str,
-    options: ForwardClientOptions,
-) -> Result<ForwardRunEnd, String> {
+fn run_over_websocket(url: &str, options: ForwardClientOptions) -> Result<ForwardRunEnd, String> {
     // WebSocket 帧读取没有跨调用的半帧状态, 加读超时会在超时处错帧 —— 这里不设,
     // 收尾靠写侧 shutdown 打断阻塞读。
     let mut transport = ControlTransport::connect_websocket(url).map_err(|err| err.to_string())?;
@@ -192,11 +189,16 @@ fn run_over_zenoh(
         crate::zenoh_identity::resolve_namespace(namespace.as_deref(), target_name.as_deref())
             .map_err(|err| err.to_string())?;
     if let Some(target_name) = target_name.as_deref() {
-        crate::zenoh_identity::validate_daemon_name(target_name)
-            .map_err(|err| err.to_string())?;
+        crate::zenoh_identity::validate_daemon_name(target_name).map_err(|err| err.to_string())?;
     }
-    crate::zenoh_control::run_client_forward(namespace.to_owned(), target_name, entry_point, 3_000, options)
-        .map_err(|err| render_client_error(&err))
+    crate::zenoh_control::run_client_forward(
+        namespace.to_owned(),
+        target_name,
+        entry_point,
+        3_000,
+        options,
+    )
+    .map_err(|err| render_client_error(&err))
 }
 
 /// 客户端错误统一成一行可读回执: 结构化字段 (error_code) 原样保留。
@@ -435,7 +437,9 @@ fn close_forward(forward_id: &str, json: bool) -> Result<(), String> {
             }
             Ok(())
         }
-        None => Err(format!("没有找到转发 {forward_id} (用 `rdog forward --list` 看)")),
+        None => Err(format!(
+            "没有找到转发 {forward_id} (用 `rdog forward --list` 看)"
+        )),
     }
 }
 

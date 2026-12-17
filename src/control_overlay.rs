@@ -143,8 +143,7 @@ pub fn run_overlay_main() -> io::Result<()> {
 #[cfg(target_os = "macos")]
 pub fn run_overlay_main() -> io::Result<()> {
     // AppKit 事件/绘制在子进程主线程执行, MTM 合法获取 (非 unchecked)
-    let mtm = objc2::MainThreadMarker::new()
-        .expect("rdog overlay 子命令必须运行在进程主线程");
+    let mtm = objc2::MainThreadMarker::new().expect("rdog overlay 子命令必须运行在进程主线程");
     let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(objc2_app_kit::NSApplicationActivationPolicy::Accessory);
     // 无事件循环的 helper 进程必须手动完成启动, 否则窗口订购被延迟到永远
@@ -230,7 +229,6 @@ pub fn run_overlay_main() -> io::Result<()> {
     Ok(())
 }
 
-
 #[cfg(target_os = "macos")]
 struct ActivePanel {
     panel: objc2::rc::Retained<objc2_app_kit::NSWindow>,
@@ -290,9 +288,9 @@ fn make_panel(
         objc2_app_kit::NSWindowCollectionBehavior::CanJoinAllSpaces
             | objc2_app_kit::NSWindowCollectionBehavior::FullScreenAuxiliary,
     );
-    panel.setBackgroundColor(Some(&objc2_app_kit::NSColor::colorWithCalibratedRed_green_blue_alpha(
-        r, g, b, alpha,
-    )));
+    panel.setBackgroundColor(Some(
+        &objc2_app_kit::NSColor::colorWithCalibratedRed_green_blue_alpha(r, g, b, alpha),
+    ));
     // 关键: 默认 contentView 没有任何可绘制内容, 窗口在服务器侧合成时是全透明
     // 的 (注册了也不可见)。给 layer 设置背景色后 Core Animation 才有真实内容。
     if let Some(content) = panel.contentView() {

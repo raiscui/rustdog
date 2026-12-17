@@ -255,7 +255,11 @@ mod console_probe_tests {
     #[test]
     fn assertion_names_the_instrument_when_the_probe_did_not_build() {
         let outcome = std::panic::catch_unwind(|| {
-            console_probe::assert_no_console(Some(73), "PROBE_COMPILE_FAILED", "Add-Type : 编译失败")
+            console_probe::assert_no_console(
+                Some(73),
+                "PROBE_COMPILE_FAILED",
+                "Add-Type : 编译失败",
+            )
         })
         .expect_err("仪器失败不应通过断言");
         let message = outcome
@@ -263,7 +267,10 @@ mod console_probe_tests {
             .cloned()
             .unwrap_or_default();
         assert!(message.starts_with("console 探针不可用"), "{message}");
-        assert!(message.contains(console_probe::COMPILE_FAILED_MARKER), "{message}");
+        assert!(
+            message.contains(console_probe::COMPILE_FAILED_MARKER),
+            "{message}"
+        );
         assert!(!message.contains("拿到了控制台"), "{message}");
     }
 
@@ -295,7 +302,10 @@ mod console_probe_tests {
 
     #[test]
     fn stderr_is_decoded_from_utf16_when_that_is_what_came_back() {
-        let utf16: Vec<u8> = "Internal Windows PowerShell error".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let utf16: Vec<u8> = "Internal Windows PowerShell error"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
         assert_eq!(
             console_probe::decode_stderr(&utf16),
             "Internal Windows PowerShell error"

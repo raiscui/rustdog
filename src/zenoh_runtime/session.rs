@@ -221,7 +221,8 @@ pub struct TlsListenConfig {
 /// Windows 路径 `C:\Users\...` 会坏成 `C:Users...` — 打开时报 os error 123
 /// (文件名、目录名或卷标语法不正确), macOS 上路径无反斜杠所以从不暴露 (2026-10-06 真机定谳)。
 fn json5_string(value: &str) -> io::Result<String> {
-    serde_json::to_string(value).map_err(|err| io::Error::other(format!("JSON 字符串序列化失败: {err}")))
+    serde_json::to_string(value)
+        .map_err(|err| io::Error::other(format!("JSON 字符串序列化失败: {err}")))
 }
 
 /// 带认证的 session 打开 (issue #82/#88)。

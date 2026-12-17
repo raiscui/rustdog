@@ -273,10 +273,7 @@ fn start_zenoh_daemon_with_config(config_path: &str) -> Child {
 }
 
 /// 带额外 env 的 daemon 启动: 只有 RAI-564 的诊断旋钮需要, 其余用例走上面的空列表入口。
-fn start_zenoh_daemon_with_config_and_env(
-    config_path: &str,
-    extra_env: &[(&str, &str)],
-) -> Child {
+fn start_zenoh_daemon_with_config_and_env(config_path: &str, extra_env: &[(&str, &str)]) -> Child {
     // 直接 spawn rdog daemon,不走 sh wrapper。
     // 2026-06-19 之前用 sh -c "exec rdog ... 2>&1" 是为了兼容
     // "test 只 pipe stdout 但日志走 stderr" 的旧 helper;
@@ -849,7 +846,8 @@ fn peers_should_discover_identity_without_credentials_by_subnet() {
     let reserve_port = || std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
     let port_a = reserve_port();
     let port_b = reserve_port();
-    let port_number = |socket: &std::net::UdpSocket| socket.local_addr().unwrap().port().to_string();
+    let port_number =
+        |socket: &std::net::UdpSocket| socket.local_addr().unwrap().port().to_string();
     let subnet_port = port_number(&port_a);
     let explicit_port = port_number(&port_b);
     drop((port_a, port_b));
@@ -857,14 +855,22 @@ fn peers_should_discover_identity_without_credentials_by_subnet() {
         start_zenoh_daemon_with_combined_output_and_env(
             name,
             allocate_tcp_port(),
-            &[("RDOG_ZENOH__DISCOVERY__PROBE_LISTEN", &format!("0.0.0.0:{port}"))],
+            &[(
+                "RDOG_ZENOH__DISCOVERY__PROBE_LISTEN",
+                &format!("0.0.0.0:{port}"),
+            )],
         )
     };
     let (mut daemon_a, config_a, entry_a, output_a) = start(&subnet_name, &subnet_port);
     let (mut daemon_b, config_b, entry_b, output_b) = start(&explicit_name, &explicit_port);
     let result = (|| {
         for (daemon, output) in [(&mut daemon_a, &output_a), (&mut daemon_b, &output_b)] {
-            wait_until_output_contains(daemon, output, "zenoh router daemon ready", Duration::from_secs(8))?;
+            wait_until_output_contains(
+                daemon,
+                output,
+                "zenoh router daemon ready",
+                Duration::from_secs(8),
+            )?;
         }
         let discover = |args: &[&str]| {
             Command::new(rdog_binary_path())
@@ -2094,7 +2100,10 @@ fn pty_control_frame_wait_must_not_swallow_output_frames() {
 
     let output = next_pty_output(&mut buffered, &daemon_log, |_| None);
     assert!(output.starts_with("@pty-output "), "{output}");
-    assert!(output.contains("U0VDT05E"), "下游仍要能读到那一帧: {output}");
+    assert!(
+        output.contains("U0VDT05E"),
+        "下游仍要能读到那一帧: {output}"
+    );
     assert!(buffered.is_empty(), "取过之后不该留着");
 }
 
@@ -2239,14 +2248,24 @@ fn control_should_detach_and_attach_pty_in_zenoh_profile() {
         .wait()
         .expect("should publish pty attach");
     let mut buffered_output: VecDeque<String> = VecDeque::new();
-    let attached_payload =
-        wait_for_pty_control_frame("@pty-attached ", &daemon_log, &mut buffered_output, |timeout| {
-        attach_subscriber
-            .recv_timeout(timeout)
-            .ok()
-            .flatten()
-            .and_then(|sample| sample.payload().try_to_string().ok().map(|text| text.into_owned()))
-    });
+    let attached_payload = wait_for_pty_control_frame(
+        "@pty-attached ",
+        &daemon_log,
+        &mut buffered_output,
+        |timeout| {
+            attach_subscriber
+                .recv_timeout(timeout)
+                .ok()
+                .flatten()
+                .and_then(|sample| {
+                    sample
+                        .payload()
+                        .try_to_string()
+                        .ok()
+                        .map(|text| text.into_owned())
+                })
+        },
+    );
     assert!(
         attached_payload.contains(&session_id),
         "unexpected attached payload: {attached_payload}"
@@ -2256,7 +2275,13 @@ fn control_should_detach_and_attach_pty_in_zenoh_profile() {
             .recv_timeout(timeout)
             .ok()
             .flatten()
-            .and_then(|sample| sample.payload().try_to_string().ok().map(|text| text.into_owned()))
+            .and_then(|sample| {
+                sample
+                    .payload()
+                    .try_to_string()
+                    .ok()
+                    .map(|text| text.into_owned())
+            })
     });
     assert!(
         second_payload.starts_with("@pty-output "),
@@ -2267,14 +2292,24 @@ fn control_should_detach_and_attach_pty_in_zenoh_profile() {
         .put(format!(r#"@pty-close:{{session_id:"{session_id}"}}"#))
         .wait()
         .expect("should publish pty close after attach");
-    let closed_payload =
-        wait_for_pty_control_frame("@pty-closed ", &daemon_log, &mut buffered_output, |timeout| {
-        attach_subscriber
-            .recv_timeout(timeout)
-            .ok()
-            .flatten()
-            .and_then(|sample| sample.payload().try_to_string().ok().map(|text| text.into_owned()))
-    });
+    let closed_payload = wait_for_pty_control_frame(
+        "@pty-closed ",
+        &daemon_log,
+        &mut buffered_output,
+        |timeout| {
+            attach_subscriber
+                .recv_timeout(timeout)
+                .ok()
+                .flatten()
+                .and_then(|sample| {
+                    sample
+                        .payload()
+                        .try_to_string()
+                        .ok()
+                        .map(|text| text.into_owned())
+                })
+        },
+    );
     assert!(
         closed_payload.contains("force_close"),
         "unexpected closed payload: {closed_payload}"
@@ -2414,7 +2449,12 @@ fn sentinel_wait_must_wait_for_the_whole_line() {
     // 首块正好 1024 字节, 且断在 `control_key=` 之前 —— 与 :2034 那次红的快照同形。
     let head = "zenoh router daemon ready: namespace=lab, ";
     let cut = "contro";
-    let first_chunk = format!("{}{}{}", "r".repeat(1024 - head.len() - cut.len()), head, cut);
+    let first_chunk = format!(
+        "{}{}{}",
+        "r".repeat(1024 - head.len() - cut.len()),
+        head,
+        cut
+    );
     assert_eq!(first_chunk.len(), 1024);
     assert!(
         first_chunk.contains(marker),
@@ -2430,7 +2470,10 @@ fn sentinel_wait_must_wait_for_the_whole_line() {
     );
 
     let whole_line = format!("{first_chunk}l_key=rdog/lab/stable\n");
-    assert!(marker_line_complete(&whole_line, marker), "换行到了才算整行");
+    assert!(
+        marker_line_complete(&whole_line, marker),
+        "换行到了才算整行"
+    );
     assert_eq!(
         parse_control_key(&whole_line).as_deref(),
         Some("rdog/lab/stable"),
@@ -4380,10 +4423,7 @@ fn multi_one_shot_should_retry_when_session_open_ack_is_lost() {
     stop_child(&mut daemon);
     let _ = fs::remove_file(&config_path);
 
-    let daemon_log = buffer
-        .lock()
-        .map(|text| text.clone())
-        .unwrap_or_default();
+    let daemon_log = buffer.lock().map(|text| text.clone()).unwrap_or_default();
     // 旋钮必须真的生效, 否则这条用例没测到「ack 丢了」这个形态。
     assert!(
         daemon_log.contains("诊断旋钮生效"),
@@ -4436,10 +4476,7 @@ fn abandoned_session_should_close_daemon_bridge() {
     stop_child(&mut daemon);
     let _ = fs::remove_file(&config_path);
 
-    let daemon_log = buffer
-        .lock()
-        .map(|text| text.clone())
-        .unwrap_or_default();
+    let daemon_log = buffer.lock().map(|text| text.clone()).unwrap_or_default();
     assert!(
         !status.success() && stderr.contains("未收到 control_key"),
         "ack 全丢时客户端必须失败并说清是哪一步\nstdout:\n{stdout}\nstderr:\n{stderr}"
@@ -4480,7 +4517,5 @@ fn abandoned_session_should_close_daemon_bridge() {
         Some(0),
         "放弃会话后 bridge 存活计数必须回到 0, 实测序列 {exited_alive:?}\ndaemon log:\n{daemon_log}"
     );
-    eprintln!(
-        "RAI-1050 读数: started_alive={started_alive:?}, exited_alive={exited_alive:?}"
-    );
+    eprintln!("RAI-1050 读数: started_alive={started_alive:?}, exited_alive={exited_alive:?}");
 }

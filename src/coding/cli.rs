@@ -270,9 +270,9 @@ fn run_inner(options: CodingCli) -> Result<CodingReply, CodingError> {
             entry_point,
         } => (namespace, target_name, entry_point),
         ControlInvocation::ZenohLocal { namespace } => {
-            match crate::control_invocation::resolve_local_control_target(namespace).map_err(
-                |err| CodingError::new(ErrorCode::AuthenticationRequired, err),
-            )? {
+            match crate::control_invocation::resolve_local_control_target(namespace)
+                .map_err(|err| CodingError::new(ErrorCode::AuthenticationRequired, err))?
+            {
                 crate::control_invocation::LocalControlTarget::Zenoh {
                     namespace,
                     daemon_name,

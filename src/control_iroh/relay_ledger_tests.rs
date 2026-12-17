@@ -105,8 +105,11 @@ fn a_migration_seen_by_the_ledger_cannot_end_as_a_direct_report() {
     // 这就是工单里那条"静默改路后报告仍写 direct"的反例: 每个 chunk 边界都读到直连,
     // 边界之间数据路径被切到 relay。台账是唯一看得见这次迁移的东西 —— 终态快照因此
     // **必须**写 relay, 而不是保留最后一次 `direct` 读数。
-    let sampler = PathSampler::script_with_relay(vec![PathClass::Direct], vec![Some(RelayReading::at(0, 0)), Some(RelayReading::at(0, 0))])
-        .migrated();
+    let sampler = PathSampler::script_with_relay(
+        vec![PathClass::Direct],
+        vec![Some(RelayReading::at(0, 0)), Some(RelayReading::at(0, 0))],
+    )
+    .migrated();
     let mut evidence = DaemonPathEvidence::new(ADMITTED_LANE_PATH_CAPABILITY);
     evidence.begin("t1", Some("a1"), "upload", &sampler);
     evidence.observe("t1", PathClass::Direct, &sampler);

@@ -365,7 +365,10 @@ fn passthrough_backend_reports_the_same_point_as_os_logical() {
 
     let report = perform_mouse_plan(&mut backend, &plan).unwrap();
 
-    assert_eq!(report.resolved_os_point, Some(MousePoint { x: 120, y: 340 }));
+    assert_eq!(
+        report.resolved_os_point,
+        Some(MousePoint { x: 120, y: 340 })
+    );
     assert_eq!(
         report.resolved_os_point_space,
         Some(AppliedPointSpace::OsLogical)
@@ -420,10 +423,9 @@ fn click_screenshot_field_should_reject_mixing_with_target() {
 /// 端点内写法与顶层写法同义, 让 @drag/@wheel/@mouse-move 的 target 也能引用截图。
 #[test]
 fn screenshot_endpoint_should_parse_inside_target() {
-    let request = parse_drag_payload(
-        r#"{from:{screenshot:"1759670400000",x:10,y:20},to:{x:30,y:40}}"#,
-    )
-    .expect("drag with screenshot endpoint should parse");
+    let request =
+        parse_drag_payload(r#"{from:{screenshot:"1759670400000",x:10,y:20},to:{x:30,y:40}}"#)
+            .expect("drag with screenshot endpoint should parse");
 
     assert_eq!(
         request.from,
@@ -441,7 +443,8 @@ fn screenshot_endpoint_should_reject_anchor_fields() {
         .expect_err("screenshot endpoint with anchor should fail");
 
     assert!(
-        err.to_string().contains("不能携带 anchor/offset/selector 字段"),
+        err.to_string()
+            .contains("不能携带 anchor/offset/selector 字段"),
         "{err}"
     );
 }
@@ -453,7 +456,8 @@ fn screenshot_endpoint_should_not_mix_with_ref_target() {
             .expect_err("screenshot endpoint mixed with ref should fail");
 
     assert!(
-        err.to_string().contains("必须且只能包含 x/y、screenshot、ref"),
+        err.to_string()
+            .contains("必须且只能包含 x/y、screenshot、ref"),
         "{err}"
     );
 }

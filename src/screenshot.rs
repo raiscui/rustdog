@@ -23,12 +23,12 @@ use std::{
 use crate::{
     ax_query::{capture_default_ax_snapshot, current_ax_platform},
     control_ax::{resolve_current_ax_target_rect, AxSnapshot, AxTarget, AxTreeRequest},
-    control_ocr::{recognize_to_manifest, OcrImageSpace, OcrManifest},
     control_display_scope::{
         resolve_display_scope, resolve_observation_window_ref, DisplayRect, DisplayScope,
         DisplayScopeResolution, DisplaySelector, DisplaySummary, DISPLAY_ID_STABILITY_SESSION,
     },
     control_frames::{ControlExecutionOutcome, ControlFrame, SaveFileFrame},
+    control_ocr::{recognize_to_manifest, OcrImageSpace, OcrManifest},
     control_protocol::{
         ScreenshotCoordinateSpace, ScreenshotDisplaySelector, ScreenshotLayout, ScreenshotRequest,
         ScreenshotTarget, ScreenshotWindowTarget,
@@ -403,7 +403,8 @@ fn build_window_screenshot_outcome_with_id(
         width: virtual_bounds.width,
         height: virtual_bounds.height,
     };
-    let image_to_click_scale = ImageToClickScale::from_virtual_image(virtual_image_size, os_logical_bounds);
+    let image_to_click_scale =
+        ImageToClickScale::from_virtual_image(virtual_image_size, os_logical_bounds);
     // OCR 内容层 (spec v1.1): 对窗口裁剪图跑识别, 图上像素 → os-logical。
     // 窗口路径是 WeChat 等 no-AX 场景的主入口。
     // 裁剪图的图上原点不等于虚拟桌面原点, 换算必须带上 image_rect 平移项 ——
@@ -1599,11 +1600,12 @@ fn build_virtual_bounds(rects: impl IntoIterator<Item = LogicalRect>) -> io::Res
 /// 再换算会把副屏的偏移和尺寸一起算错。composite 与 window 两条 manifest 路径
 /// 共用这一个实现, 避免同一换算规则出现第二份。
 fn build_os_logical_bounds(displays: &[CapturedDisplay]) -> io::Result<LogicalRect> {
-    build_virtual_bounds(
-        displays
-            .iter()
-            .map(|display| display.metadata.os_rect.to_os_logical(display.metadata.scale_factor)),
-    )
+    build_virtual_bounds(displays.iter().map(|display| {
+        display
+            .metadata
+            .os_rect
+            .to_os_logical(display.metadata.scale_factor)
+    }))
 }
 
 fn os_rect_to_image_rect(

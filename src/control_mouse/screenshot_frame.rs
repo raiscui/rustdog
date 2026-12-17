@@ -141,7 +141,9 @@ fn with_frame_cache<T>(run: impl FnOnce(&mut VecDeque<CachedFrame>) -> T) -> T {
     let store = SCREENSHOT_FRAME_STORE.get_or_init(|| Mutex::new(VecDeque::new()));
     // 缓存不可用不该让点击失败: 锁中毒时取回内层继续用, 最坏结果只是回一句
     // "截图已过期", 比整条 mouse 链崩掉好。
-    let mut guard = store.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut guard = store
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     run(&mut guard)
 }
 
@@ -306,10 +308,7 @@ mod tests {
         );
 
         assert!(frame.contains_image_point(MousePoint { x: 0, y: 0 }));
-        assert!(frame.contains_image_point(MousePoint {
-            x: 3839,
-            y: 2159
-        }));
+        assert!(frame.contains_image_point(MousePoint { x: 3839, y: 2159 }));
         assert!(!frame.contains_image_point(MousePoint { x: 3840, y: 0 }));
         assert!(!frame.contains_image_point(MousePoint { x: 0, y: -1 }));
         assert!(!frame.contains_image_point(MousePoint {
@@ -319,13 +318,7 @@ mod tests {
     }
 
     fn frame(id: &str) -> ScreenshotFrame {
-        ScreenshotFrame::composite(
-            id,
-            3840,
-            2160,
-            bounds(0, 0, 1920, 1080),
-            scale(0.5, 0.5),
-        )
+        ScreenshotFrame::composite(id, 3840, 2160, bounds(0, 0, 1920, 1080), scale(0.5, 0.5))
     }
 
     #[test]
@@ -361,8 +354,7 @@ mod tests {
             clear_frame_cache_for_test();
             remember_screenshot_frame_at(frame("ttl-purge"), 1_000);
             assert!(
-                lookup_screenshot_frame_at("ttl-purge", 1_000 + SCREENSHOT_FRAME_TTL_MS)
-                    .is_none()
+                lookup_screenshot_frame_at("ttl-purge", 1_000 + SCREENSHOT_FRAME_TTL_MS).is_none()
             );
 
             let remaining = with_frame_cache(|cache| cache.len());
@@ -381,13 +373,11 @@ mod tests {
 
             assert!(lookup_screenshot_frame_at("cap-0", 1_000).is_none());
             assert!(lookup_screenshot_frame_at("cap-1", 1_000).is_some());
-            assert!(
-                lookup_screenshot_frame_at(
-                    &format!("cap-{SCREENSHOT_FRAME_CACHE_CAPACITY}"),
-                    1_000
-                )
-                .is_some()
-            );
+            assert!(lookup_screenshot_frame_at(
+                &format!("cap-{SCREENSHOT_FRAME_CACHE_CAPACITY}"),
+                1_000
+            )
+            .is_some());
         });
     }
 
@@ -407,10 +397,8 @@ mod tests {
             remember_screenshot_frame_at(refreshed.clone(), 1_000 + SCREENSHOT_FRAME_TTL_MS - 1);
 
             // 查点落在"重新登记 + 差 1ms": TTL 判定是 >=, 所以这里必须留出 1ms 余量。
-            let found = lookup_screenshot_frame_at(
-                "re-register",
-                1_000 + 2 * SCREENSHOT_FRAME_TTL_MS - 2,
-            );
+            let found =
+                lookup_screenshot_frame_at("re-register", 1_000 + 2 * SCREENSHOT_FRAME_TTL_MS - 2);
 
             assert_eq!(found, Some(refreshed));
         });

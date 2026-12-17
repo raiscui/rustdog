@@ -70,7 +70,10 @@ fn read_json(path: &Path) -> serde_json::Value {
 fn wait_for(log: &Path, marker: &str) {
     let deadline = Instant::now() + Duration::from_secs(40);
     while Instant::now() < deadline {
-        if std::fs::read_to_string(log).unwrap_or_default().contains(marker) {
+        if std::fs::read_to_string(log)
+            .unwrap_or_default()
+            .contains(marker)
+        {
             return;
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -125,8 +128,12 @@ impl Harness {
 
         let ip = interface_ip();
         let addr = |port: u16| format!("{ip}:{port}");
-        let (directory, http, https, qad) =
-            (free_udp_port(), free_tcp_port(), free_tcp_port(), free_udp_port());
+        let (directory, http, https, qad) = (
+            free_udp_port(),
+            free_tcp_port(),
+            free_tcp_port(),
+            free_udp_port(),
+        );
         let rcgen::CertifiedKey { cert, signing_key } =
             rcgen::generate_simple_self_signed(vec![ip.to_string()]).expect("relay cert");
         let cert_path = home.join("relay.pem");
@@ -352,7 +359,11 @@ impl FakeDirectory {
         let mut candidates = vec![TransportAddr::Ip(direct)];
         if relay_available {
             candidates.push(TransportAddr::Relay(
-                profile["relay"]["url"].as_str().expect("relay url").parse().unwrap(),
+                profile["relay"]["url"]
+                    .as_str()
+                    .expect("relay url")
+                    .parse()
+                    .unwrap(),
             ));
         }
         let target =
@@ -437,7 +448,10 @@ fn assert_committed_once(harness: &Harness, receipt: &serde_json::Value) {
         format!("{:x}", Sha256::digest(&harness.payload)),
         "{receipt}"
     );
-    assert_eq!(std::fs::read(&harness.remote).expect("landed file"), harness.payload);
+    assert_eq!(
+        std::fs::read(&harness.remote).expect("landed file"),
+        harness.payload
+    );
     let transfer_id = receipt["transfer_id"].as_str().expect("transfer id");
     let log = harness.daemon_log();
     assert_eq!(
@@ -500,7 +514,8 @@ fn reverse_probe_supplies_the_upload_address_when_forward_direct_is_absent() {
     );
     // 探针只承载那一行 ping: 回拨连接上没有任何 bulk 动词。
     assert_eq!(
-        log.matches("iroh ping dispatch path=direct-reverse").count(),
+        log.matches("iroh ping dispatch path=direct-reverse")
+            .count(),
         1,
         "回拨连接上的 @ping 不是恰好一次"
     );

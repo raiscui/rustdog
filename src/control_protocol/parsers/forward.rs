@@ -35,10 +35,8 @@ pub(crate) fn parse_forward_payload(input: &str) -> io::Result<ForwardOpenReques
             "listen" => listen = Some(parse_quoted_payload(raw_value)?),
             "ttl_ms" => ttl_ms = Some(parse_forward_u64("ttl_ms", raw_value)?),
             "allow_non_loopback_dial" => {
-                allow_non_loopback_dial = Some(parse_forward_bool(
-                    "allow_non_loopback_dial",
-                    raw_value,
-                )?)
+                allow_non_loopback_dial =
+                    Some(parse_forward_bool("allow_non_loopback_dial", raw_value)?)
             }
             _ => {
                 return Err(io::Error::new(
@@ -50,11 +48,9 @@ pub(crate) fn parse_forward_payload(input: &str) -> io::Result<ForwardOpenReques
     }
 
     Ok(ForwardOpenRequest {
-        remote: require_non_empty_payload(
-            "forward.remote",
-            remote.unwrap_or_default(),
-            |value| value,
-        )?,
+        remote: require_non_empty_payload("forward.remote", remote.unwrap_or_default(), |value| {
+            value
+        })?,
         listen: listen.filter(|value| !value.is_empty()),
         ttl_ms,
         allow_non_loopback_dial: allow_non_loopback_dial.unwrap_or(false),

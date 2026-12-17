@@ -1570,9 +1570,10 @@ mod tests {
         let temp_path = staging_path(&target).unwrap();
         assert!(temp_path.exists(), "open 阶段就要建出暂存文件");
 
-        let end =
-            execute_file_end(&format!(r#"{{"transfer_id":"{tid}","sha256":"{empty_sha}"}}"#))
-                .unwrap();
+        let end = execute_file_end(&format!(
+            r#"{{"transfer_id":"{tid}","sha256":"{empty_sha}"}}"#
+        ))
+        .unwrap();
         assert_eq!(end["state"], "committed");
         assert_eq!(end["size"], 0);
         let landed = std::fs::read(&target).unwrap();
@@ -2430,7 +2431,8 @@ mod tests {
         ))
         .unwrap_err();
         assert!(
-            err.to_string().contains("file_transfer_size_limit_exceeded"),
+            err.to_string()
+                .contains("file_transfer_size_limit_exceeded"),
             "超过声明大小的写入必须被拒: {err}"
         );
         let partial = staging_path(&target).unwrap();
@@ -2654,7 +2656,10 @@ mod tests {
 
         // 空闲阈值早已过 (9_999 远大于 1_000), 但续传窗口还差 1ms → 不许删
         let (reaped, _) = reap_idle_transfers(ANCHOR_MS + WINDOW_MS - 1, 1_000, WINDOW_MS);
-        assert!(partial.exists(), "孤儿在窗口内必须留着可续 (reaped={reaped})");
+        assert!(
+            partial.exists(),
+            "孤儿在窗口内必须留着可续 (reaped={reaped})"
+        );
         assert!(
             orphan_partials().lock().unwrap().contains_key(&partial),
             "窗口没到, 孤儿条目必须留在表里 (reaped={reaped})"
@@ -2662,7 +2667,10 @@ mod tests {
 
         // 窗口也过了 → 回收
         let (reaped, _) = reap_idle_transfers(ANCHOR_MS + WINDOW_MS + 1, 1_000, WINDOW_MS);
-        assert!(!partial.exists(), "窗口过了必须回收, 不留残留 (reaped={reaped})");
+        assert!(
+            !partial.exists(),
+            "窗口过了必须回收, 不留残留 (reaped={reaped})"
+        );
         assert!(
             !orphan_partials().lock().unwrap().contains_key(&partial),
             "窗口过了, 孤儿条目必须从表里消失 (reaped={reaped})"

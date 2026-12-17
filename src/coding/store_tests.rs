@@ -21,7 +21,8 @@ fn fixture() -> (PathBuf, SessionMetadata) {
 #[test]
 fn offline_queries_expose_host_storage_failure_without_changing_task_outcome() {
     let (root, meta) = fixture();
-    let mut slot = super::super::failure::FailureSlot::create(&root, &meta.host_instance_id).unwrap();
+    let mut slot =
+        super::super::failure::FailureSlot::create(&root, &meta.host_instance_id).unwrap();
     let mut store = Store::create(&root, meta.clone(), 1024 * 1024).unwrap();
     let submit = CodingRequest::TaskSubmit {
         session_id: meta.session_id.clone(),
@@ -40,20 +41,28 @@ fn offline_queries_expose_host_storage_failure_without_changing_task_outcome() {
 
     let session = Store::query_offline(
         &root,
-        CodingRequest::SessionStatus { session_id: meta.session_id.clone() },
+        CodingRequest::SessionStatus {
+            session_id: meta.session_id.clone(),
+        },
         meta.max_journal_bytes,
     )
     .unwrap();
     let task = Store::query_offline(
         &root,
-        CodingRequest::TaskStatus { session_id: meta.session_id.clone(), task_id },
+        CodingRequest::TaskStatus {
+            session_id: meta.session_id.clone(),
+            task_id,
+        },
         meta.max_journal_bytes,
     )
     .unwrap();
     assert_eq!(session["host_error"]["code"], "storage");
     assert_eq!(task["host_error"]["message"], "disk full");
     assert!(task["result_status"].is_null());
-    assert_eq!(Store::query_offline(&root, submit, meta.max_journal_bytes).unwrap(), accepted);
+    assert_eq!(
+        Store::query_offline(&root, submit, meta.max_journal_bytes).unwrap(),
+        accepted
+    );
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -62,7 +71,8 @@ fn host_failure_evidence_rejects_corruption_and_wrong_identity() {
     use std::io::{Seek, SeekFrom, Write};
 
     let (root, meta) = fixture();
-    let mut slot = super::super::failure::FailureSlot::create(&root, &meta.host_instance_id).unwrap();
+    let mut slot =
+        super::super::failure::FailureSlot::create(&root, &meta.host_instance_id).unwrap();
     drop(Store::create(&root, meta.clone(), meta.max_journal_bytes).unwrap());
     let status = || CodingRequest::SessionStatus {
         session_id: meta.session_id.clone(),
@@ -102,7 +112,8 @@ fn partial_journal_reports_valid_host_storage_failure_without_replay() {
     use std::io::Write;
 
     let (root, meta) = fixture();
-    let mut slot = super::super::failure::FailureSlot::create(&root, &meta.host_instance_id).unwrap();
+    let mut slot =
+        super::super::failure::FailureSlot::create(&root, &meta.host_instance_id).unwrap();
     let mut store = Store::create(&root, meta.clone(), meta.max_journal_bytes).unwrap();
     let submit = CodingRequest::TaskSubmit {
         session_id: meta.session_id.clone(),
@@ -118,12 +129,17 @@ fn partial_journal_reports_valid_host_storage_failure_without_replay() {
     drop(slot);
     drop(store);
     let journal = root.join("journal.jsonl");
-    let mut file = std::fs::OpenOptions::new().append(true).open(&journal).unwrap();
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&journal)
+        .unwrap();
     file.write_all(b"{").unwrap();
     drop(file);
     let before = std::fs::read(&journal).unwrap();
     for request in [
-        CodingRequest::SessionStatus { session_id: meta.session_id.clone() },
+        CodingRequest::SessionStatus {
+            session_id: meta.session_id.clone(),
+        },
         CodingRequest::TaskStatus {
             session_id: meta.session_id.clone(),
             task_id: "unknown".into(),
@@ -149,12 +165,16 @@ fn partial_journal_reports_valid_host_storage_failure_without_replay() {
     drop(slot_file);
     let corrupted = Store::query_offline(
         &root,
-        CodingRequest::SessionStatus { session_id: meta.session_id.clone() },
+        CodingRequest::SessionStatus {
+            session_id: meta.session_id.clone(),
+        },
         meta.max_journal_bytes,
     )
     .unwrap_err();
     assert_eq!(corrupted.code, ErrorCode::JournalIncomplete);
-    assert!(corrupted.message.contains("host failure evidence unavailable"));
+    assert!(corrupted
+        .message
+        .contains("host failure evidence unavailable"));
     assert!(!corrupted.message.contains("disk full"));
     assert_eq!(std::fs::read(&journal).unwrap(), before);
     std::fs::remove_dir_all(root).unwrap();

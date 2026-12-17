@@ -553,12 +553,11 @@ fn run_forward_receiver_with_transport<E: ControlActionExecutor>(
         })?;
 
     let sink_tx = frame_tx.clone();
-    let sink: crate::control_forward::daemon::FrameSink =
-        Arc::new(move |frame: &ControlFrame| {
-            sink_tx
-                .send(frame.clone())
-                .map_err(|_| io::Error::other("forward 会话写队列已关闭"))
-        });
+    let sink: crate::control_forward::daemon::FrameSink = Arc::new(move |frame: &ControlFrame| {
+        sink_tx
+            .send(frame.clone())
+            .map_err(|_| io::Error::other("forward 会话写队列已关闭"))
+    });
 
     let result = crate::control_forward::daemon::run_forward_session(
         request,
@@ -602,8 +601,7 @@ pub(crate) fn bridge_attached_pty_session(
     transport: &mut impl PtyBridgeTransport,
     session: &mut impl PtyBridgeSession,
 ) -> io::Result<()> {
-    if let Err(err) =
-        transport.set_bridge_read_timeout(Some(std::time::Duration::from_millis(25)))
+    if let Err(err) = transport.set_bridge_read_timeout(Some(std::time::Duration::from_millis(25)))
     {
         session.disconnect();
         return Err(err);
@@ -771,7 +769,10 @@ fn bridge_attached_pty_session_loop(
                     continue;
                 }
 
-                log::debug!("pty bridge forwards an unrecognized message to stdin bytes={}", message.len());
+                log::debug!(
+                    "pty bridge forwards an unrecognized message to stdin bytes={}",
+                    message.len()
+                );
                 session.send_stdin_bytes({
                     let mut bytes = message.into_bytes();
                     bytes.push(b'\n');

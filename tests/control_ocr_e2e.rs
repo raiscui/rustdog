@@ -253,10 +253,7 @@ fn find_calculator_window(session: &mut ControlSession) -> String {
     session.send("@window-find#700:{app:\"Calculator\",limit:5}\n");
     let output = session.wait_for_all("window-find Calculator", &[r#""id":700"#], WAIT_TIMEOUT);
     let value = last_response_value(&output, 700);
-    assert!(
-        value.get("code").is_none(),
-        "window-find 不应报错: {value}"
-    );
+    assert!(value.get("code").is_none(), "window-find 不应报错: {value}");
     // 不能取 matches[0]: 鼠标悬停在按钮上时 AX 会把 tooltip 注册成窗口且
     // 排在前面 (interactable:false), 必须选可交互的真窗口 (#102 实测)。
     let matches = value["matches"]
@@ -339,10 +336,7 @@ fn locate_display_text(manifest: &serde_json::Value, suffix: &str) -> Option<(i3
     if boxes.is_empty() {
         return None;
     }
-    let top = boxes
-        .iter()
-        .filter_map(|b| b["bbox"][1].as_i64())
-        .min()?;
+    let top = boxes.iter().filter_map(|b| b["bbox"][1].as_i64()).min()?;
     let top_bottom = boxes
         .iter()
         .filter_map(|b| {
@@ -382,10 +376,7 @@ fn locate_button(manifest: &serde_json::Value, text: &str) -> Option<(i32, i32)>
     if boxes.is_empty() {
         return None;
     }
-    let top = boxes
-        .iter()
-        .filter_map(|b| b["bbox"][1].as_i64())
-        .min()?;
+    let top = boxes.iter().filter_map(|b| b["bbox"][1].as_i64()).min()?;
     let top_bottom = boxes
         .iter()
         .filter_map(|b| {
@@ -431,8 +422,10 @@ fn capture_and_locate(
 ) -> Result<(serde_json::Value, Vec<Option<(i32, i32)>>), String> {
     for _ in 0..attempts {
         let manifest = capture_window_with_ocr(session, workdir, window_id);
-        let located: Vec<Option<(i32, i32)>> =
-            targets.iter().map(|t| locate_button(&manifest, t)).collect();
+        let located: Vec<Option<(i32, i32)>> = targets
+            .iter()
+            .map(|t| locate_button(&manifest, t))
+            .collect();
         if located.iter().all(Option::is_some) {
             return Ok((manifest, located));
         }
@@ -633,8 +626,8 @@ fn live_ocr_three_piece_calculator_flow() {
         one_y_final = one_y;
         break;
     }
-    let after_clicks = after_clicks
-        .unwrap_or_else(|| panic!("3 轮点击重试后仍未在 ocr 层看到显示结果"));
+    let after_clicks =
+        after_clicks.unwrap_or_else(|| panic!("3 轮点击重试后仍未在 ocr 层看到显示结果"));
 
     // ---- 负例: 不存在的文本定位失败, 不产生任何点击 ----
     assert!(

@@ -12,7 +12,10 @@ pub(crate) const LEGACY_ZENOH_PEER_TRANSPORT_ERROR: &str =
 /// 需要 connect 语义(未指定地址 -> 回环)的调用方走 `connect_hosts_from_opts`。
 pub(crate) fn host_from_opts(host: Vec<String>) -> Result<(String, String), String> {
     let fixed_host = if host.len() == 1 {
-        (BIND_WILDCARD_HOST.to_string(), host.get(0).unwrap().to_string()) // Safe to unwrap here
+        (
+            BIND_WILDCARD_HOST.to_string(),
+            host.get(0).unwrap().to_string(),
+        ) // Safe to unwrap here
     } else if let [host, port] = &host[..] {
         (host.to_string(), port.to_string())
     } else {
@@ -377,9 +380,7 @@ fn unixpipe_local_target(
 }
 
 /// 读本机 daemon 登记表,把登记的控制 lane 翻成客户端可直接执行的落点。
-fn registry_local_target(
-    namespace: Option<&str>,
-) -> Result<LocalControlTarget, std::io::Error> {
+fn registry_local_target(namespace: Option<&str>) -> Result<LocalControlTarget, std::io::Error> {
     let record = crate::local_daemon_registry::find_local_daemon(namespace)?;
     Ok(record_into_target(record))
 }
@@ -388,13 +389,13 @@ fn record_into_target(
     record: crate::local_daemon_registry::LocalDaemonRecord,
 ) -> LocalControlTarget {
     match record.lane {
-        crate::local_daemon_registry::LocalControlLane::Zenoh {
-            connect_endpoints,
-        } => LocalControlTarget::Zenoh {
-            namespace: Some(record.namespace),
-            daemon_name: record.daemon_name,
-            entry_points: connect_endpoints,
-        },
+        crate::local_daemon_registry::LocalControlLane::Zenoh { connect_endpoints } => {
+            LocalControlTarget::Zenoh {
+                namespace: Some(record.namespace),
+                daemon_name: record.daemon_name,
+                entry_points: connect_endpoints,
+            }
+        }
         crate::local_daemon_registry::LocalControlLane::LineTcp { host, port } => {
             LocalControlTarget::Tcp { host, port }
         }
@@ -408,7 +409,10 @@ fn record_into_target(
 /// daemon 就改用它的协议,没命中就保持 line-control TCP 老行为。
 ///
 /// 只对推断出来的目标生效: 显式 `--transport tcp` 是用户的协议选择,不在这里改写。
-pub(crate) fn promote_loopback_tcp_with<F>(invocation: ControlInvocation, lookup: F) -> ControlInvocation
+pub(crate) fn promote_loopback_tcp_with<F>(
+    invocation: ControlInvocation,
+    lookup: F,
+) -> ControlInvocation
 where
     F: Fn(u16) -> Option<crate::local_daemon_registry::LocalDaemonRecord>,
 {
@@ -438,7 +442,9 @@ where
                 }
             }
             LocalControlTarget::Tcp { host, port } => {
-                log::debug!("control link: local-daemon-registry -> line-control tcp {host}:{port}");
+                log::debug!(
+                    "control link: local-daemon-registry -> line-control tcp {host}:{port}"
+                );
                 ControlInvocation::Tcp {
                     host,
                     port: port.to_string(),
@@ -455,7 +461,9 @@ pub(crate) fn promote_loopback_tcp(invocation: ControlInvocation) -> ControlInvo
         match crate::local_daemon_registry::find_local_daemon_by_port(port) {
             Ok(record) => record,
             Err(err) => {
-                log::debug!("control link: local-daemon-registry lookup for port {port} failed: {err}");
+                log::debug!(
+                    "control link: local-daemon-registry lookup for port {port} failed: {err}"
+                );
                 None
             }
         }

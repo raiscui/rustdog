@@ -1,9 +1,7 @@
 use rustyline::{error::ReadlineError, DefaultEditor};
 use std::io::{self, IsTerminal};
 
-use crate::control_line_read::{
-    read_line_limited, LineOutcome, MAX_CONTROL_MESSAGE_BYTES,
-};
+use crate::control_line_read::{read_line_limited, LineOutcome, MAX_CONTROL_MESSAGE_BYTES};
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum ControlStdinAction {
@@ -65,8 +63,7 @@ fn for_each_buffered_line(
             LineOutcome::TooLong { consumed_bytes } => {
                 eprintln!(
                     "[rdog] 输入行超过 {} 字节上限, 已丢弃 ({} 字节)",
-                    MAX_CONTROL_MESSAGE_BYTES,
-                    consumed_bytes
+                    MAX_CONTROL_MESSAGE_BYTES, consumed_bytes
                 );
                 continue;
             }
