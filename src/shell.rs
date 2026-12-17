@@ -600,9 +600,14 @@ fn run_forward_receiver_with_transport<E: ControlActionExecutor>(
 
 pub(crate) fn bridge_attached_pty_session(
     transport: &mut impl PtyBridgeTransport,
-    session: &mut crate::pty_control::AttachedPtySession,
+    session: &mut impl PtyBridgeSession,
 ) -> io::Result<()> {
-    transport.set_bridge_read_timeout(Some(std::time::Duration::from_millis(25)))?;
+    if let Err(err) =
+        transport.set_bridge_read_timeout(Some(std::time::Duration::from_millis(25)))
+    {
+        session.disconnect();
+        return Err(err);
+    }
     let result = bridge_attached_pty_session_inner(transport, session);
     let restore_result = transport.set_bridge_read_timeout(None);
     match (result, restore_result) {
@@ -620,6 +625,50 @@ pub(crate) trait PtyBridgeIo {
 /// A bridge transport that also carries the read timeout the bridge polls on.
 pub(crate) trait PtyBridgeTransport: PtyBridgeIo {
     fn set_bridge_read_timeout(&mut self, timeout: Option<std::time::Duration>) -> io::Result<()>;
+}
+
+pub(crate) trait PtyBridgeSession {
+    fn session_id(&self) -> &str;
+    fn try_recv_frame(
+        &mut self,
+    ) -> Result<crate::control_frames::ControlFrame, std::sync::mpsc::TryRecvError>;
+    fn send_stdin_bytes(&self, bytes: Vec<u8>) -> io::Result<()>;
+    fn resize(&self, cols: u16, rows: u16) -> io::Result<()>;
+    fn close(&self, reason: &str) -> io::Result<()>;
+    fn detach(&self, reason: &str) -> io::Result<()>;
+    fn disconnect(&self);
+}
+
+impl PtyBridgeSession for crate::pty_control::AttachedPtySession {
+    fn session_id(&self) -> &str {
+        crate::pty_control::AttachedPtySession::session_id(self)
+    }
+
+    fn try_recv_frame(
+        &mut self,
+    ) -> Result<crate::control_frames::ControlFrame, std::sync::mpsc::TryRecvError> {
+        crate::pty_control::AttachedPtySession::try_recv_frame(self)
+    }
+
+    fn send_stdin_bytes(&self, bytes: Vec<u8>) -> io::Result<()> {
+        crate::pty_control::AttachedPtySession::send_stdin_bytes(self, bytes)
+    }
+
+    fn resize(&self, cols: u16, rows: u16) -> io::Result<()> {
+        crate::pty_control::AttachedPtySession::resize(self, cols, rows)
+    }
+
+    fn close(&self, reason: &str) -> io::Result<()> {
+        crate::pty_control::AttachedPtySession::close(self, reason)
+    }
+
+    fn detach(&self, reason: &str) -> io::Result<()> {
+        crate::pty_control::AttachedPtySession::detach(self, reason)
+    }
+
+    fn disconnect(&self) {
+        crate::pty_control::AttachedPtySession::disconnect(self)
+    }
 }
 
 impl PtyBridgeIo for ControlTransport {
@@ -640,7 +689,18 @@ impl PtyBridgeTransport for ControlTransport {
 
 fn bridge_attached_pty_session_inner(
     transport: &mut impl PtyBridgeIo,
-    session: &mut crate::pty_control::AttachedPtySession,
+    session: &mut impl PtyBridgeSession,
+) -> io::Result<()> {
+    let result = bridge_attached_pty_session_loop(transport, session);
+    if result.is_err() {
+        session.disconnect();
+    }
+    result
+}
+
+fn bridge_attached_pty_session_loop(
+    transport: &mut impl PtyBridgeIo,
+    session: &mut impl PtyBridgeSession,
 ) -> io::Result<()> {
     // Drain a bounded batch, then always look at the wire. An unbounded drain lets a
     // sustained output backlog starve the lease renewals that arrive on the read
@@ -653,10 +713,7 @@ fn bridge_attached_pty_session_inner(
                 break;
             };
             budget -= 1;
-            if let Err(err) = transport.write_message(frame.to_wire_message().as_str()) {
-                session.disconnect();
-                return Err(err);
-            }
+            transport.write_message(frame.to_wire_message().as_str())?;
             if matches!(
                 ControlPeerSession::lifecycle_decision_for_frame(&frame),
                 ControlPeerLifecycleDecision::TerminalComplete { .. }
@@ -730,10 +787,7 @@ fn bridge_attached_pty_session_inner(
                     err.kind(),
                     io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
                 ) => {}
-            Err(err) => {
-                session.disconnect();
-                return Err(err);
-            }
+            Err(err) => return Err(err),
         }
     }
 }

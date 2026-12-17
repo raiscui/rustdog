@@ -1,13 +1,18 @@
-use super::{bridge_attached_pty_session_inner, PtyBridgeIo};
+use super::{
+    bridge_attached_pty_session, bridge_attached_pty_session_inner, PtyBridgeIo, PtyBridgeSession,
+    PtyBridgeTransport,
+};
 use crate::{
-    control_frames::ControlFrame,
+    control_frames::{ControlFrame, PtyResizeFrame, PtyStdinFrame},
     control_protocol::{PtyAttachRequest, PtyOpenRequest},
     pty_control::{
         attach_active_pty_session, close_active_pty_session, open_attached_pty_session,
-        AttachedPtySession,
+        render_pty_close_line, render_pty_detach_line, AttachedPtySession,
     },
 };
+use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use std::{
+    collections::VecDeque,
     fs, io,
     path::{Path, PathBuf},
     thread,
@@ -132,6 +137,327 @@ where
     fn write_message(&mut self, message: &str) -> io::Result<()> {
         (self.write)(message)
     }
+}
+
+struct TimeoutBridge<R, W> {
+    read: R,
+    write: W,
+    timeout_results: VecDeque<io::Result<()>>,
+    timeout_calls: Vec<Option<Duration>>,
+}
+
+impl<R, W> PtyBridgeIo for TimeoutBridge<R, W>
+where
+    R: FnMut() -> io::Result<Option<String>>,
+    W: FnMut(&str) -> io::Result<()>,
+{
+    fn read_message(&mut self) -> io::Result<Option<String>> {
+        (self.read)()
+    }
+    fn write_message(&mut self, message: &str) -> io::Result<()> {
+        (self.write)(message)
+    }
+}
+
+impl<R, W> PtyBridgeTransport for TimeoutBridge<R, W>
+where
+    R: FnMut() -> io::Result<Option<String>>,
+    W: FnMut(&str) -> io::Result<()>,
+{
+    fn set_bridge_read_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
+        self.timeout_calls.push(timeout);
+        match self.timeout_results.pop_front() {
+            Some(result) => result,
+            None => Ok(()),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FaultyCall {
+    SendStdin,
+    Resize,
+    Close,
+    Detach,
+}
+
+struct FaultySession {
+    inner: AttachedPtySession,
+    fault_call: FaultyCall,
+    fault_kind: io::ErrorKind,
+    fault_message: &'static str,
+}
+
+impl FaultySession {
+    fn new(
+        inner: AttachedPtySession,
+        fault_call: FaultyCall,
+        fault_kind: io::ErrorKind,
+        fault_message: &'static str,
+    ) -> Self {
+        Self {
+            inner,
+            fault_call,
+            fault_kind,
+            fault_message,
+        }
+    }
+
+    fn injected(&self, call: FaultyCall) -> io::Result<()> {
+        if self.fault_call == call {
+            Err(io::Error::new(self.fault_kind, self.fault_message))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn inner_mut(&mut self) -> &mut AttachedPtySession {
+        &mut self.inner
+    }
+}
+
+impl PtyBridgeSession for FaultySession {
+    fn session_id(&self) -> &str {
+        self.inner.session_id()
+    }
+    fn try_recv_frame(&mut self) -> Result<ControlFrame, std::sync::mpsc::TryRecvError> {
+        self.inner.try_recv_frame()
+    }
+    fn send_stdin_bytes(&self, bytes: Vec<u8>) -> io::Result<()> {
+        self.injected(FaultyCall::SendStdin)?;
+        self.inner.send_stdin_bytes(bytes)
+    }
+    fn resize(&self, cols: u16, rows: u16) -> io::Result<()> {
+        self.injected(FaultyCall::Resize)?;
+        self.inner.resize(cols, rows)
+    }
+    fn close(&self, reason: &str) -> io::Result<()> {
+        self.injected(FaultyCall::Close)?;
+        self.inner.close(reason)
+    }
+    fn detach(&self, reason: &str) -> io::Result<()> {
+        self.injected(FaultyCall::Detach)?;
+        self.inner.detach(reason)
+    }
+    fn disconnect(&self) {
+        self.inner.disconnect();
+    }
+}
+
+fn first_message_error(session: &mut impl PtyBridgeSession, message: String) -> io::Error {
+    let mut pending = Some(message);
+    bridge_attached_pty_session_inner(
+        &mut MemoryBridge {
+            read: move || -> io::Result<Option<String>> {
+                match pending.take() {
+                    Some(message) => Ok(Some(message)),
+                    None => panic!("bridge must return after the first message error"),
+                }
+            },
+            write: |_: &str| -> io::Result<()> { Ok(()) },
+        },
+        session,
+    )
+    .unwrap_err()
+}
+
+#[test]
+fn timeout_setup_failure_reaps_attached_child() {
+    let (fixture, mut session) = Fixture::open();
+    let (other, mut healthy) = Fixture::open();
+    let mut transport = TimeoutBridge {
+        read: || -> io::Result<Option<String>> {
+            panic!("timeout setup failure must return before any read")
+        },
+        write: |_: &str| -> io::Result<()> {
+            panic!("timeout setup failure must return before any write")
+        },
+        timeout_results: VecDeque::from(vec![Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "injected timeout setup failure",
+        ))]),
+        timeout_calls: Vec::new(),
+    };
+    let error = bridge_attached_pty_session(&mut transport, &mut session).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(error.to_string(), "injected timeout setup failure");
+    assert_eq!(
+        transport.timeout_calls,
+        vec![Some(Duration::from_millis(25))]
+    );
+    disconnected_exit(&mut session, &fixture);
+    assert!(other.alive());
+    terminal_exit(&mut healthy, &other);
+}
+
+#[test]
+fn stdin_frame_send_failure_reaps_attached_child() {
+    let (fixture, session) = Fixture::open();
+    let message = PtyStdinFrame {
+        session_id: session.session_id().to_owned(),
+        data: BASE64_STANDARD.encode(b"fixture-check\n"),
+    }
+    .to_wire_message();
+    let mut session = FaultySession::new(
+        session,
+        FaultyCall::SendStdin,
+        io::ErrorKind::Other,
+        "injected stdin-frame send failure",
+    );
+    let error = first_message_error(&mut session, message);
+    assert_eq!(error.kind(), io::ErrorKind::Other);
+    assert_eq!(error.to_string(), "injected stdin-frame send failure");
+    disconnected_exit(session.inner_mut(), &fixture);
+}
+
+#[test]
+fn plain_message_send_failure_reaps_attached_child() {
+    let (fixture, session) = Fixture::open();
+    let mut session = FaultySession::new(
+        session,
+        FaultyCall::SendStdin,
+        io::ErrorKind::Other,
+        "injected plain-message send failure",
+    );
+    let error = first_message_error(&mut session, "fixture-check".to_owned());
+    assert_eq!(error.kind(), io::ErrorKind::Other);
+    assert_eq!(error.to_string(), "injected plain-message send failure");
+    disconnected_exit(session.inner_mut(), &fixture);
+}
+
+#[test]
+fn resize_failure_reaps_attached_child() {
+    let (fixture, session) = Fixture::open();
+    let message = PtyResizeFrame {
+        session_id: session.session_id().to_owned(),
+        cols: 100,
+        rows: 40,
+    }
+    .to_wire_message();
+    let mut session = FaultySession::new(
+        session,
+        FaultyCall::Resize,
+        io::ErrorKind::InvalidInput,
+        "injected resize failure",
+    );
+    let error = first_message_error(&mut session, message);
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(error.to_string(), "injected resize failure");
+    disconnected_exit(session.inner_mut(), &fixture);
+}
+
+#[test]
+fn close_command_failure_reaps_attached_child() {
+    let (fixture, session) = Fixture::open();
+    let message = render_pty_close_line(session.session_id()).unwrap();
+    let mut session = FaultySession::new(
+        session,
+        FaultyCall::Close,
+        io::ErrorKind::BrokenPipe,
+        "injected close failure",
+    );
+    let error = first_message_error(&mut session, message);
+    assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+    assert_eq!(error.to_string(), "injected close failure");
+    disconnected_exit(session.inner_mut(), &fixture);
+}
+
+#[test]
+fn detach_command_failure_reaps_attached_child() {
+    let (fixture, session) = Fixture::open();
+    let message = render_pty_detach_line(session.session_id()).unwrap();
+    let mut session = FaultySession::new(
+        session,
+        FaultyCall::Detach,
+        io::ErrorKind::ConnectionAborted,
+        "injected detach failure",
+    );
+    let error = first_message_error(&mut session, message);
+    assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
+    assert_eq!(error.to_string(), "injected detach failure");
+    disconnected_exit(session.inner_mut(), &fixture);
+}
+
+#[test]
+fn malformed_stdin_frame_reaps_attached_child() {
+    let (fixture, mut session) = Fixture::open();
+    let error = first_message_error(&mut session, "@pty-stdin {not-json".to_owned());
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    disconnected_exit(&mut session, &fixture);
+}
+
+#[test]
+fn close_message_reaps_attached_child() {
+    let (fixture, mut session) = Fixture::open();
+    let close_line = render_pty_close_line(session.session_id()).unwrap();
+    let mut pending = Some(close_line);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    bridge_attached_pty_session_inner(
+        &mut MemoryBridge {
+            read: move || -> io::Result<Option<String>> {
+                if let Some(message) = pending.take() {
+                    return Ok(Some(message));
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "close produced no terminal frame"
+                );
+                thread::sleep(Duration::from_millis(2));
+                Err(io::ErrorKind::WouldBlock.into())
+            },
+            write: |_: &str| -> io::Result<()> { Ok(()) },
+        },
+        &mut session,
+    )
+    .unwrap();
+    fixture.expect_reaped();
+}
+
+#[test]
+fn detach_message_releases_attached_child_for_reattach() {
+    let (fixture, mut session) = Fixture::open();
+    let detach_line = render_pty_detach_line(session.session_id()).unwrap();
+    let mut pending = Some(detach_line);
+    let mut saw_detached = false;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    bridge_attached_pty_session_inner(
+        &mut MemoryBridge {
+            read: move || -> io::Result<Option<String>> {
+                if let Some(message) = pending.take() {
+                    return Ok(Some(message));
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "detach produced no detached frame"
+                );
+                thread::sleep(Duration::from_millis(2));
+                Err(io::ErrorKind::WouldBlock.into())
+            },
+            write: |line: &str| -> io::Result<()> {
+                if let ControlFrame::PtyDetached(frame) =
+                    ControlFrame::parse_inbound_result_message(line)?
+                {
+                    saw_detached = true;
+                    assert_eq!(frame.reason, "owner_detach");
+                }
+                Ok(())
+            },
+        },
+        &mut session,
+    )
+    .unwrap();
+    assert!(saw_detached);
+    assert!(fixture.alive());
+    let session_id = session.session_id().to_owned();
+    drop(session);
+    let mut reattached = attach_active_pty_session(PtyAttachRequest {
+        session_id,
+        cols: 80,
+        rows: 24,
+    })
+    .unwrap()
+    .expect("detached child still attachable");
+    terminal_exit(&mut reattached, &fixture);
 }
 
 fn injected_read_failure(session: &mut AttachedPtySession) -> io::Error {
