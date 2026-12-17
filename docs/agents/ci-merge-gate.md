@@ -36,6 +36,31 @@ script 在 `copy-dylibs` 里 panic。同一时期 `main` 上还有 `recording_e2
 > 注意: 本仓库的 GitHub App 身份**读不到** branch protection (`403 Resource not accessible
 > by integration`), 所以"设置侧是否已对齐"只能由人核对。这条是已知缺口, 不是本文件的省略。
 
+### 1a. 查询 PR 的七项检查
+
+在仓库根目录用已登录 GitHub 的 `gh` 和 Python 3 运行。第二个参数填 PR 编号，第三个参数填该 PR 的完整 head SHA。例如，复核 PR #251 的检查记录：
+
+```bash
+python3 scripts/ci/merge-readiness.py raiscui/rustdog 251 7a6db045930b26c6182e025c386f1d75a21e5884
+```
+
+Windows 上可用 `py -3` 启动。脚本只通过 GitHub API 读取 PR 和 check-run，在读取检查前后核对 PR 的 `main` 基座和当前 head。输出 JSON 含 `verdict`、当前 head 和逐项的检查 ID、状态与结论。退出码 `0` 表示 `green`，`1` 表示其他判定，`2` 表示命令用法错误。
+
+| `verdict` | 判据 |
+| --- | --- |
+| `green` | 表中七项均有同一当前 head 的 GitHub Actions `completed/success`。 |
+| `failed` | 有必需检查失败或超时。上游 build 失败时，下游 test 的 `skipped` 保留原结论。 |
+| `running` | 有必需检查仍在排队或执行，且本次未读到 `failed`。 |
+| `no_pass` | 缺项、零 check-run、检查跳过或取消、PR 与输入不符、GitHub 读取失败等无法确认通过的情况。 |
+
+同名检查有未完成记录时，优先报告 ID 最大的未完成记录。全部完成时使用 ID 最大的记录。`verdict` 描述 CI 读数，合并权限及 GitHub 分支保护按仓库各自的规则执行。
+
+运行单测：
+
+```bash
+python3 -B -m unittest discover -s scripts/ci -p test_merge_readiness.py -v
+```
+
 ## 2. 触发面
 
 ```yaml
