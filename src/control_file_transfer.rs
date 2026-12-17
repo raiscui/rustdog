@@ -1503,6 +1503,8 @@ mod tests {
 
     #[test]
     fn full_upload_flow_commits_and_verifies() {
+        let _sweep_guard = lock_sweep_test();
+        let _orphans = OrphanTableSnapshot::take();
         // 会话表是进程级单例: 别的并行用例 (尤其是按未来时钟调 `reap_idle_transfers`
         // 的那几条) 会在本用例两次调用之间把它的会话扫掉, 于是同一条断言时而报
         // 「offset 不连续」、时而报「未知 transfer_id」(2026-12-03 CI 上实测到)。
@@ -1547,6 +1549,8 @@ mod tests {
 
     #[test]
     fn zero_byte_upload_commits_an_empty_file() {
+        let _sweep_guard = lock_sweep_test();
+        let _orphans = OrphanTableSnapshot::take();
         // RAI-559: 零字节上传没有块, 而 `@file-end` 要对着暂存文件算摘要 —— open 阶段没把暂存
         // 文件建出来的话, 这条路径在打完 "0/0 (100%)" 之后报 `No such file or directory`。
         let dir = std::env::temp_dir().join(format!("rdog-ft-zero-{}", std::process::id()));
@@ -1579,6 +1583,8 @@ mod tests {
 
     #[test]
     fn a_cancel_after_open_with_no_chunks_still_cleans_the_staging_file() {
+        let _sweep_guard = lock_sweep_test();
+        let _orphans = OrphanTableSnapshot::take();
         // open 现在会建出空暂存文件, 取消路径必须把这条空文件也收掉 —— 否则每次"开了但没发块"
         // 的上传都会在目标目录里留一个 0 字节残片, 而它就是别人续传时会认领的那份进度。
         let dir = std::env::temp_dir().join(format!("rdog-ft-zero-cancel-{}", std::process::id()));
@@ -1603,6 +1609,8 @@ mod tests {
 
     #[test]
     fn digest_mismatch_cleans_up_partial() {
+        let _sweep_guard = lock_sweep_test();
+        let _orphans = OrphanTableSnapshot::take();
         // 会话表是进程级单例: 别的并行用例 (尤其是按未来时钟调 `reap_idle_transfers`
         // 的那几条) 会在本用例两次调用之间把它的会话扫掉, 于是同一条断言时而报
         // 「offset 不连续」、时而报「未知 transfer_id」(2026-12-03 CI 上实测到)。
@@ -1638,6 +1646,8 @@ mod tests {
 
     #[test]
     fn out_of_order_chunk_is_rejected() {
+        let _sweep_guard = lock_sweep_test();
+        let _orphans = OrphanTableSnapshot::take();
         // 会话表是进程级单例: 别的并行用例 (尤其是按未来时钟调 `reap_idle_transfers`
         // 的那几条) 会在本用例两次调用之间把它的会话扫掉, 于是同一条断言时而报
         // 「offset 不连续」、时而报「未知 transfer_id」(2026-12-03 CI 上实测到)。
@@ -1711,6 +1721,8 @@ mod tests {
 
     #[test]
     fn oversize_chunk_is_rejected() {
+        let _sweep_guard = lock_sweep_test();
+        let _orphans = OrphanTableSnapshot::take();
         // 会话表是进程级单例: 别的并行用例 (尤其是按未来时钟调 `reap_idle_transfers`
         // 的那几条) 会在本用例两次调用之间把它的会话扫掉, 于是同一条断言时而报
         // 「offset 不连续」、时而报「未知 transfer_id」(2026-12-03 CI 上实测到)。
@@ -1736,6 +1748,8 @@ mod tests {
 
     #[test]
     fn committed_session_is_retired_so_a_later_upload_keeps_its_partial() {
+        let _sweep_guard = lock_sweep_test();
+        let _orphans = OrphanTableSnapshot::take();
         let _guard = TRANSFER_TABLE_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -1838,6 +1852,8 @@ mod tests {
 
     #[test]
     fn open_is_refused_when_another_session_holds_the_same_partial_path() {
+        let _sweep_guard = lock_sweep_test();
+        let _orphans = OrphanTableSnapshot::take();
         let _guard = TRANSFER_TABLE_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -1886,6 +1902,8 @@ mod tests {
 
     #[test]
     fn file_cancel_executes_from_the_compact_object_syntax() {
+        let _sweep_guard = lock_sweep_test();
+        let _orphans = OrphanTableSnapshot::take();
         // 只断言"解析成了 FileCancel 变体"是不够的: 行协议面向模型, 模型会写
         // `@file-cancel:{transfer_id:"x"}` 这种不带引号的键. 这条从解析一路走到执行,
         // 证明那个写法真的能取消掉一条传输, 而不是在 serde_json 那里就断了.
@@ -1939,6 +1957,117 @@ mod tests {
     /// 未来的假时钟会把并行用例按真实时刻登记的会话一并判成过期 (RAI-594)。
     static SWEEP_TEST_LOCK: Mutex<()> = Mutex::new(());
 
+    thread_local! {
+        static SWEEP_TEST_LOCK_OWNER: std::cell::Cell<Option<std::thread::ThreadId>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    struct SweepTestGuard {
+        _guard: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl Drop for SweepTestGuard {
+        fn drop(&mut self) {
+            SWEEP_TEST_LOCK_OWNER.with(|owner| owner.set(None));
+        }
+    }
+
+    fn lock_sweep_test() -> SweepTestGuard {
+        let guard = SWEEP_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let previous = SWEEP_TEST_LOCK_OWNER.with(|owner| owner.get());
+        assert!(
+            previous.is_none(),
+            "SWEEP_TEST_LOCK 在同一线程重入: 当前线程已经持有 guard"
+        );
+        SWEEP_TEST_LOCK_OWNER.with(|owner| owner.set(Some(std::thread::current().id())));
+        SweepTestGuard { _guard: guard }
+    }
+
+    fn assert_sweep_test_lock_held() {
+        let owner = SWEEP_TEST_LOCK_OWNER.with(|owner| owner.get());
+        assert_eq!(
+            owner,
+            Some(std::thread::current().id()),
+            "调用线程未持有 SWEEP_TEST_LOCK guard; 先取 SWEEP_TEST_LOCK (顺序 SWEEP_TEST_LOCK -> TRANSFER_TABLE_TEST_LOCK)"
+        );
+    }
+
+    struct OrphanTableSnapshot {
+        saved: HashMap<PathBuf, u64>,
+    }
+
+    impl OrphanTableSnapshot {
+        fn take() -> Self {
+            assert_sweep_test_lock_held();
+            let saved = std::mem::take(
+                &mut *super::orphan_partials()
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            );
+            Self { saved }
+        }
+    }
+
+    impl Drop for OrphanTableSnapshot {
+        fn drop(&mut self) {
+            let mut table = super::orphan_partials()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *table = std::mem::take(&mut self.saved);
+        }
+    }
+
+    fn orphan_partials() -> &'static Mutex<HashMap<PathBuf, u64>> {
+        assert_sweep_test_lock_held();
+        super::orphan_partials()
+    }
+
+    fn execute_put_file(payload: &str) -> std::io::Result<Value> {
+        assert_sweep_test_lock_held();
+        super::execute_put_file(payload)
+    }
+
+    fn execute_file_end(payload: &str) -> std::io::Result<Value> {
+        assert_sweep_test_lock_held();
+        super::execute_file_end(payload)
+    }
+
+    fn execute_file_cancel(payload: &str) -> std::io::Result<Value> {
+        assert_sweep_test_lock_held();
+        super::execute_file_cancel(payload)
+    }
+
+    fn reap_idle_transfers(
+        now_ms: u64,
+        idle_timeout_ms: u64,
+        resume_window_ms: u64,
+    ) -> (usize, usize) {
+        assert_sweep_test_lock_held();
+        super::reap_idle_transfers(now_ms, idle_timeout_ms, resume_window_ms)
+    }
+
+    fn restore_index() -> usize {
+        assert_sweep_test_lock_held();
+        super::restore_index()
+    }
+
+    fn persist_index(sessions: &HashMap<String, TransferSession>) {
+        assert_sweep_test_lock_held();
+        super::persist_index(sessions)
+    }
+
+    fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+        if let Some(message) = payload.downcast_ref::<String>() {
+            message.clone()
+        } else if let Some(message) = payload.downcast_ref::<&str>() {
+            (*message).to_string()
+        } else {
+            "non-string panic payload".to_string()
+        }
+    }
+
     /// 两把锁的**获取顺序**: 先 `SWEEP_TEST_LOCK`, 再 `TRANSFER_TABLE_TEST_LOCK`, 所有用例一致。
     ///
     /// 顺序不一致就是死锁: 一个线程持 TRANSFER 等 SWEEP, 另一个持 SWEEP 等 TRANSFER, 两个都不动,
@@ -1960,6 +2089,8 @@ mod tests {
 
     #[test]
     fn cancel_drops_registry_entry_and_partial() {
+        let _sweep_guard = lock_sweep_test();
+        let _orphans = OrphanTableSnapshot::take();
         let _guard = TRANSFER_TABLE_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -2001,6 +2132,8 @@ mod tests {
 
     #[test]
     fn cancel_leaves_existing_target_file_untouched() {
+        let _sweep_guard = lock_sweep_test();
+        let _orphans = OrphanTableSnapshot::take();
         let _guard = TRANSFER_TABLE_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -2030,6 +2163,8 @@ mod tests {
 
     #[test]
     fn cancel_of_download_session_drops_entry_without_touching_source() {
+        let _sweep_guard = lock_sweep_test();
+        let _orphans = OrphanTableSnapshot::take();
         let _guard = TRANSFER_TABLE_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -2060,9 +2195,8 @@ mod tests {
         // 规格 §2.5 B4: 空闲只说明"没人来了", 不说明数据无效 —— 会话移出注册表, 半成品留到
         // 续传窗口末。删掉的代价是"客户端休眠 15 分钟就丢 178 MB, 回来只看到 written:0"。
         // 两把都要: 顺序按模块约定的 SWEEP -> TRANSFER (反着会与另外五条互锁)。
-        let _sweep_guard = SWEEP_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _sweep_guard = lock_sweep_test();
+        let _orphans = OrphanTableSnapshot::take();
         let _guard = TRANSFER_TABLE_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -2133,9 +2267,8 @@ mod tests {
         // 验收 2: 重启后 resume:true 的 offset 必须来自盘上的长度, 不是 0。
         // `restore_index()` 会把索引里的孤儿塞回**全局孤儿表** (persist_index 落盘时把当时的孤儿
         // 一起写进去), 所以除了会话表锁, 也按 :1810 那条纪律拿回收锁。
-        let _sweep_guard = SWEEP_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _sweep_guard = lock_sweep_test();
+        let _orphans = OrphanTableSnapshot::take();
         let _guard = TRANSFER_TABLE_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -2175,9 +2308,8 @@ mod tests {
 
     #[test]
     fn restored_index_lets_the_sweep_reclaim_after_restart() {
-        let _sweep_guard = SWEEP_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _sweep_guard = lock_sweep_test();
+        let _orphans = OrphanTableSnapshot::take();
 
         // 验收 1: 重启后 TTL 仍能回收遗留半成品 (盘上无残留)。
         let _guard = TRANSFER_TABLE_TEST_LOCK
@@ -2231,9 +2363,8 @@ mod tests {
     fn corrupt_index_is_ignored_and_leaves_files_untouched() {
         // 验收 3: 索引损坏 → fail-closed, 不静默当成新传输, 也不销毁盘上的东西。
         // 调 `restore_index()` 就要拿回收锁 (见 :1810 的纪律): 索引可读时它会写全局孤儿表。
-        let _sweep_guard = SWEEP_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _sweep_guard = lock_sweep_test();
+        let _orphans = OrphanTableSnapshot::take();
         let _guard = TRANSFER_TABLE_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -2273,6 +2404,8 @@ mod tests {
 
     #[test]
     fn chunk_side_gate_rejects_writes_past_the_declared_size() {
+        let _sweep_guard = lock_sweep_test();
+        let _orphans = OrphanTableSnapshot::take();
         // 会话表是进程级单例: 别的并行用例 (尤其是按未来时钟调 `reap_idle_transfers`
         // 的那几条) 会在本用例两次调用之间把它的会话扫掉, 于是同一条断言时而报
         // 「offset 不连续」、时而报「未知 transfer_id」(2026-12-03 CI 上实测到)。
@@ -2312,6 +2445,8 @@ mod tests {
 
     #[test]
     fn chunk_is_refused_when_the_partial_was_changed_behind_the_session() {
+        let _sweep_guard = lock_sweep_test();
+        let _orphans = OrphanTableSnapshot::take();
         // 会话表是进程级单例: 别的并行用例 (尤其是按未来时钟调 `reap_idle_transfers`
         // 的那几条) 会在本用例两次调用之间把它的会话扫掉, 于是同一条断言时而报
         // 「offset 不连续」、时而报「未知 transfer_id」(2026-12-03 CI 上实测到)。
@@ -2353,6 +2488,8 @@ mod tests {
 
     #[test]
     fn put_file_without_resume_field_is_rejected() {
+        let _sweep_guard = lock_sweep_test();
+        let _orphans = OrphanTableSnapshot::take();
         // resume 是必填字段: 默认 false 会静默抹掉进度, 默认 true 会在调用方想重来时静默续上,
         // 两个默认值都错 —— 所以缺字段一律拒, 不猜。
         let dir = std::env::temp_dir().join(format!("rdog-ft-noresume-{}", std::process::id()));
@@ -2374,6 +2511,8 @@ mod tests {
 
     #[test]
     fn declared_size_over_the_limit_is_rejected_before_any_disk_write() {
+        let _sweep_guard = lock_sweep_test();
+        let _orphans = OrphanTableSnapshot::take();
         // 上限在 open 按声明 size 先拒一次: 一次被拒的大上传不该先落满盘再失败。
         set_limits_for_tests(TransferLimits {
             max_bytes: 4,
@@ -2432,6 +2571,8 @@ mod tests {
 
     #[test]
     fn session_limit_is_enforced_end_to_end() {
+        let _sweep_guard = lock_sweep_test();
+        let _orphans = OrphanTableSnapshot::take();
         // 会话表是进程级单例: 别的并行用例 (尤其是按未来时钟调 `reap_idle_transfers`
         // 的那几条) 会在本用例两次调用之间把它的会话扫掉, 于是同一条断言时而报
         // 「offset 不连续」、时而报「未知 transfer_id」(2026-12-03 CI 上实测到)。
@@ -2484,9 +2625,8 @@ mod tests {
 
     #[test]
     fn orphaned_partial_is_reclaimed_by_the_resume_window() {
-        let _sweep_guard = SWEEP_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _sweep_guard = lock_sweep_test();
+        let _orphans = OrphanTableSnapshot::take();
 
         // 孤儿按**续传窗口**回收 (规格 C3), 不是按空闲阈值: 空闲只说明"没人来了",
         // 那些字节仍然有效, 要留到客户端还能回来的最后一刻。
@@ -2533,9 +2673,8 @@ mod tests {
 
     #[test]
     fn orphan_survives_restart_through_the_index() {
-        let _sweep_guard = SWEEP_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _sweep_guard = lock_sweep_test();
+        let _orphans = OrphanTableSnapshot::take();
 
         // 孤儿不落盘的话, 重启后既没人认领也没人回收 —— 正是 RAI-424 要消灭的永久残留。
         let _guard = TRANSFER_TABLE_TEST_LOCK
@@ -2590,9 +2729,8 @@ mod tests {
         //   - 用**真实时钟**做 open, 而本用例的 sweep 用未来时钟 (on_disk_mtime + 10s) 回收过期
         //     半成品 —— 那个未来时刻会把并行用例按真实时刻登记的会话一并判过期 (靠 SWEEP 挡住)。
         // 顺序按模块约定的 SWEEP -> TRANSFER (反着会与另外五条互锁)。
-        let _sweep_guard = SWEEP_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _sweep_guard = lock_sweep_test();
+        let _orphans = OrphanTableSnapshot::take();
         let _guard = TRANSFER_TABLE_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -2736,9 +2874,8 @@ mod tests {
         //   乙 temp 恰好就是该目标推导出来的暂存路径且文件存在 → 只能由目标校验 (拒 `..`) 拒。
         // 同 `restored_index_resumes_from_the_partial_length`: 这里也调 `restore_index()`,
         // 会写全局孤儿表, 必须连回收锁一起拿。
-        let _sweep_guard = SWEEP_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _sweep_guard = lock_sweep_test();
+        let _orphans = OrphanTableSnapshot::take();
         let _guard = TRANSFER_TABLE_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -2810,9 +2947,8 @@ mod tests {
     fn missing_index_restores_nothing_and_creates_nothing() {
         // 验收 3 的另一半: 索引路径不存在时不得凭空造一个, 也不得把"没有索引"当成错误去重试。
         // 调 `restore_index()` 就要拿回收锁 (见 :1810 的纪律): 索引可读时它会写全局孤儿表。
-        let _sweep_guard = SWEEP_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _sweep_guard = lock_sweep_test();
+        let _orphans = OrphanTableSnapshot::take();
         let dir = std::env::temp_dir().join(format!("rdog-ft-idx-missing-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let index = dir.join("does-not-exist.json");
@@ -2826,6 +2962,8 @@ mod tests {
 
     #[test]
     fn target_may_not_live_in_the_reserved_staging_dir() {
+        let _sweep_guard = lock_sweep_test();
+        let _orphans = OrphanTableSnapshot::take();
         // 暂存文件住在 <目标目录>/.rdog-partial/ 里。目标路径若被允许落进这个目录, 就等于允许
         // 客户端把别人的暂存文件当成目标来覆盖/删除 —— 而目标名怎么拼都改变不了"它在不在这个
         // 目录里", 所以这一条比"逐个封堵别名"稳。
@@ -2917,6 +3055,8 @@ mod tests {
 
     #[test]
     fn staging_name_is_injective_so_two_targets_never_share_a_partial() {
+        let _sweep_guard = lock_sweep_test();
+        let _orphans = OrphanTableSnapshot::take();
         // "model" 与 "model.bin" 用 with_extension 推导会落到同一个暂存名, 于是两个**不同**
         // 目标共用一份半成品: 对 model.bin 的非续传重开会把 model 留着续传的字节删掉, 而
         // model 本身没被碰过. 暂存名必须由目标路径单射得到.
@@ -3001,6 +3141,8 @@ mod tests {
 
     #[test]
     fn resume_without_a_partial_reports_open_not_resumed() {
+        let _sweep_guard = lock_sweep_test();
+        let _orphans = OrphanTableSnapshot::take();
         // resume:true 但盘上没有半成品 (从没传过, 或已被窗口 sweep 删掉) 时起始 offset 是 0.
         // 报 "resumed" 会把"重来了"伪装成"续上了" —— 静默重传正是这条 lane 反复要防的东西.
         let _guard = TRANSFER_TABLE_TEST_LOCK
@@ -3026,6 +3168,8 @@ mod tests {
 
     #[test]
     fn resume_reuses_the_live_session_instead_of_being_refused() {
+        let _sweep_guard = lock_sweep_test();
+        let _orphans = OrphanTableSnapshot::take();
         // 断线重连后客户端就是拿同一个 id + resume:true 回来的 —— 这是
         // specs/file-transfer-control-spec.md 的"传输 SHALL 可续传"本身. 准入若把它一并拒掉,
         // 续传这个能力就等于不存在.
@@ -3109,6 +3253,8 @@ mod tests {
 
     #[test]
     fn open_is_refused_while_the_same_id_has_a_live_session() {
+        let _sweep_guard = lock_sweep_test();
+        let _orphans = OrphanTableSnapshot::take();
         let _guard = TRANSFER_TABLE_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -3164,5 +3310,139 @@ mod tests {
         .unwrap();
         execute_file_cancel(&format!(r#"{{"transfer_id":"{tid}"}}"#)).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sweep_test_lock_rejects_unheld_entry_points() {
+        let orphan = std::panic::catch_unwind(|| {
+            let _ = orphan_partials();
+        });
+        let orphan_message = panic_message(orphan.expect_err("orphan_partials 未持锁必须 panic"));
+        assert!(
+            orphan_message.contains("SWEEP_TEST_LOCK"),
+            "{orphan_message}"
+        );
+
+        let reap = std::panic::catch_unwind(|| {
+            let _ = reap_idle_transfers(1_000, 1_000, 1_000);
+        });
+        let reap_message = panic_message(reap.expect_err("reap_idle_transfers 未持锁必须 panic"));
+        assert!(reap_message.contains("SWEEP_TEST_LOCK"), "{reap_message}");
+
+        let restore = std::panic::catch_unwind(|| {
+            let _ = restore_index();
+        });
+        let restore_message = panic_message(restore.expect_err("restore_index 未持锁必须 panic"));
+        assert!(
+            restore_message.contains("SWEEP_TEST_LOCK"),
+            "{restore_message}"
+        );
+
+        let put = std::panic::catch_unwind(|| {
+            let _ = execute_put_file(
+                r#"{"transfer_id":"unheld","path":"unheld.bin","size":1,"resume":false}"#,
+            );
+        });
+        let put_message = panic_message(put.expect_err("execute_put_file 未持锁必须 panic"));
+        assert!(put_message.contains("SWEEP_TEST_LOCK"), "{put_message}");
+    }
+
+    #[test]
+    fn sweep_test_lock_rejects_unheld_call_while_another_thread_holds_it() {
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let _guard = lock_sweep_test();
+            ready_tx.send(()).unwrap();
+            let _ = release_rx.recv_timeout(std::time::Duration::from_secs(5));
+        });
+        ready_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("holder must acquire SWEEP_TEST_LOCK");
+        let started = std::time::Instant::now();
+        let result = std::panic::catch_unwind(|| {
+            let _ = reap_idle_transfers(1_000, 1_000, 1_000);
+        });
+        let elapsed = started.elapsed();
+        let _ = release_tx.send(());
+        holder.join().unwrap();
+        let message = panic_message(result.expect_err("另一线程占锁时未持 guard 必须 panic"));
+        assert!(message.contains("SWEEP_TEST_LOCK"), "{message}");
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "未持 guard 的调用必须立刻失败, 不能等另一线程放锁: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn sweep_test_lock_allows_held_entry_points_and_snapshot() {
+        let _sweep_guard = lock_sweep_test();
+        let _orphans = OrphanTableSnapshot::take();
+        let dir = std::env::temp_dir().join(format!("rdog-ft-sweep-guard-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        set_index_path_for_tests(dir.join("partials.json"));
+        let partial = dir
+            .join(STAGING_DIR)
+            .join("guard.bin.0123456789abcdef.partial");
+        std::fs::create_dir_all(partial.parent().unwrap()).unwrap();
+        std::fs::write(&partial, b"x").unwrap();
+        orphan_partials()
+            .lock()
+            .unwrap()
+            .insert(partial.clone(), 1_000);
+        assert_eq!(restore_index(), 0, "不存在的索引不恢复任何条目");
+        let (reaped, _) = reap_idle_transfers(2_000, 1_000, 1_000);
+        assert!(reaped >= 1, "持 guard 的正常回收路径必须通过");
+        assert!(!partial.exists(), "窗口过后的孤儿必须被回收");
+
+        let target = dir.join("guard-target.bin");
+        let tid = unique_id("guard");
+        let opened = execute_put_file(&format!(
+            r#"{{"transfer_id":"{tid}","path":"{}","size":1,"resume":false}}"#,
+            escape_json(&target.display().to_string())
+        ))
+        .unwrap();
+        assert_eq!(opened["state"], "open");
+        execute_file_cancel(&format!(r#"{{"transfer_id":"{tid}"}}"#)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn orphan_table_snapshot_restores_on_panic_unwind() {
+        let guard = lock_sweep_test();
+        let sentinel =
+            std::env::temp_dir().join(format!("rdog-ft-snapshot-sentinel-{}", std::process::id()));
+        let transient =
+            std::env::temp_dir().join(format!("rdog-ft-snapshot-transient-{}", std::process::id()));
+        orphan_partials()
+            .lock()
+            .unwrap()
+            .insert(sentinel.clone(), 7);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _snapshot = OrphanTableSnapshot::take();
+            orphan_partials()
+                .lock()
+                .unwrap()
+                .insert(transient.clone(), 9);
+            panic!("simulated test panic");
+        }));
+        assert!(result.is_err());
+        let table = orphan_partials().lock().unwrap();
+        assert!(table.contains_key(&sentinel), "panic unwind 必须还原快照");
+        assert!(
+            !table.contains_key(&transient),
+            "panic 前写入的临时条目不得泄漏"
+        );
+        drop(table);
+        orphan_partials().lock().unwrap().remove(&sentinel);
+        drop(guard);
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = lock_sweep_test();
+            panic!("simulated guard panic");
+        }));
+        assert!(result.is_err());
+        let _guard = lock_sweep_test();
+        let _ = orphan_partials();
     }
 }
