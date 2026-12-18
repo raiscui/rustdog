@@ -332,6 +332,14 @@ const DEFAULT_CHUNK_ACK_TIMEOUT_MS: u64 = 30 * 1000;
 /// daemon 那一半的证据文件名, 落在 `--bulk-path-json` 的同目录 (§4.3 的跨端 join 输入)。
 pub(crate) const DAEMON_HALF_FILE: &str = "bulk-path.daemon.json";
 
+#[derive(Default)]
+struct TransferClaims {
+    tokens: std::collections::HashMap<String, String>,
+    active: std::collections::HashSet<String>,
+}
+
+const LEASE_LOCK_SLOTS: u64 = 256;
+
 /// `--put` 的 transfer_id 复用表。
 ///
 /// # 为什么需要
@@ -350,7 +358,7 @@ pub(crate) const DAEMON_HALF_FILE: &str = "bulk-path.daemon.json";
 /// 覆盖掉 —— 200 轮实测丢一条键 144 次。临时文件 + rename 只保证"读者看不到半张表", 挡不住
 /// "读-改-写丢更新"。键本身是天然可分的, 一个键一个文件之后 `put` / `remove` 只碰自己那份,
 /// 条目文件没有跨键读-改-写窗口, 不会丢别人的键; 但键上的 owner 租约需要跨进程读-改-写,
-/// 故另用 per-key `<FNV-1a 64>.lease.lock` (OS 文件锁, 进程死亡自动释放) 串行化租约与条目更新。
+/// 故用 `lease_lock_name` 映射到有界 OS 锁槽, 串行化租约与条目更新。不同键映到同一槽时会互斥。
 ///
 /// 单文件仍然 temp + rename: 那才是它该保的东西 —— 一个键的文件要么是旧的完整内容, 要么是新的
 /// 完整内容。读不出来 (截断/坏 JSON) 时按"该键没有 id"处理并 warn, **不删文件** (留给排障);
@@ -365,7 +373,7 @@ pub(crate) const DAEMON_HALF_FILE: &str = "bulk-path.daemon.json";
 ///
 /// 每个 store 实例带一个 holder 身份 (`<pid>:<uuid>`), 在键的条目旁写一份侧车
 /// `<FNV-1a 64>.lease.json` (`{"key": ..., "owner": ..., "token": ...}`), 读写经同键
-/// `.lease.lock` 串行化。键被另一个仍活着的 holder 持有时, 本 store 的 `put` / `remove`
+/// 锁槽串行化。键被另一个仍活着的 holder 持有时, 本 store 的 `put` / `remove`
 /// 不覆盖它, 且在发送取消或打开请求前返回 `file_transfer_owner_conflict`;
 /// 死进程残留的租约可沿用其逻辑 token 接管, 条目文件里的 token 在正常退出释放租约后也保留,
 /// 供下一次同键续传沿用同一逻辑传输身份。
@@ -375,15 +383,14 @@ pub(crate) const DAEMON_HALF_FILE: &str = "bulk-path.daemon.json";
 /// 迟到 open / 其他帧被拒; 分块 / 提交 / 读取也校验当前 holder。另一所有者发 `@file-cancel`
 /// 会被 `file_transfer_owner_mismatch` 拒掉, 不取消在途会话; 同暂存路径换新 id 会被
 /// `file_transfer_owner_conflict` 拒掉。lane 结束只释放 holder 仍是本 lane 的租约; store
-/// guard drop 释放本 holder 名下的键租约 (保留条目), 下一位 owner 可续传接手。
+/// guard drop 只检查本次认领、尚未释放的键并保留条目, 下一位 owner 可续传接手。
 #[derive(Clone)]
 pub(crate) struct TransferIdStore {
     /// 存储目录; `None` = 不持久化 (`$HOME` 缺失)。
     dir: Option<PathBuf>,
     /// 本实例的 owner 身份 (`<pid>:<uuid>`): 同进程两条并发 `--put` 各用各的 store。
     owner: String,
-    /// 本进程为每个键选定的逻辑 owner token (同一进程的多轮尝试 / 重试共享)。
-    tokens: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
+    claims: std::sync::Arc<std::sync::Mutex<TransferClaims>>,
 }
 
 impl TransferIdStore {
@@ -396,7 +403,7 @@ impl TransferIdStore {
         Self {
             dir,
             owner: format!("{}:{}", std::process::id(), uuid::Uuid::new_v4()),
-            tokens: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            claims: std::sync::Arc::new(std::sync::Mutex::new(TransferClaims::default())),
         }
     }
 
@@ -428,15 +435,18 @@ impl TransferIdStore {
         format!("{target}\0{}\0{remote}", local.display())
     }
 
-    /// 键 → 文件名: FNV-1a 64 的十六进制。**确定性、无依赖**, 同一个键在任何机器上都落到同一个
-    /// 文件名上; 文件名只承载哈希, 真实键写在文件内容里, 便于人读与排障。
-    fn file_name(key: &str) -> String {
+    fn key_hash(key: &str) -> u64 {
         let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
         for byte in key.as_bytes() {
             hash ^= u64::from(*byte);
             hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
         }
-        format!("{hash:016x}.json")
+        hash
+    }
+
+    /// 键 → 文件名: FNV-1a 64 的十六进制。真实键写在文件内容里, 便于核验与排障。
+    fn file_name(key: &str) -> String {
+        format!("{:016x}.json", Self::key_hash(key))
     }
 
     fn entry_path(&self, key: &str) -> Option<PathBuf> {
@@ -452,8 +462,8 @@ impl TransferIdStore {
 
     fn lease_lock_name(key: &str) -> String {
         format!(
-            "{}.lease.lock",
-            Self::file_name(key).trim_end_matches(".json")
+            "slot-{:02x}.lease.lock",
+            Self::key_hash(key) % LEASE_LOCK_SLOTS
         )
     }
 
@@ -611,18 +621,26 @@ impl TransferIdStore {
     }
 
     fn selected_token(&self, key: &str) -> Option<String> {
-        self.tokens
+        self.claims
             .lock()
-            .expect("transfer token table poisoned")
+            .expect("transfer claims table poisoned")
+            .tokens
             .get(key)
             .cloned()
     }
 
     fn remember_token(&self, key: &str, token: &str) {
-        self.tokens
+        let mut claims = self.claims.lock().expect("transfer claims table poisoned");
+        claims.tokens.insert(key.to_owned(), token.to_owned());
+        claims.active.insert(key.to_owned());
+    }
+
+    fn forget_claim(&self, key: &str) {
+        self.claims
             .lock()
-            .expect("transfer token table poisoned")
-            .insert(key.to_owned(), token.to_owned());
+            .expect("transfer claims table poisoned")
+            .active
+            .remove(key);
     }
 
     fn acquire_locked(&self, key: &str) -> Result<String, String> {
@@ -727,28 +745,45 @@ impl TransferIdStore {
         }
         if let Some(path) = self.lease_path(key) {
             match std::fs::remove_file(&path) {
-                Ok(()) => {}
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Ok(()) => self.forget_claim(key),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => self.forget_claim(key),
                 Err(err) => eprintln!("warning: 删不掉 {:?}: {err}", path),
             }
+        } else {
+            self.forget_claim(key);
         }
     }
 
     /// 释放本 owner 在这个键上的租约 (保留 id 记录供续传)。返回是否真的删了租约文件。
     pub(crate) fn release_lease(&self, target: &str, local: &Path, remote: &str) -> bool {
-        let key = Self::key(target, local, remote);
-        let Ok(_lock) = self.lock_key(&key) else {
+        self.release_key(&Self::key(target, local, remote))
+    }
+
+    fn release_key(&self, key: &str) -> bool {
+        let Ok(_lock) = self.lock_key(key) else {
             return false;
         };
-        if !matches!(self.read_lease_record(&key), Ok(Some(stored)) if stored.owner == self.owner) {
-            return false;
+        match self.read_lease_record(key) {
+            Ok(Some(stored)) if stored.owner == self.owner => {}
+            Ok(_) => {
+                self.forget_claim(key);
+                return false;
+            }
+            Err(_) => return false,
         }
-        let Some(path) = self.lease_path(&key) else {
+        let Some(path) = self.lease_path(key) else {
+            self.forget_claim(key);
             return false;
         };
         match std::fs::remove_file(&path) {
-            Ok(()) => true,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+            Ok(()) => {
+                self.forget_claim(key);
+                true
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                self.forget_claim(key);
+                false
+            }
             Err(err) => {
                 eprintln!("warning: 删不掉 {:?}: {err}", path);
                 false
@@ -758,47 +793,15 @@ impl TransferIdStore {
 
     /// 释放本 owner 名下所有键租约 (命令退出 / guard drop)。
     pub(crate) fn release_own_leases(&self) -> usize {
-        let Some(dir) = self.dir.as_ref() else {
-            return 0;
-        };
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            return 0;
-        };
-        let mut released = 0;
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-                continue;
-            };
-            if !name.ends_with(".lease.json") {
-                continue;
-            }
-            let lock_name = name.trim_end_matches(".lease.json").to_owned() + ".lease.lock";
-            let lock = std::fs::OpenOptions::new()
-                .create(true)
-                .read(true)
-                .write(true)
-                .open(dir.join(lock_name));
-            let Ok(lock) = lock else {
-                continue;
-            };
-            if lock.lock().is_err() {
-                continue;
-            }
-            let Ok(bytes) = std::fs::read(&path) else {
-                continue;
-            };
-            let Ok(stored) = serde_json::from_slice::<StoredKeyLease>(&bytes) else {
-                continue;
-            };
-            if stored.owner == self.owner
-                && Self::lease_file_name(&stored.key) == name
-                && std::fs::remove_file(&path).is_ok()
-            {
-                released += 1;
-            }
-        }
-        released
+        let keys: Vec<String> = self
+            .claims
+            .lock()
+            .expect("transfer claims table poisoned")
+            .active
+            .iter()
+            .cloned()
+            .collect();
+        keys.iter().filter(|key| self.release_key(key)).count()
     }
 }
 
@@ -3765,6 +3768,277 @@ mod tests {
         assert_eq!(value["relay_sample_available"], false);
         assert_eq!(value["verdict"], "relay_sample_unavailable");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lease_cleanup_does_not_wait_for_unrelated_key_locks() {
+        use std::sync::mpsc;
+
+        let mut results = Vec::new();
+        for mode in ["empty", "active", "completed"] {
+            let dir = tempfile::tempdir().unwrap();
+            let store_dir = dir.path().join("ids");
+            let local = dir.path().join("source");
+            let subject = TransferIdStore::at(store_dir.clone());
+            let remote_a = "remote-a";
+            let key_a = TransferIdStore::key("target", &local, remote_a);
+            if mode != "empty" {
+                assert!(subject.put("target", &local, remote_a, "id-a"));
+                if mode == "completed" {
+                    subject.remove("target", &local, remote_a);
+                }
+            }
+            let slot_a = TransferIdStore::file_name(&key_a)[14..16].to_owned();
+            let remote_b = (0..4096)
+                .map(|n| format!("remote-b-{n}"))
+                .find(|remote| {
+                    let key = TransferIdStore::key("target", &local, remote);
+                    let slot_b = TransferIdStore::file_name(&key)[14..16].to_owned();
+                    (slot_a == slot_b) == (mode == "completed")
+                })
+                .unwrap();
+            let foreign = TransferIdStore::at(store_dir);
+            assert!(foreign.put("target", &local, &remote_b, "id-b"));
+            let key_b = TransferIdStore::key("target", &local, &remote_b);
+            let foreign_lock = foreign.lock_key(&key_b).unwrap();
+            let (sent, received) = mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                drop(subject.lease_guard());
+                sent.send(()).unwrap();
+                subject
+            });
+            let completed_without_foreign_lock =
+                received.recv_timeout(Duration::from_secs(2)).is_ok();
+            drop(foreign_lock);
+            let subject = worker.join().unwrap();
+            if mode == "active" {
+                assert_eq!(
+                    subject.get("target", &local, remote_a).as_deref(),
+                    Some("id-a")
+                );
+                assert!(subject.lease_holder("target", &local, remote_a).is_none());
+            }
+            results.push((mode, completed_without_foreign_lock));
+        }
+        assert!(
+            results.iter().all(|(_, completed)| *completed),
+            "{results:?}"
+        );
+    }
+
+    #[test]
+    fn lease_cleanup_successful_uploads_keep_lock_files_bounded() {
+        const CHILD: &str = "RDOG_RAI526_CLEANUP_UPLOAD_WORKER";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "transfer_cli::tests::lease_cleanup_successful_uploads_keep_lock_files_bounded",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success(),
+                "isolated upload worker failed: {stderr}"
+            );
+            let count = stderr
+                .lines()
+                .find(|line| line.starts_with("lease_lock_files_after_384_uploads="))
+                .expect("worker must report the lock count");
+            eprintln!("{count}");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store_dir = dir.path().join("ids");
+        std::fs::create_dir_all(&store_dir).unwrap();
+        let historical = store_dir.join("historical.lease.lock");
+        std::fs::write(&historical, b"preserve").unwrap();
+        let local = dir.path().join("source.bin");
+        std::fs::write(&local, b"x").unwrap();
+        let peer = LoopbackPeer::new(16);
+        for n in 0..384 {
+            let remote = dir.path().join(format!("target-{n}.bin"));
+            let remote_text = remote.to_string_lossy();
+            let store = TransferIdStore::at(store_dir.clone());
+            let guard = store.lease_guard();
+            let receipt = run_put(
+                &peer,
+                &mut test_recorder(None),
+                &store,
+                "target",
+                &local,
+                &remote_text,
+                false,
+                None,
+            )
+            .unwrap();
+            assert_eq!(receipt.bytes, 1);
+            assert_eq!(std::fs::read(remote).unwrap(), b"x");
+            drop(guard);
+        }
+        let locks = std::fs::read_dir(&store_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".lease.lock"))
+            .count();
+        eprintln!("lease_lock_files_after_384_uploads={locks}");
+        assert!(locks <= 257, "384 uploads left {locks} lock files");
+        assert_eq!(std::fs::read(historical).unwrap(), b"preserve");
+    }
+
+    #[test]
+    fn lease_cleanup_shared_slot_keeps_different_keys_independent() {
+        use std::sync::{Arc, Barrier};
+
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("source");
+        let store_a = TransferIdStore::at(dir.path().join("ids"));
+        let store_b = TransferIdStore::at(dir.path().join("ids"));
+        let key_a = TransferIdStore::key("target", &local, "remote-a");
+        let slot_a = TransferIdStore::lease_lock_name(&key_a);
+        let remote_b = (0..4096)
+            .map(|n| format!("remote-b-{n}"))
+            .find(|remote| {
+                let key = TransferIdStore::key("target", &local, remote);
+                TransferIdStore::lease_lock_name(&key) == slot_a
+            })
+            .unwrap();
+        let barrier = Arc::new(Barrier::new(2));
+        let first = {
+            let store = store_a.clone();
+            let local = local.clone();
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                store.put("target", &local, "remote-a", "id-a")
+            })
+        };
+        let second = {
+            let store = store_b.clone();
+            let local = local.clone();
+            let remote = remote_b.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                store.put("target", &local, &remote, "id-b")
+            })
+        };
+        assert!(first.join().unwrap());
+        assert!(second.join().unwrap());
+        drop(store_a.lease_guard());
+        assert_eq!(
+            store_a.get("target", &local, "remote-a").as_deref(),
+            Some("id-a")
+        );
+        assert_eq!(
+            store_b.get("target", &local, &remote_b).as_deref(),
+            Some("id-b")
+        );
+        assert_eq!(
+            store_b.lease_holder("target", &local, &remote_b).as_deref(),
+            Some(store_b.owner())
+        );
+        drop(store_b.lease_guard());
+    }
+
+    #[test]
+    fn lease_cleanup_rechecks_owner_before_removing_a_claimed_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("source");
+        let first = TransferIdStore::at(dir.path().join("ids"));
+        let second = TransferIdStore::at(dir.path().join("ids"));
+        assert!(first.put("target", &local, "remote", "first-id"));
+        let key = TransferIdStore::key("target", &local, "remote");
+        let path = first.lease_path(&key).unwrap();
+        let mut lease: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        lease["owner"] = Value::String("0:exited".to_string());
+        std::fs::write(&path, serde_json::to_vec(&lease).unwrap()).unwrap();
+        assert!(second.put("target", &local, "remote", "second-id"));
+        drop(first.lease_guard());
+        assert_eq!(
+            second.lease_holder("target", &local, "remote").as_deref(),
+            Some(second.owner())
+        );
+        assert_eq!(
+            second.get("target", &local, "remote").as_deref(),
+            Some("second-id")
+        );
+        drop(second.lease_guard());
+    }
+
+    #[test]
+    fn lease_cleanup_same_key_lock_serializes_across_processes() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::process::{Command, Stdio};
+        use std::sync::mpsc;
+
+        const CHILD_DIR: &str = "RDOG_RAI526_LEASE_LOCK_CHILD_DIR";
+        if let Some(dir) = std::env::var_os(CHILD_DIR) {
+            let dir = PathBuf::from(dir);
+            let store = TransferIdStore::at(dir.join("ids"));
+            let guard = store.lease_guard();
+            println!("RAI526_CHILD_READY");
+            std::io::stdout().flush().unwrap();
+            assert!(store.put("target", &dir.join("source"), "remote", "child-id"));
+            println!("RAI526_CHILD_ACQUIRED");
+            std::io::stdout().flush().unwrap();
+            drop(guard);
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("source");
+        let store = TransferIdStore::at(dir.path().join("ids"));
+        let key = TransferIdStore::key("target", &local, "remote");
+        let lock = store.lock_key(&key).unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "transfer_cli::tests::lease_cleanup_same_key_lock_serializes_across_processes",
+                "--nocapture",
+            ])
+            .env(CHILD_DIR, dir.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if line.contains("RAI526_CHILD_READY") {
+                    let _ = tx.send("ready");
+                }
+                if line.contains("RAI526_CHILD_ACQUIRED") {
+                    let _ = tx.send("acquired");
+                }
+            }
+        });
+        let ready = rx.recv_timeout(Duration::from_secs(15)).ok() == Some("ready");
+        let early = rx.recv_timeout(Duration::from_millis(750));
+        drop(lock);
+        let acquired = early.as_ref().ok() == Some(&"acquired")
+            || rx.recv_timeout(Duration::from_secs(15)).ok() == Some("acquired");
+        if !ready || !acquired {
+            let _ = child.kill();
+        }
+        let status = child.wait().unwrap();
+        reader.join().unwrap();
+        assert!(ready, "child did not reach the lock");
+        assert!(
+            matches!(early, Err(mpsc::RecvTimeoutError::Timeout)),
+            "child acquired the held lock early"
+        );
+        assert!(
+            acquired && status.success(),
+            "child did not acquire the released lock"
+        );
+        assert_eq!(
+            store.get("target", &local, "remote").as_deref(),
+            Some("child-id")
+        );
     }
 
     #[test]

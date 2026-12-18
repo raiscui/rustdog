@@ -892,7 +892,7 @@ rdog control <TARGET> --get <REMOTE_PATH> --local-path <LOCAL_PATH>
 | 括号对账 | 终态对账用的是**本次尝试见过的 relay path 并集** (`before` + 每个边界采样 + 终态采样), 不是 `before` 那一刻的集合。并集里任何一条在 `after` 不在场 → 四个 `null`。`before` 集合为空不构成豁免: 两个计数仍必须都在 |
 | `established_direct` | 按 `transfer_id` 记"本次尝试曾观测到 direct", open 复位。它让 `iroh_direct_path_lost` 在客户端有生产者 (与 daemon 的 `BulkPathGate` 同一形状, 两个方向都走同一个门禁) |
 | 中途掉 relay | 门禁在块**发出之前**判, 所以被拒的那个边界一个字节都没上线; 不走 `@file-cancel` —— 按 §2.5 B3 保留半成品供续传 |
-| `transfer_id` 复用 | `--put` 的 id 按 (目标, 本地路径, 远端路径) **一个键一个文件**记在 `<rdog 用户目录>/bulk-transfer-ids/<FNV-1a 64>.json` (内容写真实键、id 与逻辑 owner token)。lane 层失败后 daemon 的会话仍占着目标推导出的暂存名, 换新 id 会被 `file_transfer_path_in_use` 挡到窗口过期; 复用 id 让下一次自然落到 `resume:true`。提交成功后删掉这条记录, `--restart` 先按记录里的旧 id 发 `@file-cancel` 再换新 id。键旁另有 `<FNV-1a 64>.lease.json` 侧车 (`{key, owner, token}`) 记在途 owner 与逻辑 token, 读写经 `<FNV-1a 64>.lease.lock` 串行化; 键被另一个仍活着的 owner 持有时不覆盖记录, 死进程残留的租约可由下一位沿用其 token 接管。`--get` 不复用: daemon 没有"未完成的下载"状态, 同 id 换不来续传 |
+| `transfer_id` 复用 | `--put` 的 id 按 (目标, 本地路径, 远端路径) **一个键一个文件**记在 `<rdog 用户目录>/bulk-transfer-ids/<FNV-1a 64>.json` (内容写真实键、id 与逻辑 owner token)。lane 层失败后 daemon 的会话仍占着目标推导出的暂存名, 换新 id 会被 `file_transfer_path_in_use` 挡到窗口过期; 复用 id 让下一次自然落到 `resume:true`。提交成功后删掉这条记录, `--restart` 先按记录里的旧 id 发 `@file-cancel` 再换新 id。键旁另有 `<FNV-1a 64>.lease.json` 侧车 (`{key, owner, token}`) 记在途 owner 与逻辑 token, 读写经 `TransferIdStore::lease_lock_name` 对应的有界锁槽串行化; 键被另一个仍活着的 owner 持有时不覆盖记录, 死进程残留的租约可由下一位沿用其 token 接管。`--get` 不复用: daemon 没有"未完成的下载"状态, 同 id 换不来续传 |
 | daemon 半快照 | `@file-end` / `eof:true` 的 `@file-read` 响应里的 `evidence` 被**原样**写到 `--bulk-path-json` 同目录的 `bulk-path.daemon.json`; **错误回执**上带的 `evidence` 同样收下。每次尝试开始前删掉上一次留下的那份, 免得两半配错。收不到就**不写**, 只在 stderr 说明, 让 join 落到 `bulk_path_endpoint_missing` |
 | 失败码 | 准入 lane 握不上手且连接按 `DENIED` 关闭 → `iroh_bulk_path_pin_unavailable` (对端没有策略文件, 该入口不承载 bulk); 路径类失败走 §2.2 的 `iroh_*` 三码 |
 | 非 iroh 传输 | 行为不变: 逐请求建链, `path_class` 恒 `not_applicable`, 不产出 daemon 半快照 |
@@ -949,8 +949,10 @@ iroh 准入 lane 的请求可在载荷顶部带可选 `owner_token` (非空且�
 旧会话取消后, 被接管的 lane 也不得以同一逻辑 owner 和 transfer id 重开; 另一逻辑作业可复用 id。
 lane 结束时只释放 holder 仍是该 lane 的租约, 保留半成品供下一位续传接手。
 CLI 侧 id store 每个 store 实例带 `<pid>:<uuid>` owner, 在条目旁写
-`<FNV-1a 64>.lease.json` 侧车 (`{key, owner, token}`) 并以 `<FNV-1a 64>.lease.lock` 串行化
-认领与读-改-写: 键由另一活进程持有时, 在发 cancel / open 前报 `file_transfer_owner_conflict`。
+`<FNV-1a 64>.lease.json` 侧车 (`{key, owner, token}`) 并以 `TransferIdStore::lease_lock_name`
+映射的有界锁槽串行化认领与读-改-写: 同槽不同键也会互斥, 但 guard 只清理本 store 实际认领的键,
+在锁内重新验证 holder。历史逐键锁文件保留, 不删除; 本分支旧候选二进制使用另一套锁协议,
+与新锁槽不能保证跨版本同键互斥。键由另一活进程持有时, 在发 cancel / open 前报 `file_transfer_owner_conflict`。
 侧车读失败、损坏或键不符时保留原记录并报错; 无法确认进程已退出时保守保留租约。确认持有者
 已退出后可沿用其 token 接管; 正常释放后可从条目沿用 token, 命令退出只释放本 owner 的有效租约。
 `--restart` 仅在同键认领成功、`@file-cancel` 确认相同 id 的 `cancelled` 或 `absent` 后轮换 id;
