@@ -890,6 +890,32 @@ fn same_owner_token_new_lane_resumes_while_old_lane_is_still_alive() {
         release_first_rx
             .recv_timeout(Duration::from_secs(30))
             .expect("first lane release");
+        let late_chunk = serde_json::json!({
+            "transfer_id": first_id,
+            "owner_token": first_token,
+            "offset": first_chunk_len,
+            "data": BASE64.encode(&first_payload[first_chunk_len..first_chunk_len + 64]),
+        });
+        let late_end = serde_json::json!({
+            "transfer_id": first_id,
+            "owner_token": first_token,
+            "sha256": first_sha,
+        });
+        let late_cancel = serde_json::json!({
+            "transfer_id": first_id,
+            "owner_token": first_token,
+        });
+        for request in [
+            format!("@file-chunk:{late_chunk}"),
+            format!("@file-end:{late_end}"),
+            format!("@file-cancel:{late_cancel}"),
+        ] {
+            writeln!(writer, "{request}").unwrap();
+            writer.flush().unwrap();
+            line.clear();
+            reader.read_line(&mut line).unwrap();
+            assert!(line.contains("file_transfer_owner_mismatch"), "{line}");
+        }
         drop(writer);
         drop(reader);
     });

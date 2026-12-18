@@ -187,6 +187,37 @@ fn claim_session_owner(
         .lock()
         .expect("session owner table poisoned");
     match owners.get_mut(transfer_id) {
+        Some(lease) if lease.owner == *caller => {
+            if lease.holder.is_none() {
+                lease.holder = holder.cloned();
+            }
+        }
+        Some(_) => {}
+        None => {
+            owners.insert(
+                transfer_id.to_owned(),
+                SessionLease {
+                    owner: caller.clone(),
+                    holder: holder.cloned(),
+                },
+            );
+        }
+    }
+}
+
+/// `@put-file resume:true` 将会话 holder 交给当前 lane。
+fn takeover_session_owner(
+    transfer_id: &str,
+    caller: Option<&TransferOwner>,
+    holder: Option<&TransferOwner>,
+) {
+    let Some(caller) = caller else {
+        return;
+    };
+    let mut owners = session_owners()
+        .lock()
+        .expect("session owner table poisoned");
+    match owners.get_mut(transfer_id) {
         Some(lease) if lease.owner == *caller => lease.holder = holder.cloned(),
         Some(_) => {}
         None => {
@@ -410,6 +441,35 @@ fn require_session_owner(
     }
 }
 
+fn holder_superseded_error(action: &str, transfer_id: &str) -> std::io::Error {
+    std::io::Error::other(format!(
+        "{FILE_TRANSFER_OWNER_MISMATCH}: {action} 被拒: 会话 {transfer_id} 已由同一逻辑 owner 的另一 lane 接管; 被取代的 lane 不得继续操作"
+    ))
+}
+
+/// 后续帧 (分块 / 提交 / 读取 / 取消) 同时校验逻辑 owner 与当前 lane holder:
+/// 同一逻辑 owner 的新 lane 显式续传接管后, 旧 lane 迟到的帧必须被拒, 不能写入或夺回 holder。
+fn require_session_lease(
+    transfer_id: &str,
+    action: &str,
+    caller: Option<&TransferOwner>,
+    holder: Option<&TransferOwner>,
+) -> std::io::Result<()> {
+    let owners = session_owners()
+        .lock()
+        .expect("session owner table poisoned");
+    let Some(lease) = owners.get(transfer_id) else {
+        return Ok(());
+    };
+    if caller != Some(&lease.owner) {
+        return Err(owner_mismatch_error(action, transfer_id));
+    }
+    if lease.holder.is_some() && holder != lease.holder.as_ref() {
+        return Err(holder_superseded_error(action, transfer_id));
+    }
+    Ok(())
+}
+
 /// lane (holder) 结束时释放它仍持有的会话租约: 只清 owner/holder, 不删半成品。
 /// 已被同一逻辑传输的新 lane 接管的条目 (holder 已换) 不受旧 lane 迟到的 drop 影响。
 pub(crate) fn release_owner_sessions(holder: &TransferOwner) -> usize {
@@ -483,7 +543,7 @@ pub(crate) fn execute_put_file_leased(
             existing.size = size;
             existing.expected_sha256 = expected_sha256;
             existing.last_activity_ms = now_ms();
-            claim_session_owner(&transfer_id, owner, holder);
+            takeover_session_owner(&transfer_id, owner, holder);
             let written = existing.written;
             // 只有真的从非 0 接着写才算 resumed: 会话存在但一个字节都没收到时, 报 "resumed" 是
             // 在撒谎 —— 客户端会以为续上了. resume_honored 就是这个事实的判定位.
@@ -643,7 +703,7 @@ pub(crate) fn execute_file_chunk_leased(
             "@file-chunk 未知 transfer_id: {transfer_id} (先 @put-file)"
         )));
     };
-    require_session_owner(&transfer_id, "@file-chunk", owner)?;
+    require_session_lease(&transfer_id, "@file-chunk", owner, holder)?;
     if !session.is_upload {
         return Err(std::io::Error::other(
             "@file-chunk 只用于上传会话 (下载用 @file-read)",
@@ -729,7 +789,7 @@ pub(crate) fn execute_file_end_for_owner(
 pub(crate) fn execute_file_end_leased(
     payload: &str,
     owner: Option<&TransferOwner>,
-    _holder: Option<&TransferOwner>,
+    holder: Option<&TransferOwner>,
 ) -> std::io::Result<Value> {
     const VERB: &str = "file-end";
     let value = parse_object(payload, VERB)?;
@@ -748,7 +808,7 @@ pub(crate) fn execute_file_end_leased(
             "@file-end 未知 transfer_id: {transfer_id}"
         )));
     };
-    require_session_owner(&transfer_id, "@file-end", owner)?;
+    require_session_lease(&transfer_id, "@file-end", owner, holder)?;
     if !session.is_upload {
         return Err(std::io::Error::other("@file-end 只用于上传会话"));
     }
@@ -906,7 +966,7 @@ pub(crate) fn execute_file_read_leased(
                 "@file-read 未知 transfer_id: {transfer_id} (先 @get-file)"
             )));
         };
-        require_session_owner(&transfer_id, "@file-read", owner)?;
+        require_session_lease(&transfer_id, "@file-read", owner, holder)?;
         if session.is_upload {
             return Err(std::io::Error::other("@file-read 只用于下载会话"));
         }
@@ -932,7 +992,10 @@ pub(crate) fn execute_file_read_leased(
     // @get-file 返回的 sha256 — 被控端已在打开时算过, 这里不重复算
     if eof {
         let mut sessions = transfers().lock().expect("transfer table poisoned");
-        remove_session_owner_locked(&mut sessions, &transfer_id);
+        if sessions.contains_key(&transfer_id) {
+            require_session_lease(&transfer_id, "@file-read", owner, holder)?;
+            remove_session_owner_locked(&mut sessions, &transfer_id);
+        }
     }
     Ok(json!({
         "kind": "file-transfer",
@@ -1072,7 +1135,7 @@ pub(crate) fn execute_file_cancel_for_owner(
 pub(crate) fn execute_file_cancel_leased(
     payload: &str,
     owner: Option<&TransferOwner>,
-    _holder: Option<&TransferOwner>,
+    holder: Option<&TransferOwner>,
 ) -> std::io::Result<Value> {
     const VERB: &str = "file-cancel";
     let value = parse_object(payload, VERB)?;
@@ -1081,7 +1144,7 @@ pub(crate) fn execute_file_cancel_leased(
     let (state, partial_removed) = {
         let mut sessions = transfers().lock().expect("transfer table poisoned");
         if sessions.contains_key(&transfer_id) {
-            require_session_owner(&transfer_id, "@file-cancel", owner)?;
+            require_session_lease(&transfer_id, "@file-cancel", owner, holder)?;
         }
         let outcome = match remove_session_locked(&mut sessions, &transfer_id) {
             Some((_, partial_removed)) => ("cancelled", partial_removed),

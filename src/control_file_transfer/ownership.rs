@@ -416,6 +416,28 @@ mod tests {
         assert_eq!(resumed["state"], "resumed");
         assert_eq!(resumed["written"], split as u64);
 
+        let partial = super::super::staging_path(&target).unwrap();
+        let before = std::fs::read(&partial).unwrap();
+        for error in [
+            json_error(execute_file_chunk_leased(
+                &payload_chunk(&id, split as u64, &data[split..]),
+                Some(&logical),
+                Some(&old_lane),
+            )),
+            json_error(execute_file_end_leased(
+                &payload_end(&id, &data),
+                Some(&logical),
+                Some(&old_lane),
+            )),
+            json_error(execute_file_cancel_leased(
+                &payload_id(&id),
+                Some(&logical),
+                Some(&old_lane),
+            )),
+        ] {
+            assert!(error.contains("file_transfer_owner_mismatch"), "{error}");
+        }
+        assert_eq!(std::fs::read(&partial).unwrap(), before);
         // 旧 lane 迟到的 drop 只按 holder 释放, 不得清掉新 lane 的租约。
         drop(old_lease);
         execute_file_chunk_leased(
@@ -431,6 +453,41 @@ mod tests {
         assert_eq!(std::fs::read(&target).unwrap(), data);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn superseded_download_lane_cannot_read_or_release_new_holder() {
+        let (_table, _guard) = super::super::isolated_test_transfers();
+        let dir = unique_dir("read-cross-lane");
+        let source = dir.join("source.bin");
+        let data = b"download after takeover";
+        std::fs::write(&source, data).unwrap();
+        let id = format!("owner-read-{}", Uuid::new_v4());
+        let logical = TransferOwner::iroh("peer", "job");
+        let old = TransferOwner::iroh("peer", "old-lane");
+        let new = TransferOwner::iroh("peer", "new-lane");
+        let open = json!({"transfer_id": id, "path": source}).to_string();
+        super::super::execute_get_file_leased(&open, Some(&logical), Some(&old)).unwrap();
+        let old_lease = OwnerLease::new(old.clone());
+        super::super::execute_get_file_leased(&open, Some(&logical), Some(&new)).unwrap();
+        let read = json!({"transfer_id": id, "offset": 0, "length": 1024}).to_string();
+        let err = json_error(super::super::execute_file_read_leased(
+            &read,
+            Some(&logical),
+            Some(&old),
+        ));
+        assert!(err.contains("file_transfer_owner_mismatch"), "{err}");
+        drop(old_lease);
+        let result =
+            super::super::execute_file_read_leased(&read, Some(&logical), Some(&new)).unwrap();
+        assert_eq!(result["eof"], true);
+        assert_eq!(
+            BASE64_STANDARD
+                .decode(result["data"].as_str().unwrap())
+                .unwrap(),
+            data
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
