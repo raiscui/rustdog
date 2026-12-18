@@ -371,8 +371,8 @@ pub(crate) const DAEMON_HALF_FILE: &str = "bulk-path.daemon.json";
 /// 供下一次同键续传沿用同一逻辑传输身份。
 ///
 /// daemon 侧会话记逻辑 owner (`iroh:<peer>:<owner_token>`, 无 token 时退回 lane 租约
-/// session) 与当前 lane holder: 续传校验 owner, 后续分块 / 提交 / 读取 / 取消也校验 holder;
-/// 同一逻辑所有者可由新 lane 显式续传接管, 旧 lane 的后续帧被拒。另一所有者发 `@file-cancel`
+/// session) 与当前 lane holder: 新准入 lane 可续传或取消并接管同一逻辑作业, 被接管 lane 的
+/// 迟到 open / 其他帧被拒; 分块 / 提交 / 读取也校验当前 holder。另一所有者发 `@file-cancel`
 /// 会被 `file_transfer_owner_mismatch` 拒掉, 不取消在途会话; 同暂存路径换新 id 会被
 /// `file_transfer_owner_conflict` 拒掉。lane 结束只释放 holder 仍是本 lane 的租约; store
 /// guard drop 释放本 holder 名下的键租约 (保留条目), 下一位 owner 可续传接手。

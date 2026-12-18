@@ -186,7 +186,7 @@ pub enum Command {
         ///
         /// 这一支会先取消本机记录里的那条旧会话 (`~/.rdog/bulk-transfer-ids/`, 每个
         /// 目标 + 本地路径 + 远端路径 一个文件)。会话带 owner 租约 (RAI-526): 只取消
-        /// 自己的逻辑传输会话 (同一 owner token 的新 lane 需先续传接管); 同键若由另一个
+        /// 自己的逻辑传输会话 (同一 owner token 的新准入 lane 可直接交接取消); 同键若由另一个
         /// 活跃进程持有, 在发取消前报 `file_transfer_owner_conflict`。取消未确认或租约
         /// 不可读时保留旧记录并报错。
         #[clap(long = "restart", requires = "put")]

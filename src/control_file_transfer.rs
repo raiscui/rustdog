@@ -161,13 +161,20 @@ fn set_session_owner(
         .expect("session owner table poisoned");
     match owner {
         Some(owner) => {
-            owners.insert(
+            let previous = owners.insert(
                 transfer_id.to_owned(),
                 SessionLease {
                     owner: owner.clone(),
                     holder: holder.cloned(),
                 },
             );
+            if let Some(previous) = previous {
+                if previous.owner == *owner && previous.holder.as_ref() != holder {
+                    if let Some(previous_holder) = previous.holder {
+                        previous_holder.mark_superseded(&previous.owner, transfer_id);
+                    }
+                }
+            }
         }
         None => {
             owners.remove(transfer_id);
@@ -218,7 +225,14 @@ fn takeover_session_owner(
         .lock()
         .expect("session owner table poisoned");
     match owners.get_mut(transfer_id) {
-        Some(lease) if lease.owner == *caller => lease.holder = holder.cloned(),
+        Some(lease) if lease.owner == *caller => {
+            if lease.holder.as_ref() != holder {
+                if let Some(previous_holder) = &lease.holder {
+                    previous_holder.mark_superseded(&lease.owner, transfer_id);
+                }
+                lease.holder = holder.cloned();
+            }
+        }
         Some(_) => {}
         None => {
             owners.insert(
@@ -430,14 +444,42 @@ fn owner_mismatch_error(action: &str, transfer_id: &str) -> std::io::Error {
     ))
 }
 
-fn require_session_owner(
+fn require_session_handoff(
     transfer_id: &str,
     action: &str,
     caller: Option<&TransferOwner>,
+    holder: Option<&TransferOwner>,
 ) -> std::io::Result<()> {
-    match session_owner(transfer_id) {
-        Some(holder) if caller != Some(&holder) => Err(owner_mismatch_error(action, transfer_id)),
-        _ => Ok(()),
+    if holder.is_some_and(|holder| holder.was_superseded(caller, transfer_id)) {
+        return Err(holder_superseded_error(action, transfer_id));
+    }
+    let owners = session_owners()
+        .lock()
+        .expect("session owner table poisoned");
+    if let Some(lease) = owners.get(transfer_id) {
+        if caller != Some(&lease.owner) {
+            return Err(owner_mismatch_error(action, transfer_id));
+        }
+        if let Some(previous) = lease.holder.as_ref() {
+            if holder != Some(previous) && !holder.is_some_and(|holder| holder.supersedes(previous))
+            {
+                return Err(holder_superseded_error(action, transfer_id));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn mark_session_holder_superseded(transfer_id: &str, holder: Option<&TransferOwner>) {
+    let owners = session_owners()
+        .lock()
+        .expect("session owner table poisoned");
+    if let Some(lease) = owners.get(transfer_id) {
+        if let Some(previous) = &lease.holder {
+            if holder != Some(previous) {
+                previous.mark_superseded(&lease.owner, transfer_id);
+            }
+        }
     }
 }
 
@@ -455,6 +497,9 @@ fn require_session_lease(
     caller: Option<&TransferOwner>,
     holder: Option<&TransferOwner>,
 ) -> std::io::Result<()> {
+    if holder.is_some_and(|holder| holder.was_superseded(caller, transfer_id)) {
+        return Err(holder_superseded_error(action, transfer_id));
+    }
     let owners = session_owners()
         .lock()
         .expect("session owner table poisoned");
@@ -532,9 +577,9 @@ pub(crate) fn execute_put_file_leased(
     // (specs/file-transfer-control-spec.md 的"传输 SHALL 可续传"就是这条), 拒掉它等于把续传
     // 这个能力本身拒掉 —— 而且错误信息让人去 @file-cancel, cancel 又会删半成品, 等于绕一圈
     // 回到从 0 开始.
+    require_session_handoff(&transfer_id, "@put-file", owner, holder)?;
     admit_new_session(&sessions, &transfer_id, limits.max_concurrent_sessions)?;
     if let Some(existing) = sessions.get_mut(&transfer_id) {
-        require_session_owner(&transfer_id, "@put-file", owner)?;
         // 与下面的路径占用检查用同一个比较口径: 两处若对"同一个文件"判断不一致,
         // ./a.bin 与 a.bin 这种同义写法就会一边算续传、另一边算换目标.
         let same_target = temp_path_matches(existing.temp_path.as_deref(), &temp_path);
@@ -570,6 +615,7 @@ pub(crate) fn execute_put_file_leased(
                     .expect("orphan table poisoned")
                     .insert(old_temp, existing.last_activity_ms);
             }
+            mark_session_holder_superseded(&transfer_id, holder);
             remove_session_owner_locked(&mut sessions, &transfer_id);
         } else {
             return Err(std::io::Error::other(format!(
@@ -909,9 +955,7 @@ pub(crate) fn execute_get_file_leased(
     }
     let sha256 = sha256_file(&path)?;
     let mut sessions = transfers().lock().expect("transfer table poisoned");
-    if let Some(existing) = sessions.get(&transfer_id) {
-        require_session_owner(&transfer_id, "@get-file", owner)?;
-    }
+    require_session_handoff(&transfer_id, "@get-file", owner, holder)?;
     sessions.insert(
         transfer_id.clone(),
         TransferSession {
@@ -1143,9 +1187,8 @@ pub(crate) fn execute_file_cancel_leased(
 
     let (state, partial_removed) = {
         let mut sessions = transfers().lock().expect("transfer table poisoned");
-        if sessions.contains_key(&transfer_id) {
-            require_session_lease(&transfer_id, "@file-cancel", owner, holder)?;
-        }
+        require_session_handoff(&transfer_id, "@file-cancel", owner, holder)?;
+        mark_session_holder_superseded(&transfer_id, holder);
         let outcome = match remove_session_locked(&mut sessions, &transfer_id) {
             Some((_, partial_removed)) => ("cancelled", partial_removed),
             None => ("absent", false),

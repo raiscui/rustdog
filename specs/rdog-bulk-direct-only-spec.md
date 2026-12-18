@@ -941,11 +941,13 @@ iroh 准入 lane 的请求可在载荷顶部带可选 `owner_token` (非空且�
 `iroh:<peer EndpointId>:<owner_token>`; 不带 token 时退回 lane 身份
 `iroh:<peer EndpointId>:<准入租约 session>` (`src/control_file_transfer/ownership.rs` 的
 `TransferOwner::with_token`)。通用 TCP/WebSocket/Zenoh 路径无连接身份, owner 为 `None` (旧行为)。
-续传校验逻辑 owner; 分块 / 提交 / 读取 / 取消还校验当前 lane holder。非所有者或被接管的旧 lane
-被 `file_transfer_owner_mismatch` 拒; 同暂存路径被另一所有者的在途会话占着时, 换新 id 被
-`file_transfer_owner_conflict` 拒。同一逻辑 owner (同 peer 同 token) 在新 lane 显式续传时可接管,
-旧 lane 迟到的帧与 drop 不得改写或释放新 holder。lane 结束时只释放 holder 仍是该 lane 的租约,
-保留半成品供下一位续传接手。
+续传和取消校验逻辑 owner 与 lane 接管顺序; 分块 / 提交 / 读取校验当前 lane holder。非所有者或
+被接管的旧 lane 被 `file_transfer_owner_mismatch` 拒; 同暂存路径被另一所有者的在途会话占着时,
+换新 id 被 `file_transfer_owner_conflict` 拒。同一逻辑 owner (同 peer 同 token) 的新准入 lane
+可以显式续传或取消旧会话; 接管顺序与旧 lane 禁用的实现见 `TransferOwner::supersedes` 和
+`TransferOwner::was_superseded`。旧 lane 迟到的 open / 其他帧与 drop 不得改写或释放新 holder,
+旧会话取消后, 被接管的 lane 也不得以同一逻辑 owner 和 transfer id 重开; 另一逻辑作业可复用 id。
+lane 结束时只释放 holder 仍是该 lane 的租约, 保留半成品供下一位续传接手。
 CLI 侧 id store 每个 store 实例带 `<pid>:<uuid>` owner, 在条目旁写
 `<FNV-1a 64>.lease.json` 侧车 (`{key, owner, token}`) 并以 `<FNV-1a 64>.lease.lock` 串行化
 认领与读-改-写: 键由另一活进程持有时, 在发 cancel / open 前报 `file_transfer_owner_conflict`。

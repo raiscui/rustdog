@@ -3657,12 +3657,16 @@ fn serve_admitted(
         return transport.close();
     };
     let lease = grant.claims.session.clone();
-    match admission
+    let owner = match admission
         .lock()
         .map_err(|_| io::Error::other("admission lock poisoned"))?
         .admit(peer, &grant, utc_ms())
     {
-        Ok(()) => transport.write_message(&handshake_reply(&HandshakeReply::Admitted)?)?,
+        Ok(()) => {
+            let owner = TransferOwner::iroh(peer, &lease);
+            transport.write_message(&handshake_reply(&HandshakeReply::Admitted)?)?;
+            owner
+        }
         Err(rejection) => {
             let (code, reason) = rejection.code_reason();
             let reply = HandshakeReply::Refused {
@@ -3673,13 +3677,12 @@ fn serve_admitted(
             log::info!("iroh session refused peer={peer} path={path} reason={reason}");
             return transport.close();
         }
-    }
+    };
     transport.set_read_timeout(None)?;
     log::info!("iroh session admitted peer={peer} path={path}");
     evidence.protection = tracking.map(|(lanes, connection)| {
         roaming::LaneProtection::new(lanes, connection, admission.clone(), lease.clone())
     });
-    let owner = TransferOwner::iroh(peer, &lease);
     let _owner_lease = OwnerLease::new(owner.clone());
     let result = serve_lane(
         &mut transport,

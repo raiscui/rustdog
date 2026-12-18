@@ -828,6 +828,7 @@ fn same_owner_token_new_lane_resumes_while_old_lane_is_still_alive() {
     });
 
     let first_remote = remote_text.clone();
+    let first_source = local.display().to_string();
     let first_token = token.clone();
     let first_id = transfer_id.clone();
     let first_sha = sha.clone();
@@ -890,6 +891,27 @@ fn same_owner_token_new_lane_resumes_while_old_lane_is_still_alive() {
         release_first_rx
             .recv_timeout(Duration::from_secs(30))
             .expect("first lane release");
+        let late_open = serde_json::json!({
+            "transfer_id": first_id,
+            "owner_token": first_token,
+            "path": first_remote,
+            "size": first_payload.len(),
+            "sha256": first_sha,
+            "resume": true,
+        });
+        let late_other_open = serde_json::json!({
+            "transfer_id": first_id,
+            "owner_token": first_token,
+            "path": format!("{first_remote}.other"),
+            "size": first_payload.len(),
+            "sha256": first_sha,
+            "resume": true,
+        });
+        let late_get = serde_json::json!({
+            "transfer_id": first_id,
+            "owner_token": first_token,
+            "path": first_source,
+        });
         let late_chunk = serde_json::json!({
             "transfer_id": first_id,
             "owner_token": first_token,
@@ -906,6 +928,9 @@ fn same_owner_token_new_lane_resumes_while_old_lane_is_still_alive() {
             "owner_token": first_token,
         });
         for request in [
+            format!("@put-file:{late_open}"),
+            format!("@put-file:{late_other_open}"),
+            format!("@get-file:{late_get}"),
             format!("@file-chunk:{late_chunk}"),
             format!("@file-end:{late_end}"),
             format!("@file-cancel:{late_cancel}"),
@@ -1058,6 +1083,154 @@ fn same_owner_token_new_lane_resumes_while_old_lane_is_still_alive() {
     second_serve.abort();
     crate::control_file_transfer::forget_sessions_for_tests(&[&transfer_id]);
     let _ = ids.remove("loopback", &local, &remote_text);
+    rt.block_on(async {
+        let _ = timeout(CONNECT, server.close()).await;
+    });
+    rt.shutdown_background();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn restart_on_new_lane_cancels_while_previous_lane_is_alive() {
+    use crate::transfer_cli::{iroh_exchange, run_put, BulkPathRecorder, TransferIdStore};
+    use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+    use sha2::{Digest, Sha256};
+    use std::io::{BufRead, BufReader, Write};
+
+    let dir = std::env::temp_dir().join(format!("rdog-lane-restart-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let key_file = dir.join("client.key");
+    let local = dir.join("source.bin");
+    let remote = dir.join("landed.bin");
+    let payload: Vec<u8> = (0..400_000u32).map(|byte| (byte % 251) as u8).collect();
+    std::fs::write(&local, &payload).unwrap();
+    let sha = format!("{:x}", Sha256::digest(&payload));
+    let transfer_id = format!("rai526-restart-{}", uuid::Uuid::new_v4());
+    let remote_text = remote.display().to_string();
+    let store_dir = dir.join("ids");
+    let previous_store = TransferIdStore::at(store_dir.clone());
+    previous_store.seed("loopback", &local, &remote_text, &transfer_id);
+    let token = previous_store.owner().to_owned();
+    assert!(previous_store.release_lease("loopback", &local, &remote_text));
+    let next_store = TransferIdStore::at(store_dir);
+    assert_eq!(
+        next_store.resolve_owner_token("loopback", &local, &remote_text),
+        token
+    );
+
+    let rt = runtime().unwrap();
+    let server_key = SecretKey::generate();
+    let (server, addr) = rt.block_on(async {
+        let server = endpoint(
+            server_key.clone(),
+            Some("127.0.0.1:0".parse().unwrap()),
+            TEST_ALPN,
+            None,
+        )
+        .await
+        .unwrap();
+        let addr = server.addr();
+        (server, addr)
+    });
+    let admission = loopback_admission(&dir, server_key.public());
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let first_addr = listener.local_addr().unwrap();
+    let first_key = SecretKey::from_bytes(&[7u8; 32]);
+    let first_grant = admission::SignedGrant::issue(
+        &first_key,
+        server_key.public(),
+        &uuid::Uuid::new_v4().to_string(),
+        super::utc_ms(),
+        Duration::from_secs(60),
+    )
+    .unwrap();
+    let first_admission = Arc::clone(&admission);
+    let first_server = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let transport = ControlTransport::from_tcp_stream(stream).unwrap();
+        let sampler =
+            PathSampler::script_with_relay(vec![crate::bulk_path::PathClass::Direct], vec![None]);
+        let mut gate = BulkPathGate::new(ADMITTED_LANE_PATH_CAPABILITY);
+        serve_admitted(
+            transport,
+            first_key.public(),
+            "loopback-tcp",
+            first_admission,
+            &sampler,
+            &mut gate,
+            None,
+        )
+    });
+    let stream = std::net::TcpStream::connect(first_addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .unwrap();
+    let mut writer = stream.try_clone().unwrap();
+    let mut reader = BufReader::new(stream);
+    let mut request = |message: &str| {
+        writeln!(writer, "{message}").unwrap();
+        writer.flush().unwrap();
+        let mut response = String::new();
+        reader.read_line(&mut response).unwrap();
+        response
+    };
+    let handshake = serde_json::to_string(&super::Handshake::Admit { grant: first_grant }).unwrap();
+    assert!(request(&handshake).contains("admitted"));
+    let open = serde_json::json!({
+        "transfer_id": transfer_id, "owner_token": token, "path": remote_text,
+        "size": payload.len(), "sha256": sha, "resume": false,
+    });
+    assert!(request(&format!("@put-file:{open}")).contains("\"state\":\"open\""));
+    let chunk = serde_json::json!({
+        "transfer_id": transfer_id, "owner_token": token,
+        "offset": 0, "data": BASE64.encode(&payload[..100_000]),
+    });
+    assert!(request(&format!("@file-chunk:{chunk}")).contains("\"written\":100000"));
+
+    let second_serve = serve_real_daemon_lane(&rt, &server, Arc::clone(&admission));
+    let next_token = token.clone();
+    let next_local = local.clone();
+    let next_remote = remote_text.clone();
+    let receipt = with_bulk_lane_at(client_config_for(&key_file), addr, move |lane| {
+        lane.set_owner_token(next_token);
+        let exchange = iroh_exchange(lane, 20_000);
+        let mut recorder = BulkPathRecorder::new(
+            "lane-restart".to_string(),
+            crate::bulk_path::PathCapability::PATH_AWARE_CHECKED_PER_CHUNK,
+            None,
+        );
+        run_put(
+            &exchange,
+            &mut recorder,
+            &next_store,
+            "loopback",
+            &next_local,
+            &next_remote,
+            true,
+            None,
+        )
+    })
+    .map_err(|err| err.to_string())
+    .expect("new iroh lane must run")
+    .expect("restart must cancel the old holder and commit");
+    assert_ne!(receipt.transfer_id, transfer_id);
+    assert_eq!(receipt.sha256, sha);
+    assert_eq!(std::fs::read(&remote).unwrap(), payload);
+    let late_cancel = serde_json::json!({"transfer_id": transfer_id, "owner_token": token});
+    assert!(
+        request(&format!("@file-cancel:{late_cancel}")).contains("file_transfer_owner_mismatch")
+    );
+    assert!(request(&format!("@put-file:{open}")).contains("file_transfer_owner_mismatch"));
+    drop(request);
+    drop(writer);
+    drop(reader);
+    let first_result = first_server.join().unwrap();
+    assert!(
+        first_result.is_ok()
+            || matches!(first_result, Err(err) if err.kind() == std::io::ErrorKind::NotConnected)
+    );
+    second_serve.abort();
+    crate::control_file_transfer::forget_sessions_for_tests(&[&transfer_id]);
     rt.block_on(async {
         let _ = timeout(CONNECT, server.close()).await;
     });

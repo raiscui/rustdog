@@ -10,32 +10,93 @@
 //! 租约同时记当前 lane holder: `OwnerLease` drop 时只把 holder 仍是本 lane 的会话标成
 //! 无主 (保留半成品), 不误清已被同一逻辑 owner 新 lane 接管的租约; 下一条 lane 续传即可接手。
 
-/// 会话所有者身份。相等 = 同一个 iroh 准入 lane。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct TransferOwner(String);
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+static NEXT_LANE_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug)]
+struct LaneState {
+    generation: u64,
+    superseded_transfers: Mutex<HashMap<String, HashSet<String>>>,
+}
+
+/// 会话所有者身份, lane 身份附带只在本 daemon 进程内有效的准入顺序。
+#[derive(Debug, Clone)]
+pub(crate) struct TransferOwner {
+    identity: String,
+    lane: Option<Arc<LaneState>>,
+}
+
+impl PartialEq for TransferOwner {
+    fn eq(&self, other: &Self) -> bool {
+        self.identity == other.identity
+    }
+}
+
+impl Eq for TransferOwner {}
 
 impl TransferOwner {
     pub(crate) fn new(owner: impl Into<String>) -> Self {
-        Self(owner.into())
+        Self {
+            identity: owner.into(),
+            lane: None,
+        }
     }
 
     pub(crate) fn as_str(&self) -> &str {
-        &self.0
+        &self.identity
     }
 
     /// iroh lane 的默认 owner / holder 身份: 对端 endpoint id + 准入租约 session id。
     pub(crate) fn iroh(peer: impl std::fmt::Display, lease: &str) -> Self {
-        Self(format!("iroh:{peer}:{lease}"))
+        Self {
+            identity: format!("iroh:{peer}:{lease}"),
+            lane: Some(Arc::new(LaneState {
+                generation: NEXT_LANE_GENERATION.fetch_add(1, Ordering::Relaxed),
+                superseded_transfers: Mutex::new(HashMap::new()),
+            })),
+        }
     }
 
     /// 同一对端下的逻辑作业身份: 保留 `iroh:<peer>` 前缀, 以对端自己生成的
     /// `owner_token` 替换 lane 租约 id —— 新 lane (重拨 / 切 relay) 凭同一 token
     /// 仍是同一逻辑传输, 另一作业或另一对端仍不同。
     pub(crate) fn with_token(&self, token: &str) -> Self {
-        match self.0.rsplit_once(':') {
-            Some((scope, _)) => Self(format!("{scope}:{token}")),
-            None => Self(format!("{}:{token}", self.0)),
+        let identity = match self.identity.rsplit_once(':') {
+            Some((scope, _)) => format!("{scope}:{token}"),
+            None => format!("{}:{token}", self.identity),
+        };
+        Self::new(identity)
+    }
+
+    pub(super) fn supersedes(&self, previous: &Self) -> bool {
+        match (&self.lane, &previous.lane) {
+            (Some(current), Some(previous)) => current.generation > previous.generation,
+            _ => false,
         }
+    }
+
+    pub(super) fn mark_superseded(&self, owner: &Self, transfer_id: &str) {
+        if let Some(lane) = &self.lane {
+            lane.superseded_transfers
+                .lock()
+                .expect("lane superseded table poisoned")
+                .entry(owner.identity.clone())
+                .or_default()
+                .insert(transfer_id.to_owned());
+        }
+    }
+
+    pub(super) fn was_superseded(&self, owner: Option<&Self>, transfer_id: &str) -> bool {
+        self.lane.as_ref().zip(owner).is_some_and(|(lane, owner)| {
+            lane.superseded_transfers
+                .lock()
+                .expect("lane superseded table poisoned")
+                .get(owner.as_str())
+                .is_some_and(|transfers| transfers.contains(transfer_id))
+        })
     }
 }
 
@@ -487,6 +548,118 @@ mod tests {
                 .unwrap(),
             data
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn lane_handoff_restart_cancels_from_newer_lane_and_fences_old() {
+        let (_table, _guard) = super::super::isolated_test_transfers();
+        let dir = unique_dir("restart-handoff");
+        let target = dir.join("target.bin");
+        let id = format!("handoff-restart-{}", Uuid::new_v4());
+        let old = TransferOwner::iroh("peer", "old-lane");
+        let new = TransferOwner::iroh("peer", "new-lane");
+        let old_owner = old.with_token("same-job");
+        let new_owner = new.with_token("same-job");
+        let data = b"restart original data";
+        execute_put_file_leased(
+            &payload_open(&id, &target, data, false),
+            Some(&old_owner),
+            Some(&old),
+        )
+        .unwrap();
+        execute_file_chunk_leased(
+            &payload_chunk(&id, 0, &data[..6]),
+            Some(&old_owner),
+            Some(&old),
+        )
+        .unwrap();
+        let old_lease = OwnerLease::new(old.clone());
+        let cancelled = execute_file_cancel_leased(&payload_id(&id), Some(&new_owner), Some(&new))
+            .expect("a later lane of the same job must be able to restart");
+        assert_eq!(cancelled["state"], "cancelled");
+        let stale = json_error(execute_put_file_leased(
+            &payload_open(&id, &target, data, true),
+            Some(&old_owner),
+            Some(&old),
+        ));
+        assert!(stale.contains("file_transfer_owner_mismatch"), "{stale}");
+        let other_job = old.with_token("other-job");
+        execute_put_file_leased(
+            &payload_open(&id, &target, data, false),
+            Some(&other_job),
+            Some(&old),
+        )
+        .expect("a different logical job can reuse the id on the same lane");
+        execute_file_cancel_leased(&payload_id(&id), Some(&other_job), Some(&old)).unwrap();
+        drop(old_lease);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn lane_handoff_rejects_older_open_before_mutating_any_session() {
+        let (_table, _guard) = super::super::isolated_test_transfers();
+        let dir = unique_dir("stale-open");
+        let target = dir.join("target.bin");
+        let other = dir.join("other.bin");
+        std::fs::write(&other, b"download source").unwrap();
+        let id = format!("handoff-open-{}", Uuid::new_v4());
+        let old = TransferOwner::iroh("peer", "old-lane");
+        let new = TransferOwner::iroh("peer", "new-lane");
+        let logical = old.with_token("same-job");
+        let data = b"original bytes preserved";
+        execute_put_file_leased(
+            &payload_open(&id, &target, data, false),
+            Some(&logical),
+            Some(&old),
+        )
+        .unwrap();
+        execute_file_chunk_leased(
+            &payload_chunk(&id, 0, &data[..8]),
+            Some(&logical),
+            Some(&old),
+        )
+        .unwrap();
+        let old_lease = OwnerLease::new(old.clone());
+        let resumed = execute_put_file_leased(
+            &payload_open(&id, &target, data, true),
+            Some(&logical),
+            Some(&new),
+        )
+        .unwrap();
+        assert_eq!(resumed["written"], 8);
+        for result in [
+            execute_put_file_leased(
+                &payload_open(&id, &target, b"wrong", true),
+                Some(&logical),
+                Some(&old),
+            ),
+            execute_put_file_leased(
+                &payload_open(&id, &other, data, true),
+                Some(&logical),
+                Some(&old),
+            ),
+            super::super::execute_get_file_leased(
+                &json!({"transfer_id":id,"path":other}).to_string(),
+                Some(&logical),
+                Some(&old),
+            ),
+            execute_file_cancel_leased(&payload_id(&id), Some(&logical), Some(&old)),
+        ] {
+            let error = json_error(result);
+            assert!(error.contains("file_transfer_owner_mismatch"), "{error}");
+        }
+        drop(old_lease);
+        execute_file_chunk_leased(
+            &payload_chunk(&id, 8, &data[8..]),
+            Some(&logical),
+            Some(&new),
+        )
+        .unwrap();
+        let result =
+            execute_file_end_leased(&payload_end(&id, data), Some(&logical), Some(&new)).unwrap();
+        assert_eq!(result["sha256"], format!("{:x}", Sha256::digest(data)));
+        assert_eq!(std::fs::read(&target).unwrap(), data);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
