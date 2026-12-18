@@ -1531,6 +1531,28 @@ fn response_payload(
     }
 }
 
+/// 逻辑传输的 owner 身份: 同一条 iroh 准入 lane 默认就是 lane 自己的 owner;
+/// 若请求在顶部字段里带来了 `owner_token` (CLI 每次调用一个稳定的 token), 把它
+/// 绑在对端 endpoint id 后面 —— 同一对端同一 token 的新 lane (重拨 / 切 relay)
+/// 仍是同一逻辑传输的所有者, 另一作业或另一对端即使拿到 id 也过不了 owner 校验。
+/// token 由持有签名的准入对端自己生成, 只用于区分该对端名下的不同作业, 不替代准入。
+fn logical_transfer_owner(owner: &TransferOwner, command: &ControlCommand) -> TransferOwner {
+    let token = crate::control_core::file_transfer_verb(command)
+        .as_ref()
+        .and_then(verb_payload)
+        .and_then(|payload| {
+            serde_json::from_str::<serde_json::Value>(payload)
+                .ok()?
+                .get("owner_token")?
+                .as_str()
+                .map(str::to_owned)
+        });
+    match token.filter(|token| !token.is_empty() && token.len() <= 128) {
+        Some(token) => owner.with_token(&token),
+        None => owner.clone(),
+    }
+}
+
 /// 一条 bulk 请求的完整处理: 门禁 → 执行 → 记账 → 终态时把 daemon 半快照挂进响应。
 ///
 /// 半快照**不新开传输**: 它落在已有的终态响应信封里 (§4.3)。上传的终态是 `@file-end`
@@ -1545,6 +1567,7 @@ fn serve_bulk_request(
     evidence: &mut DaemonPathEvidence,
     upload: Option<&mut UploadAdmission>,
     owner: &TransferOwner,
+    holder: &TransferOwner,
 ) -> io::Result<()> {
     use crate::control_core::FileTransferVerb;
 
@@ -1614,8 +1637,13 @@ fn serve_bulk_request(
         GateVerdict::Ungated => {}
     }
 
-    let Some(outcome) = crate::control_core::execute_file_transfer_request(request_id, command, Some(owner))
-    else {
+    let logical_owner = logical_transfer_owner(owner, command);
+    let Some(outcome) = crate::control_core::execute_file_transfer_request(
+        request_id,
+        command,
+        Some(&logical_owner),
+        Some(holder),
+    ) else {
         return refuse_frame(transport, request_id, LANE_REFUSED_CODE, LANE_REFUSED);
     };
 
@@ -3662,6 +3690,7 @@ fn serve_admitted(
         gate,
         &mut evidence,
         &owner,
+        &owner,
     );
     if let PathSampler::Lane { conn, .. } = sampler {
         log_lane_closed(conn, &lease);
@@ -3790,6 +3819,7 @@ fn serve_lane(
     gate: &mut BulkPathGate,
     evidence: &mut DaemonPathEvidence,
     owner: &TransferOwner,
+    holder: &TransferOwner,
 ) -> io::Result<()> {
     let subject = peer.to_string();
     let mut upload: Option<UploadAdmission> = None;
@@ -4091,6 +4121,7 @@ fn serve_lane(
                     evidence,
                     upload.as_mut(),
                     owner,
+                    holder,
                 )?;
             }
             _ => refuse_frame(transport, None, LANE_REFUSED_CODE, LANE_REFUSED)?,
@@ -5259,6 +5290,8 @@ pub(crate) struct IrohBulkLane {
     probe_lock: Option<RelayClientLock>,
     issuer: EndpointId,
     upload_auto: bool,
+    /// 客户端本次调用的逻辑 owner token (RAI-526), 随请求的 `owner_token` 发给 daemon。
+    owner_token: Option<String>,
     /// 写失败/读超时之后这条流已经接不上了 (字节流可能停在半帧上): 后续请求一律返回同一条
     /// 错误, 不假装还能发第二条。
     poisoned: Option<LaneError>,
@@ -5284,6 +5317,14 @@ impl IrohBulkLane {
 
     pub(crate) fn parties(&self) -> (EndpointId, EndpointId) {
         (self.issuer, self.conn.remote_id())
+    }
+
+    pub(crate) fn set_owner_token(&mut self, token: String) {
+        self.owner_token = Some(token);
+    }
+
+    pub(crate) fn owner_token(&self) -> Option<&str> {
+        self.owner_token.as_deref()
     }
 
     /// 这条连接的路径台账是否见过一次"数据路径被选中为 relay"。
@@ -5727,6 +5768,7 @@ where
                 probe_lock,
                 issuer: key.public(),
                 upload_auto,
+                owner_token: None,
                 poisoned: None,
                 renewal_stop,
                 renewal: Some(renewal),

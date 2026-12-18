@@ -90,6 +90,13 @@ pub(crate) trait LineExchange {
     fn address_source(&self) -> Option<AddressSource> {
         None
     }
+
+    /// 本条链路用于逻辑作业 owner 的 token (RAI-526), 会随请求的 `owner_token` 字段发给
+    /// daemon。只有带连接的出口 (iroh 准入 lane) 有自己的 token; 无连接身份的通用通道返回
+    /// `None` —— 请求里没有 `owner_token`, 旧行为不变。
+    fn owner_token(&self) -> Option<String> {
+        None
+    }
 }
 
 /// 一条控制出口的稳定身份, 用来给 `--put` 的 transfer_id 分桶 (见 `TransferIdStore`)。
@@ -183,13 +190,14 @@ pub(crate) fn iroh_exchange(
 ///
 /// `evidence` 是 daemon 在终态响应里挂的那份 `rdog.bulk-path.v1` (§4.3)。存原文而不是解析后的
 /// `Value`: 跨端 join 读的是 daemon 自己那半, 重排一遍字段就等于把它换成了本端的转述。
+#[derive(Debug)]
 pub(crate) struct Reply {
     payload: Value,
     evidence: Option<String>,
 }
 
 impl Reply {
-    fn get(&self, key: &str) -> Option<&Value> {
+    pub(crate) fn get(&self, key: &str) -> Option<&Value> {
         self.payload.get(key)
     }
 }
@@ -336,12 +344,13 @@ pub(crate) const DAEMON_HALF_FILE: &str = "bulk-path.daemon.json";
 /// # 存储形态: 一个键一个文件
 ///
 /// 目录 `<rdog 用户目录>/bulk-transfer-ids/`, 每个键一份 `<FNV-1a 64 十六进制>.json`, 内容是
-/// `{"key": <真实键>, "transfer_id": <id>}`。
+/// `{"key": <真实键>, "transfer_id": <id>, "token": <逻辑 owner token>}`。
 ///
 /// 为什么不共用一张表: `load → insert → save` 之间没有互斥, 两条并发的传输会各自拿旧快照把整表
 /// 覆盖掉 —— 200 轮实测丢一条键 144 次。临时文件 + rename 只保证"读者看不到半张表", 挡不住
 /// "读-改-写丢更新"。键本身是天然可分的, 一个键一个文件之后 `put` / `remove` 只碰自己那份,
-/// **没有读-改-写窗口, 不需要锁, 也不会丢别人的键**。
+/// 条目文件没有跨键读-改-写窗口, 不会丢别人的键; 但键上的 owner 租约需要跨进程读-改-写,
+/// 故另用 per-key `<FNV-1a 64>.lease.lock` (OS 文件锁, 进程死亡自动释放) 串行化租约与条目更新。
 ///
 /// 单文件仍然 temp + rename: 那才是它该保的东西 —— 一个键的文件要么是旧的完整内容, 要么是新的
 /// 完整内容。读不出来 (截断/坏 JSON) 时按"该键没有 id"处理并 warn, **不删文件** (留给排障);
@@ -354,33 +363,40 @@ pub(crate) const DAEMON_HALF_FILE: &str = "bulk-path.daemon.json";
 ///
 /// # 在途 owner 租约 (RAI-526)
 ///
-/// 每个 store 实例带一个 owner 身份 (`<pid>:<uuid>`), 在键的条目旁写一份侧车
-/// `<FNV-1a 64>.lease.json` (`{"key": ..., "owner": ...}`): 键被一个 owner 持有时, 别的
-/// owner 的 `put` / `remove` 不覆盖它。daemon 侧会话同样记 owner (iroh 准入 lane 的
-/// 对端 + 租约 session), 续传 / 分块 / 提交 / 读取 / 取消都要过 owner 校验: 另一所有者的
-/// `--restart` 发 `@file-cancel` 会被 `file_transfer_owner_mismatch` 拒掉, 不取消在途会话;
-/// 同暂存路径换新 id 会被 `file_transfer_owner_conflict` 拒掉。owner 退出 (lane 结束 /
-/// store guard drop) 释放租约, 下一位 owner 可续传接手。
+/// 每个 store 实例带一个 holder 身份 (`<pid>:<uuid>`), 在键的条目旁写一份侧车
+/// `<FNV-1a 64>.lease.json` (`{"key": ..., "owner": ..., "token": ...}`), 读写经同键
+/// `.lease.lock` 串行化。键被另一个仍活着的 holder 持有时, 本 store 的 `put` / `remove`
+/// 不覆盖它, `resolve_owner_token` 返回本 store 的 holder 让 daemon 按 owner 校验拒绝;
+/// 死进程残留的租约可沿用其逻辑 token 接管, 条目文件里的 token 在正常退出释放租约后也保留,
+/// 供下一次同键续传沿用同一逻辑传输身份。
+///
+/// daemon 侧会话记逻辑 owner (`iroh:<peer>:<owner_token>`, 无 token 时退回 lane 租约
+/// session) 与当前 lane holder: 续传 / 分块 / 提交 / 读取 / 取消都要过 owner 校验; 同一
+/// 逻辑所有者在新 lane (重拨 / 切 relay / 新进程) 上可续传, 另一所有者发 `@file-cancel`
+/// 会被 `file_transfer_owner_mismatch` 拒掉, 不取消在途会话; 同暂存路径换新 id 会被
+/// `file_transfer_owner_conflict` 拒掉。lane 结束只释放 holder 仍是本 lane 的租约; store
+/// guard drop 释放本 holder 名下的键租约 (保留条目), 下一位 owner 可续传接手。
 #[derive(Clone)]
 pub(crate) struct TransferIdStore {
     /// 存储目录; `None` = 不持久化 (`$HOME` 缺失)。
     dir: Option<PathBuf>,
     /// 本实例的 owner 身份 (`<pid>:<uuid>`): 同进程两条并发 `--put` 各用各的 store。
     owner: String,
+    /// 本进程为每个键选定的逻辑 owner token (同一进程的多轮尝试 / 重试共享)。
+    tokens: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
 }
 
 impl TransferIdStore {
     /// 用户级默认存储。`$HOME` 缺失时退化为不持久化 (读不到用户目录不是传输失败的理由)。
     pub(crate) fn user_default() -> Self {
-        Self::new(
-            crate::config::resolve_user_config_dir().map(|dir| dir.join("bulk-transfer-ids")),
-        )
+        Self::new(crate::config::resolve_user_config_dir().map(|dir| dir.join("bulk-transfer-ids")))
     }
 
     fn new(dir: Option<PathBuf>) -> Self {
         Self {
             dir,
             owner: format!("{}:{}", std::process::id(), uuid::Uuid::new_v4()),
+            tokens: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         }
     }
 
@@ -395,7 +411,9 @@ impl TransferIdStore {
 
     /// 本 store 的租约 guard: drop 时释放本 owner 名下所有键租约 (命令退出语义)。
     pub(crate) fn lease_guard(&self) -> TransferIdLeaseGuard {
-        TransferIdLeaseGuard { store: self.clone() }
+        TransferIdLeaseGuard {
+            store: self.clone(),
+        }
     }
 
     /// 测试专用: 预置一条"上一次尝试用过这个 id"的记录。
@@ -432,13 +450,47 @@ impl TransferIdStore {
         )
     }
 
+    fn lease_lock_name(key: &str) -> String {
+        format!(
+            "{}.lease.lock",
+            Self::file_name(key).trim_end_matches(".json")
+        )
+    }
+
     fn lease_path(&self, key: &str) -> Option<PathBuf> {
         self.dir
             .as_ref()
             .map(|dir| dir.join(Self::lease_file_name(key)))
     }
 
-    fn read(&self, key: &str) -> Option<String> {
+    /// 键的租约锁: 同键的 sidecar 读-判-改-卸在进程/线程间串行。
+    fn lock_key(&self, key: &str) -> Option<std::fs::File> {
+        let dir = self.dir.as_ref()?;
+        if let Err(err) = std::fs::create_dir_all(dir) {
+            eprintln!("warning: 建不出 {}: {err}", dir.display());
+            return None;
+        }
+        let path = dir.join(Self::lease_lock_name(key));
+        let file = match std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+        {
+            Ok(file) => file,
+            Err(err) => {
+                eprintln!("warning: 打不开租约锁 {}: {err}", path.display());
+                return None;
+            }
+        };
+        if let Err(err) = file.lock() {
+            eprintln!("warning: 锁不上租约锁 {}: {err}", path.display());
+            return None;
+        }
+        Some(file)
+    }
+
+    fn read_entry(&self, key: &str) -> Option<StoredTransferId> {
         let path = self.entry_path(key)?;
         let bytes = match std::fs::read(&path) {
             Ok(bytes) => bytes,
@@ -452,7 +504,7 @@ impl TransferIdStore {
             }
         };
         match serde_json::from_slice::<StoredTransferId>(&bytes) {
-            Ok(stored) if stored.key == key => Some(stored.transfer_id),
+            Ok(stored) if stored.key == key => Some(stored),
             // 哈希撞车: 文件里存的是**另一个键**。FNV-1a 64 在真实量级上撞的概率可忽略, 但真撞了
             // 就会让两条传输静默共用一个 id —— 那正是这一轮在消灭的那类"看起来对、其实丢了一条"。
             // 所以读取路径校验一次: 键不一致按**缺失**处理 (fail-closed), 绝不把别人的 id 当本键返回。
@@ -475,8 +527,12 @@ impl TransferIdStore {
         }
     }
 
+    fn read(&self, key: &str) -> Option<String> {
+        self.read_entry(key).map(|stored| stored.transfer_id)
+    }
+
     /// 一个键一个文件, 所以这里只写自己那一份: 没有读-改-写窗口, 不会丢掉别人的键。
-    fn write(&self, key: &str, transfer_id: &str) {
+    fn write(&self, key: &str, transfer_id: &str, token: &str) {
         let Some(path) = self.entry_path(key) else {
             return;
         };
@@ -489,6 +545,7 @@ impl TransferIdStore {
         let bytes = match serde_json::to_vec(&StoredTransferId {
             key: key.to_string(),
             transfer_id: transfer_id.to_string(),
+            token: token.to_string(),
         }) {
             Ok(bytes) => bytes,
             Err(err) => {
@@ -513,27 +570,61 @@ impl TransferIdStore {
         }
     }
 
-    fn read_lease(&self, key: &str) -> Option<String> {
+    fn read_lease_record(&self, key: &str) -> Option<StoredKeyLease> {
         let path = self.lease_path(key)?;
         let bytes = match std::fs::read(&path) {
             Ok(bytes) => bytes,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
             Err(err) => {
-                eprintln!("warning: 读不到 {}: {err}; 该键按无租约处理", path.display());
+                eprintln!(
+                    "warning: 读不到 {}: {err}; 该键按无租约处理",
+                    path.display()
+                );
                 return None;
             }
         };
         match serde_json::from_slice::<StoredKeyLease>(&bytes) {
-            Ok(stored) if stored.key == key => Some(stored.owner),
+            Ok(stored) if stored.key == key => Some(stored),
             Ok(_) => None,
             Err(err) => {
-                eprintln!("warning: 读不懂 {}: {err}; 该键按无租约处理", path.display());
+                eprintln!(
+                    "warning: 读不懂 {}: {err}; 该键按无租约处理",
+                    path.display()
+                );
                 None
             }
         }
     }
 
-    fn write_lease(&self, key: &str) {
+    fn read_lease(&self, key: &str) -> Option<String> {
+        self.read_lease_record(key).map(|stored| stored.owner)
+    }
+
+    /// 侧车里的 owner 是否仍是一个活着的进程 (崩溃残留的租约可被接管)。
+    fn owner_alive(owner: &str) -> bool {
+        let Some((pid, _)) = owner.split_once(':') else {
+            return true;
+        };
+        let Ok(pid) = pid.parse::<u32>() else {
+            return true;
+        };
+        crate::control_forward::process_alive(pid)
+    }
+
+    /// 在持锁状态下判断当前租约持有者: 别的仍活着的 owner 才算持有; 死进程的残留
+    /// 租约按无主处理 (删除侧车) 并返回 `None`。
+    fn active_lease_holder(&self, key: &str) -> Option<String> {
+        let holder = self.read_lease(key)?;
+        if holder != self.owner && !Self::owner_alive(&holder) {
+            if let Some(path) = self.lease_path(key) {
+                let _ = std::fs::remove_file(path);
+            }
+            return None;
+        }
+        Some(holder)
+    }
+
+    fn write_lease(&self, key: &str, token: &str) {
         let Some(path) = self.lease_path(key) else {
             return;
         };
@@ -546,6 +637,7 @@ impl TransferIdStore {
         let bytes = match serde_json::to_vec(&StoredKeyLease {
             key: key.to_string(),
             owner: self.owner.clone(),
+            token: token.to_string(),
         }) {
             Ok(bytes) => bytes,
             Err(err) => {
@@ -569,34 +661,100 @@ impl TransferIdStore {
         self.read(&Self::key(target, local, remote))
     }
 
-    /// 写本键的 id 与 owner 租约; 键被另一个 owner 持有时不覆盖并返回 false。
-    pub(crate) fn put(&self, target: &str, local: &Path, remote: &str, transfer_id: &str) -> bool {
-        let key = Self::key(target, local, remote);
-        if let Some(holder) = self.read_lease(&key) {
-            if holder != self.owner {
-                return false;
+    fn selected_token(&self, key: &str) -> Option<String> {
+        self.tokens
+            .lock()
+            .expect("transfer token table poisoned")
+            .get(key)
+            .cloned()
+    }
+
+    fn remember_token(&self, key: &str, token: &str) {
+        self.tokens
+            .lock()
+            .expect("transfer token table poisoned")
+            .insert(key.to_owned(), token.to_owned());
+    }
+
+    /// 在持锁状态下选本键的逻辑 token: 本进程已选 > 租约侧车里的 token > 条目文件里的
+    /// token > 本 store 的 owner。条目文件在租约释放后仍在, 所以退出后的下一位可以沿用
+    /// 同一逻辑传输身份, 续传 daemon 里尚未结束的会话。
+    fn choose_token_locked(&self, key: &str) -> String {
+        if let Some(token) = self.selected_token(key) {
+            return token;
+        }
+        if let Some(stored) = self.read_lease_record(key) {
+            let token = stored.logical_token();
+            if !token.is_empty() {
+                return token;
             }
         }
-        self.write(&key, transfer_id);
-        self.write_lease(&key);
+        if let Some(stored) = self.read_entry(key) {
+            if !stored.token.is_empty() {
+                return stored.token;
+            }
+        }
+        self.owner.clone()
+    }
+
+    fn live_foreign_holder(&self, key: &str) -> bool {
+        self.read_lease_record(key)
+            .is_some_and(|stored| stored.owner != self.owner && Self::owner_alive(&stored.owner))
+    }
+
+    /// 本次 `--put` 发送给 daemon 的逻辑 owner token, 并占住本键租约。
+    ///
+    /// 租约持有者仍是活进程且不是本 store 时不抢占 (返回 `self.owner`, 让 daemon 按
+    /// owner 校验拒绝); 持有者已退出时沿用它的逻辑 token 接管租约 —— daemon 侧因此把
+    /// 后续请求视为同一次传输, 可以续传被杀进程留下的会话。
+    pub(crate) fn resolve_owner_token(&self, target: &str, local: &Path, remote: &str) -> String {
+        let key = Self::key(target, local, remote);
+        let _lock = self.lock_key(&key);
+        if self.live_foreign_holder(&key) {
+            self.remember_token(&key, &self.owner);
+            return self.owner.clone();
+        }
+        let token = self.choose_token_locked(&key);
+        self.remember_token(&key, &token);
+        self.write_lease(&key, &token);
+        token
+    }
+
+    /// 写本键的 id 与 owner 租约; 键被另一个仍活着的 owner 持有时不覆盖并返回 false。
+    pub(crate) fn put(&self, target: &str, local: &Path, remote: &str, transfer_id: &str) -> bool {
+        let key = Self::key(target, local, remote);
+        let _lock = self.lock_key(&key);
+        if self.live_foreign_holder(&key) {
+            return false;
+        }
+        let token = self.choose_token_locked(&key);
+        self.remember_token(&key, &token);
+        self.write(&key, transfer_id, &token);
+        self.write_lease(&key, &token);
         true
     }
 
     /// 无条件认领这个键 (daemon 已确认会话归本 owner 后调用)。
     pub(crate) fn claim(&self, target: &str, local: &Path, remote: &str, transfer_id: &str) {
         let key = Self::key(target, local, remote);
-        self.write(&key, transfer_id);
-        self.write_lease(&key);
+        let _lock = self.lock_key(&key);
+        let token = self.choose_token_locked(&key);
+        self.remember_token(&key, &token);
+        self.write(&key, transfer_id, &token);
+        self.write_lease(&key, &token);
     }
 
     pub(crate) fn lease_holder(&self, target: &str, local: &Path, remote: &str) -> Option<String> {
-        self.read_lease(&Self::key(target, local, remote))
+        let key = Self::key(target, local, remote);
+        let _lock = self.lock_key(&key);
+        self.active_lease_holder(&key)
     }
 
     /// 删本键的记录与租约; 键被另一个 owner 持有时不动。
     pub(crate) fn remove(&self, target: &str, local: &Path, remote: &str) {
         let key = Self::key(target, local, remote);
-        if let Some(holder) = self.read_lease(&key) {
+        let _lock = self.lock_key(&key);
+        if let Some(holder) = self.active_lease_holder(&key) {
             if holder != self.owner {
                 return;
             }
@@ -606,7 +764,9 @@ impl TransferIdStore {
 
     /// 无条件删本键的记录与租约 (daemon 已确认旧会话不在后调用)。
     pub(crate) fn force_remove(&self, target: &str, local: &Path, remote: &str) {
-        self.force_remove_key(&Self::key(target, local, remote));
+        let key = Self::key(target, local, remote);
+        let _lock = self.lock_key(&key);
+        self.force_remove_key(&key);
     }
 
     fn force_remove_key(&self, key: &str) {
@@ -629,6 +789,7 @@ impl TransferIdStore {
     /// 释放本 owner 在这个键上的租约 (保留 id 记录供续传)。返回是否真的删了租约文件。
     pub(crate) fn release_lease(&self, target: &str, local: &Path, remote: &str) -> bool {
         let key = Self::key(target, local, remote);
+        let _lock = self.lock_key(&key);
         if self.read_lease(&key).as_deref() != Some(self.owner.as_str()) {
             return false;
         }
@@ -660,6 +821,18 @@ impl TransferIdStore {
                 continue;
             };
             if !name.ends_with(".lease.json") {
+                continue;
+            }
+            let lock_name = name.trim_end_matches(".lease.json").to_owned() + ".lease.lock";
+            let lock = std::fs::OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .open(dir.join(lock_name));
+            let Ok(lock) = lock else {
+                continue;
+            };
+            if lock.lock().is_err() {
                 continue;
             }
             let Ok(bytes) = std::fs::read(&path) else {
@@ -695,6 +868,9 @@ static TEMP_WRITE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU
 struct StoredTransferId {
     key: String,
     transfer_id: String,
+    /// 该键的逻辑 owner token (RAI-526), 租约释放后仍保留以便下一位接管续传。
+    #[serde(default)]
+    token: String,
 }
 
 /// 键的在途 owner 租约侧车 (`<hash>.lease.json`): 谁正在用这条键。
@@ -705,6 +881,20 @@ struct StoredTransferId {
 struct StoredKeyLease {
     key: String,
     owner: String,
+    /// 稳定逻辑作业 token: 进程退出后由下一位接管者原样沿用, 让 daemon 侧把
+    /// 接管视为同一次传输; 旧版本没有该字段时退回 `owner`。
+    #[serde(default)]
+    token: String,
+}
+
+impl StoredKeyLease {
+    fn logical_token(&self) -> String {
+        if self.token.is_empty() {
+            self.owner.clone()
+        } else {
+            self.token.clone()
+        }
+    }
 }
 
 /// 本端这一半的 `rdog.bulk-path.v1` 证据 (规格 §4.3: 两端各发一半, 不替对端填数)。
@@ -1149,6 +1339,7 @@ struct IrohExchange<'lane> {
     /// 驱动是单线程的: 这里只需要"共用一条连接", 不需要跨线程互斥。
     lane: std::cell::RefCell<&'lane mut crate::control_iroh::IrohBulkLane>,
     chunk_ack_timeout_ms: u64,
+    owner_token: Option<String>,
 }
 
 /// iroh lane 上单个 chunk 的**载荷**字节上限。
@@ -1168,9 +1359,11 @@ const IROH_CHUNK_PAYLOAD_BYTES: usize = 256 * 1024;
 
 impl<'lane> IrohExchange<'lane> {
     fn new(lane: &'lane mut crate::control_iroh::IrohBulkLane, chunk_ack_timeout_ms: u64) -> Self {
+        let owner_token = lane.owner_token().map(str::to_owned);
         Self {
             lane: std::cell::RefCell::new(lane),
             chunk_ack_timeout_ms,
+            owner_token,
         }
     }
 }
@@ -1204,6 +1397,10 @@ impl LineExchange for IrohExchange<'_> {
     /// 下载方向不吃这个值 —— `run_get_inner` 自己按响应预算切 (36 KiB)。
     fn chunk_bytes(&self) -> usize {
         chunk_payload_bytes().min(IROH_CHUNK_PAYLOAD_BYTES)
+    }
+
+    fn owner_token(&self) -> Option<String> {
+        self.owner_token.clone()
     }
 }
 
@@ -1613,6 +1810,10 @@ fn run_iroh_bulk_once(
     let ids = ids.clone();
     let planned = planned.map(str::to_owned);
     let target = name.to_owned();
+    let owner_token = match &request {
+        IrohBulkRequest::Put { local, remote, .. } => ids.resolve_owner_token(name, local, remote),
+        IrohBulkRequest::Get { .. } => ids.owner().to_owned(),
+    };
     let run = crate::control_iroh::with_bulk_lane(path, name, dial, move |lane| {
         let policy = if let Some(id) = planned.as_deref() {
             lane.negotiate_upload(id).map_err(|err| err.to_string())?
@@ -1622,6 +1823,7 @@ fn run_iroh_bulk_once(
         let data_path = lane.data_path();
         let address_source = lane.address_source();
         let (issuer, peer) = lane.parties();
+        lane.set_owner_token(owner_token);
         let exchange_peer = IrohExchange::new(lane, chunk_ack_timeout_ms);
         let mut recorder = BulkPathRecorder::new(
             format!("cli-{}", uuid::Uuid::new_v4()),
@@ -1904,10 +2106,12 @@ fn run_put_inner(
         // `--restart` 要换新 id, 那就必须先把旧会话收掉 —— 否则"别的 id 持有同一暂存路径"
         // 会把它挡在门外, 而错误文本还会说"同路径重跑会用它续传"(那个 id 我们已经不用了)。
         if let Some(stale) = previous.as_ref() {
+            let mut cancel = serde_json::json!({ "transfer_id": stale });
+            if let Some(token) = exchange_peer.owner_token() {
+                cancel["owner_token"] = Value::String(token);
+            }
             if held_by_other {
-                match exchange_peer.request(&format!(
-                    r#"@file-cancel:{{"transfer_id":"{stale}"}}"#
-                )) {
+                match exchange_peer.request(&format!("@file-cancel:{}", cancel)) {
                     Ok(_) => ids.force_remove(target, local, remote),
                     Err(err)
                         if err.message.contains(
@@ -1922,9 +2126,7 @@ fn run_put_inner(
                     Err(_) => {}
                 }
             } else {
-                let _ = exchange_peer.request(&format!(
-                    r#"@file-cancel:{{"transfer_id":"{stale}"}}"#
-                ));
+                let _ = exchange_peer.request(&format!("@file-cancel:{}", cancel));
                 ids.remove(target, local, remote);
             }
         }
@@ -1948,7 +2150,7 @@ fn run_put_inner(
     // 撞上暂存路径占用。代价是 open 被拒时 store 里会留一条指向"没有会话"的 id, 而那条下一轮会被
     // 当作续传候选: daemon 那边没有会话也没有半成品时它会如实报 `written:0` (从 0 开始)。
     let claimed = ids.put(target, local, remote, &transfer_id);
-    let open_line = serde_json::json!({
+    let mut open_line = serde_json::json!({
         "transfer_id": transfer_id,
         // 两端快照要按 `attempt_id` 对齐 (§4.3): 客户端把自己这一半的身份交给 daemon,
         // 否则 daemon 只能按 `transfer_id` 派生一个, join 会永远是 `attempt_mismatch`。
@@ -1958,6 +2160,9 @@ fn run_put_inner(
         "sha256": sha256,
         "resume": !restart,
     });
+    if let Some(token) = exchange_peer.owner_token() {
+        open_line["owner_token"] = Value::String(token);
+    }
     recorder.put_open = Some(PutOpen {
         transfer_id: transfer_id.clone(),
         acknowledged: false,
@@ -2020,11 +2225,14 @@ fn run_put_inner(
         if read == 0 {
             return Err(format!("文件在 {offset} 处提前结束 (声明 {size} 字节)"));
         }
-        let chunk_line = serde_json::json!({
+        let mut chunk_line = serde_json::json!({
             "transfer_id": transfer_id,
             "offset": offset,
             "data": BASE64_STANDARD.encode(&buffer[..read]),
         });
+        if let Some(token) = exchange_peer.owner_token() {
+            chunk_line["owner_token"] = Value::String(token);
+        }
         // 门禁复查: 每个 chunk 边界都再来一次 (§3.1), 用这一刻的采样。只在 open 判一次会
         // 漏掉中途 direct → relay 的切换 —— 那正是 iroh_direct_path_lost 存在的理由。
         if let Err(error) = recorder.recheck(exchange_peer) {
@@ -2045,9 +2253,11 @@ fn run_put_inner(
                     recorder.upload_policy == UploadPolicy::Auto && recorder.retry_chunk_via_relay;
                 let reason = note_error(recorder, err, &transfer_id, true);
                 if !preserve_partial {
-                    let _ = exchange_peer.request(&format!(
-                        "@file-cancel:{{\"transfer_id\":\"{transfer_id}\"}}"
-                    ));
+                    let mut cancel = serde_json::json!({ "transfer_id": transfer_id });
+                    if let Some(token) = exchange_peer.owner_token() {
+                        cancel["owner_token"] = Value::String(token);
+                    }
+                    let _ = exchange_peer.request(&format!("@file-cancel:{}", cancel));
                 }
                 return Err(format!("@{offset} 处发送分块失败: {reason}"));
             }
@@ -2098,10 +2308,13 @@ fn run_put_inner(
         }
     }
 
-    let end_line = serde_json::json!({
+    let mut end_line = serde_json::json!({
         "transfer_id": transfer_id,
         "sha256": sha256,
     });
+    if let Some(token) = exchange_peer.owner_token() {
+        end_line["owner_token"] = Value::String(token);
+    }
     let committed = exchange_peer
         .request(&format!("@file-end:{end_line}"))
         .map_err(|err| {
@@ -2174,12 +2387,16 @@ fn run_get_inner(
     let transfer_id = new_transfer_id("get");
     recorder.remember_transfer(&transfer_id);
     recorder.begin(exchange_peer)?;
-    let open_line = serde_json::json!({
+    let owner_token = exchange_peer.owner_token();
+    let mut open_line = serde_json::json!({
         "transfer_id": transfer_id,
         // 下载方向同样要交身份: 两端快照按 `attempt_id` 对齐 (§4.3)。
         "attempt_id": recorder.attempt_id,
         "path": remote,
     });
+    if let Some(token) = owner_token.as_deref() {
+        open_line["owner_token"] = Value::String(token.to_owned());
+    }
     let opened = exchange_peer
         .request(&format!("@get-file:{open_line}"))
         .map_err(|err| note_error(recorder, err, &transfer_id, false))?;
@@ -2221,11 +2438,14 @@ fn run_get_inner(
         progress.report(0, size);
         loop {
             let want = (size - offset).min(chunk_bytes).max(1);
-            let read_line = serde_json::json!({
+            let mut read_line = serde_json::json!({
                 "transfer_id": transfer_id,
                 "offset": offset,
                 "length": want,
             });
+            if let Some(token) = owner_token.as_deref() {
+                read_line["owner_token"] = Value::String(token.to_owned());
+            }
             // 下载方向同样每个块边界判一次 (§3.1): 只在 open 判一次会漏掉中途掉 relay。
             recorder.recheck(exchange_peer)?;
             let read = exchange_peer
@@ -3629,6 +3849,7 @@ mod tests {
             serde_json::to_vec(&StoredTransferId {
                 key: TransferIdStore::key("t", &local, "/tmp/other.bin"),
                 transfer_id: "id-other".to_string(),
+                token: String::new(),
             })
             .unwrap(),
         )

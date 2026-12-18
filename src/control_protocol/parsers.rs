@@ -34,6 +34,7 @@ pub(super) use self::wait::parse_wait_payload;
 pub(crate) fn parse_file_cancel_payload(input: &str) -> io::Result<String> {
     let inner = object_inner(input, "@file-cancel")?;
     let mut transfer_id: Option<String> = None;
+    let mut owner_token: Option<String> = None;
     for field in split_object_fields(inner)? {
         let (field_name, raw_value) = split_object_field(field)?;
         match normalize_object_field_name(field_name)?.as_str() {
@@ -46,10 +47,28 @@ pub(crate) fn parse_file_cancel_payload(input: &str) -> io::Result<String> {
                 }
                 transfer_id = Some(parse_quoted_payload(raw_value.trim())?);
             }
+            "owner_token" => {
+                if owner_token.is_some() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "@file-cancel 的 owner_token 重复",
+                    ));
+                }
+                let token = parse_quoted_payload(raw_value.trim())?;
+                if token.is_empty() || token.len() > 128 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "@file-cancel 的 owner_token 不能为空且不超过 128 字节",
+                    ));
+                }
+                owner_token = Some(token);
+            }
             other => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    format!("@file-cancel 不支持字段 {other}; 只接受 {{transfer_id}}"),
+                    format!(
+                        "@file-cancel 不支持字段 {other}; 只接受 {{transfer_id, owner_token?}}"
+                    ),
                 ))
             }
         }
@@ -63,7 +82,11 @@ pub(crate) fn parse_file_cancel_payload(input: &str) -> io::Result<String> {
         ));
     }
     // 交给执行层的是规范化后的 JSON, 执行层不必再关心两种写法
-    Ok(serde_json::json!({ "transfer_id": transfer_id }).to_string())
+    let mut normalized = serde_json::json!({ "transfer_id": transfer_id });
+    if let Some(owner_token) = owner_token {
+        normalized["owner_token"] = serde_json::Value::String(owner_token);
+    }
+    Ok(normalized.to_string())
 }
 
 pub(crate) fn object_inner<'a>(input: &'a str, kind: &str) -> io::Result<&'a str> {
@@ -978,6 +1001,34 @@ mod tests {
             parse_cmd_payload(r#""C:\Yino\uninstall.exe" --silent"#).unwrap(),
             r"C:\Yino\uninstall.exe --silent"
         );
+    }
+
+    #[test]
+    fn file_cancel_owner_token_is_optional_and_normalized() {
+        let plain = parse_file_cancel_payload(r#"{transfer_id:"t-1"}"#).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&plain).unwrap(),
+            serde_json::json!({"transfer_id": "t-1"})
+        );
+        let tokenized =
+            parse_file_cancel_payload(r#"{transfer_id:"t-1",owner_token:"iroh:abc:tok"}"#).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&tokenized).unwrap(),
+            serde_json::json!({"transfer_id": "t-1", "owner_token": "iroh:abc:tok"})
+        );
+    }
+
+    #[test]
+    fn file_cancel_rejects_bad_owner_token_and_unknown_fields() {
+        for bad in [
+            r#"{transfer_id:"t",owner_token:""}"#,
+            r#"{transfer_id:"t",owner_token:"a",owner_token:"b"}"#,
+            r#"{transfer_id:"t",extra:"x"}"#,
+        ] {
+            assert!(parse_file_cancel_payload(bad).is_err(), "应拒绝: {bad}");
+        }
+        let too_long = format!(r#"{{transfer_id:"t",owner_token:"{}"}}"#, "x".repeat(129));
+        assert!(parse_file_cancel_payload(&too_long).is_err());
     }
 
     #[test]

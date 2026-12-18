@@ -34,7 +34,9 @@ pub fn execute_explicit_control_request<E: ControlActionExecutor>(
         .then(crate::control_diagnostics::executing);
     // bulk 七动词有自己的执行入口: 承载 bulk 的第二条通道 (iroh lane) 也调它,
     // 动词 → `execute_*` 的映射因此只有一份。
-    if let Some(outcome) = execute_file_transfer_request(request.request_id, &request.command, None) {
+    if let Some(outcome) =
+        execute_file_transfer_request(request.request_id, &request.command, None, None)
+    {
         return outcome;
     }
     match &request.command {
@@ -576,26 +578,27 @@ pub(crate) fn execute_file_transfer_request(
     request_id: Option<u64>,
     command: &ControlCommand,
     owner: Option<&crate::control_file_transfer::TransferOwner>,
+    holder: Option<&crate::control_file_transfer::TransferOwner>,
 ) -> Option<ControlExecutionOutcome> {
     let verb = file_transfer_verb(command)?;
     let outcome = match verb {
         FileTransferVerb::PutFile(payload) => file_transfer_outcome(request_id, || {
-            crate::control_file_transfer::execute_put_file_for_owner(payload, owner)
+            crate::control_file_transfer::execute_put_file_leased(payload, owner, holder)
         }),
         FileTransferVerb::GetFile(payload) => file_transfer_outcome(request_id, || {
-            crate::control_file_transfer::execute_get_file_for_owner(payload, owner)
+            crate::control_file_transfer::execute_get_file_leased(payload, owner, holder)
         }),
         FileTransferVerb::Chunk(payload) => file_transfer_outcome(request_id, || {
-            crate::control_file_transfer::execute_file_chunk_for_owner(payload, owner)
+            crate::control_file_transfer::execute_file_chunk_leased(payload, owner, holder)
         }),
         FileTransferVerb::End(payload) => file_transfer_outcome(request_id, || {
-            crate::control_file_transfer::execute_file_end_for_owner(payload, owner)
+            crate::control_file_transfer::execute_file_end_leased(payload, owner, holder)
         }),
         FileTransferVerb::Read(payload) => file_transfer_outcome(request_id, || {
-            crate::control_file_transfer::execute_file_read_for_owner(payload, owner)
+            crate::control_file_transfer::execute_file_read_leased(payload, owner, holder)
         }),
         FileTransferVerb::Cancel(payload) => file_transfer_outcome(request_id, || {
-            crate::control_file_transfer::execute_file_cancel_for_owner(payload, owner)
+            crate::control_file_transfer::execute_file_cancel_leased(payload, owner, holder)
         }),
         FileTransferVerb::List => {
             file_transfer_outcome(request_id, crate::control_file_transfer::execute_file_list)

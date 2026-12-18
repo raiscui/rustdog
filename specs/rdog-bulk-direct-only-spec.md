@@ -165,7 +165,7 @@ open 与每个 chunk 边界采样、读到非 `direct` 即拒; `path_class` 是*
 
 | 动词 | 载荷 | 语义 |
 | --- | --- | --- |
-| `@file-cancel` | `{transfer_id}` | 释放会话并删除 partial. 幂等: 未知 id 返回 `state:"absent"`, 不算错误 |
+| `@file-cancel` | `{transfer_id, owner_token?}` | 释放会话并删除 partial. 幂等: 未知 id 返回 `state:"absent"`, 不算错误 |
 
 `@file-cancel` 不是"顺手加的功能". 今天的会话表 (`TRANSFERS`) 没有任何过期机制,
 一次被拒或中断的 178 MB 上传会在盘上留一个暂存文件并且在 `HashMap` 里留一条永久条目.
@@ -892,7 +892,7 @@ rdog control <TARGET> --get <REMOTE_PATH> --local-path <LOCAL_PATH>
 | 括号对账 | 终态对账用的是**本次尝试见过的 relay path 并集** (`before` + 每个边界采样 + 终态采样), 不是 `before` 那一刻的集合。并集里任何一条在 `after` 不在场 → 四个 `null`。`before` 集合为空不构成豁免: 两个计数仍必须都在 |
 | `established_direct` | 按 `transfer_id` 记"本次尝试曾观测到 direct", open 复位。它让 `iroh_direct_path_lost` 在客户端有生产者 (与 daemon 的 `BulkPathGate` 同一形状, 两个方向都走同一个门禁) |
 | 中途掉 relay | 门禁在块**发出之前**判, 所以被拒的那个边界一个字节都没上线; 不走 `@file-cancel` —— 按 §2.5 B3 保留半成品供续传 |
-| `transfer_id` 复用 | `--put` 的 id 按 (目标, 本地路径, 远端路径) **一个键一个文件**记在 `<rdog 用户目录>/bulk-transfer-ids/<FNV-1a 64>.json` (内容写真实键与 id)。lane 层失败后 daemon 的会话仍占着目标推导出的暂存名, 换新 id 会被 `file_transfer_path_in_use` 挡到窗口过期; 复用 id 让下一次自然落到 `resume:true`。提交成功后删掉这条记录, `--restart` 先按记录里的旧 id 发 `@file-cancel` 再换新 id。键旁另有 `<FNV-1a 64>.lease.json` 侧车记在途 owner; 另一 owner 持有时不覆盖记录。`--get` 不复用: daemon 没有"未完成的下载"状态, 同 id 换不来续传 |
+| `transfer_id` 复用 | `--put` 的 id 按 (目标, 本地路径, 远端路径) **一个键一个文件**记在 `<rdog 用户目录>/bulk-transfer-ids/<FNV-1a 64>.json` (内容写真实键、id 与逻辑 owner token)。lane 层失败后 daemon 的会话仍占着目标推导出的暂存名, 换新 id 会被 `file_transfer_path_in_use` 挡到窗口过期; 复用 id 让下一次自然落到 `resume:true`。提交成功后删掉这条记录, `--restart` 先按记录里的旧 id 发 `@file-cancel` 再换新 id。键旁另有 `<FNV-1a 64>.lease.json` 侧车 (`{key, owner, token}`) 记在途 owner 与逻辑 token, 读写经 `<FNV-1a 64>.lease.lock` 串行化; 键被另一个仍活着的 owner 持有时不覆盖记录, 死进程残留的租约可由下一位沿用其 token 接管。`--get` 不复用: daemon 没有"未完成的下载"状态, 同 id 换不来续传 |
 | daemon 半快照 | `@file-end` / `eof:true` 的 `@file-read` 响应里的 `evidence` 被**原样**写到 `--bulk-path-json` 同目录的 `bulk-path.daemon.json`; **错误回执**上带的 `evidence` 同样收下。每次尝试开始前删掉上一次留下的那份, 免得两半配错。收不到就**不写**, 只在 stderr 说明, 让 join 落到 `bulk_path_endpoint_missing` |
 | 失败码 | 准入 lane 握不上手且连接按 `DENIED` 关闭 → `iroh_bulk_path_pin_unavailable` (对端没有策略文件, 该入口不承载 bulk); 路径类失败走 §2.2 的 `iroh_*` 三码 |
 | 非 iroh 传输 | 行为不变: 逐请求建链, `path_class` 恒 `not_applicable`, 不产出 daemon 半快照 |
@@ -936,17 +936,26 @@ warn, **不删文件** (留给排障); 最坏只坏这一个键。文件名是�
 按**缺失**处理并 warn, 绝不把别人的 id 当本键返回。旧的单文件 `<rdog 用户目录>/bulk-transfer-ids.json` 不迁移也不读:
 这个 store 在同一个 PR 里引入、从未随发布版本出去, 盘上那份只是本分支早期构建留下的。
 
-**在途 owner 租约 (RAI-526)。** daemon 侧每条 bulk 会话记 owner: iroh 准入 lane 用
+**在途 owner 租约 (RAI-526)。** daemon 侧每条 bulk 会话记逻辑 owner 与当前 lane holder:
+iroh 准入 lane 的请求可在载荷顶部带可选 `owner_token` (非空且不超过 128 字节), 逻辑 owner 为
+`iroh:<peer EndpointId>:<owner_token>`; 不带 token 时退回 lane 身份
 `iroh:<peer EndpointId>:<准入租约 session>` (`src/control_file_transfer/ownership.rs` 的
-`TransferOwner`), 通用 TCP/WebSocket/Zenoh 路径无连接身份, owner 为 `None` (旧行为)。
-续传 / 分块 / 提交 / 读取 / 取消都校验 owner: 非所有者被 `file_transfer_owner_mismatch` 拒;
+`TransferOwner::with_token`)。通用 TCP/WebSocket/Zenoh 路径无连接身份, owner 为 `None` (旧行为)。
+续传 / 分块 / 提交 / 读取 / 取消都校验逻辑 owner: 非所有者被 `file_transfer_owner_mismatch` 拒;
 同暂存路径被另一所有者的在途会话占着时, 换新 id 被 `file_transfer_owner_conflict` 拒。
+同一逻辑 owner (同 peer 同 token) 在新 lane (重拨 / 切 relay / 新 CLI 进程接管) 上仍是所有者,
+可续传/接管会话; 另一 token 或另一 peer 不能借同一 transfer_id 或凭新 id 抢路径。
 所有者自己的 `--restart` 照常取消自己的会话; 另一所有者的在途会话不受影响并能完成。
-lane 结束 (`OwnerLease` drop) 只清 owner、保留半成品, 下一位所有者可续传接手。
+lane 结束 (`OwnerLease` drop) 只释放 holder 仍是本 lane 的租约 (清逻辑 owner、保留半成品):
+已被同一逻辑 owner 新 lane 接管的条目不受旧 lane 迟到的 drop 影响, 无主半成品可由下一位续传接手。
 CLI 侧 id store 每个 store 实例带 `<pid>:<uuid>` owner, 在条目旁写
-`<FNV-1a 64>.lease.json` 侧车: 键被别的 owner 持有时 `put` / `remove` 不覆盖它;
-`--restart` 遇到另一 owner 的租约先发 `@file-cancel`, 被 `file_transfer_owner_mismatch`
-拒时本端报 `file_transfer_owner_conflict` 并保留记录; 命令退出 (guard drop) 释放本 owner 租约。
+`<FNV-1a 64>.lease.json` 侧车 (`{key, owner, token}`) 并以 `<FNV-1a 64>.lease.lock` 串行化
+读-改-写: 键被另一活进程持有时 `put` / `resolve_owner_token` 返回本 store 的 owner (不抢占租约),
+`remove` 不覆盖它; 死进程残留的租约可被下一位沿用其 token 接管, 条目文件里也保留 token 供正常
+退出释放租约后下一次续传沿用; 命令退出 (guard drop) 只释放本 owner 名下的租约, 保留条目。
+`--restart` 遇到另一 owner 的租约先发带 `owner_token` 的 `@file-cancel`, 被
+`file_transfer_owner_mismatch` 拒时本端报 `file_transfer_owner_conflict` 并保留记录;
+`@file-cancel` 载荷接受可选 `owner_token` (空串/重复/超长/未知字段在解析层拒绝)。
 
 **下载方向的结构上限 (写在这里, 免得被当成 bug)**: 每块是一次完整往返, 所以
 

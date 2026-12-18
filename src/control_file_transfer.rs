@@ -127,9 +127,19 @@ fn transfers() -> &'static Mutex<HashMap<String, TransferSession>> {
 
 /// 会话 -> owner 租约侧表。会话表本身的结构不变 (既有测试直接构造 TransferSession),
 /// 没有条目 = 无主 (通用通道 / 重启恢复 / owner 退出后)。
-static SESSION_OWNERS: OnceLock<Mutex<HashMap<String, TransferOwner>>> = OnceLock::new();
+///
+/// `owner` 是逻辑所有者 (同一逻辑传输跨 lane 重拨/切 relay 仍相等); `holder` 是当前
+/// 挂着这条租约的 lane, 供 lane 结束时按持有者释放 —— 新 lane 接管同一逻辑传输后,
+/// 旧 lane 迟到的 drop 不会把新 lane 的租约清掉。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SessionLease {
+    owner: TransferOwner,
+    holder: Option<TransferOwner>,
+}
 
-fn session_owners() -> &'static Mutex<HashMap<String, TransferOwner>> {
+static SESSION_OWNERS: OnceLock<Mutex<HashMap<String, SessionLease>>> = OnceLock::new();
+
+fn session_owners() -> &'static Mutex<HashMap<String, SessionLease>> {
     SESSION_OWNERS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -138,16 +148,26 @@ fn session_owner(transfer_id: &str) -> Option<TransferOwner> {
         .lock()
         .expect("session owner table poisoned")
         .get(transfer_id)
-        .cloned()
+        .map(|lease| lease.owner.clone())
 }
 
-fn set_session_owner(transfer_id: &str, owner: Option<&TransferOwner>) {
+fn set_session_owner(
+    transfer_id: &str,
+    owner: Option<&TransferOwner>,
+    holder: Option<&TransferOwner>,
+) {
     let mut owners = session_owners()
         .lock()
         .expect("session owner table poisoned");
     match owner {
         Some(owner) => {
-            owners.insert(transfer_id.to_owned(), owner.clone());
+            owners.insert(
+                transfer_id.to_owned(),
+                SessionLease {
+                    owner: owner.clone(),
+                    holder: holder.cloned(),
+                },
+            );
         }
         None => {
             owners.remove(transfer_id);
@@ -155,13 +175,29 @@ fn set_session_owner(transfer_id: &str, owner: Option<&TransferOwner>) {
     }
 }
 
-fn claim_session_owner(transfer_id: &str, caller: Option<&TransferOwner>) {
-    if let Some(caller) = caller {
-        session_owners()
-            .lock()
-            .expect("session owner table poisoned")
-            .entry(transfer_id.to_owned())
-            .or_insert_with(|| caller.clone());
+fn claim_session_owner(
+    transfer_id: &str,
+    caller: Option<&TransferOwner>,
+    holder: Option<&TransferOwner>,
+) {
+    let Some(caller) = caller else {
+        return;
+    };
+    let mut owners = session_owners()
+        .lock()
+        .expect("session owner table poisoned");
+    match owners.get_mut(transfer_id) {
+        Some(lease) if lease.owner == *caller => lease.holder = holder.cloned(),
+        Some(_) => {}
+        None => {
+            owners.insert(
+                transfer_id.to_owned(),
+                SessionLease {
+                    owner: caller.clone(),
+                    holder: holder.cloned(),
+                },
+            );
+        }
     }
 }
 
@@ -374,13 +410,14 @@ fn require_session_owner(
     }
 }
 
-/// owner 退出 (lane 结束) 时释放它名下仍活跃的会话: 只清 owner, 不删半成品。
-pub(crate) fn release_owner_sessions(owner: &TransferOwner) -> usize {
+/// lane (holder) 结束时释放它仍持有的会话租约: 只清 owner/holder, 不删半成品。
+/// 已被同一逻辑传输的新 lane 接管的条目 (holder 已换) 不受旧 lane 迟到的 drop 影响。
+pub(crate) fn release_owner_sessions(holder: &TransferOwner) -> usize {
     let mut owners = session_owners()
         .lock()
         .expect("session owner table poisoned");
     let before = owners.len();
-    owners.retain(|_, holder| holder != owner);
+    owners.retain(|_, lease| lease.holder.as_ref() != Some(holder));
     before - owners.len()
 }
 
@@ -391,6 +428,14 @@ pub fn execute_put_file(payload: &str) -> std::io::Result<Value> {
 pub(crate) fn execute_put_file_for_owner(
     payload: &str,
     owner: Option<&TransferOwner>,
+) -> std::io::Result<Value> {
+    execute_put_file_leased(payload, owner, owner)
+}
+
+pub(crate) fn execute_put_file_leased(
+    payload: &str,
+    owner: Option<&TransferOwner>,
+    holder: Option<&TransferOwner>,
 ) -> std::io::Result<Value> {
     const VERB: &str = "put-file";
     let value = parse_object(payload, VERB)?;
@@ -438,7 +483,7 @@ pub(crate) fn execute_put_file_for_owner(
             existing.size = size;
             existing.expected_sha256 = expected_sha256;
             existing.last_activity_ms = now_ms();
-            claim_session_owner(&transfer_id, owner);
+            claim_session_owner(&transfer_id, owner, holder);
             let written = existing.written;
             // 只有真的从非 0 接着写才算 resumed: 会话存在但一个字节都没收到时, 报 "resumed" 是
             // 在撒谎 —— 客户端会以为续上了. resume_honored 就是这个事实的判定位.
@@ -544,7 +589,7 @@ pub(crate) fn execute_put_file_for_owner(
             last_activity_ms: now_ms(),
         },
     );
-    set_session_owner(&transfer_id, owner);
+    set_session_owner(&transfer_id, owner, holder);
     persist_index(&sessions);
     // resume:true 但半成品不存在 (从没上传过, 或已被 sweep 按窗口删掉) 时起始 offset 是 0.
     // 这时报 "resumed" 会把"重来了"伪装成"续上了", 而后者正是本模块反复要防的静默重传.
@@ -567,6 +612,14 @@ pub fn execute_file_chunk(payload: &str) -> std::io::Result<Value> {
 pub(crate) fn execute_file_chunk_for_owner(
     payload: &str,
     owner: Option<&TransferOwner>,
+) -> std::io::Result<Value> {
+    execute_file_chunk_leased(payload, owner, owner)
+}
+
+pub(crate) fn execute_file_chunk_leased(
+    payload: &str,
+    owner: Option<&TransferOwner>,
+    holder: Option<&TransferOwner>,
 ) -> std::io::Result<Value> {
     const VERB: &str = "file-chunk";
     let value = parse_object(payload, VERB)?;
@@ -652,7 +705,7 @@ pub(crate) fn execute_file_chunk_for_owner(
     }
     session.written += bytes.len() as u64;
     session.last_activity_ms = now_ms();
-    claim_session_owner(&transfer_id, owner);
+    claim_session_owner(&transfer_id, owner, holder);
     Ok(json!({
         "kind": "file-transfer",
         "state": "accepting",
@@ -669,6 +722,14 @@ pub fn execute_file_end(payload: &str) -> std::io::Result<Value> {
 pub(crate) fn execute_file_end_for_owner(
     payload: &str,
     owner: Option<&TransferOwner>,
+) -> std::io::Result<Value> {
+    execute_file_end_leased(payload, owner, owner)
+}
+
+pub(crate) fn execute_file_end_leased(
+    payload: &str,
+    owner: Option<&TransferOwner>,
+    _holder: Option<&TransferOwner>,
 ) -> std::io::Result<Value> {
     const VERB: &str = "file-end";
     let value = parse_object(payload, VERB)?;
@@ -768,6 +829,14 @@ pub(crate) fn execute_get_file_for_owner(
     payload: &str,
     owner: Option<&TransferOwner>,
 ) -> std::io::Result<Value> {
+    execute_get_file_leased(payload, owner, owner)
+}
+
+pub(crate) fn execute_get_file_leased(
+    payload: &str,
+    owner: Option<&TransferOwner>,
+    holder: Option<&TransferOwner>,
+) -> std::io::Result<Value> {
     const VERB: &str = "get-file";
     let value = parse_object(payload, VERB)?;
     let transfer_id = require_string(&value, "transfer_id", VERB)?.to_owned();
@@ -795,7 +864,7 @@ pub(crate) fn execute_get_file_for_owner(
             last_activity_ms: now_ms(),
         },
     );
-    set_session_owner(&transfer_id, owner);
+    set_session_owner(&transfer_id, owner, holder);
     Ok(json!({
         "kind": "file-transfer",
         "state": "reading",
@@ -812,6 +881,14 @@ pub fn execute_file_read(payload: &str) -> std::io::Result<Value> {
 pub(crate) fn execute_file_read_for_owner(
     payload: &str,
     owner: Option<&TransferOwner>,
+) -> std::io::Result<Value> {
+    execute_file_read_leased(payload, owner, owner)
+}
+
+pub(crate) fn execute_file_read_leased(
+    payload: &str,
+    owner: Option<&TransferOwner>,
+    holder: Option<&TransferOwner>,
 ) -> std::io::Result<Value> {
     const VERB: &str = "file-read";
     let value = parse_object(payload, VERB)?;
@@ -833,7 +910,7 @@ pub(crate) fn execute_file_read_for_owner(
         if session.is_upload {
             return Err(std::io::Error::other("@file-read 只用于下载会话"));
         }
-        claim_session_owner(&transfer_id, owner);
+        claim_session_owner(&transfer_id, owner, holder);
         session.last_activity_ms = now_ms();
         (
             session.path.clone(),
@@ -988,6 +1065,14 @@ pub fn execute_file_cancel(payload: &str) -> std::io::Result<Value> {
 pub(crate) fn execute_file_cancel_for_owner(
     payload: &str,
     owner: Option<&TransferOwner>,
+) -> std::io::Result<Value> {
+    execute_file_cancel_leased(payload, owner, owner)
+}
+
+pub(crate) fn execute_file_cancel_leased(
+    payload: &str,
+    owner: Option<&TransferOwner>,
+    _holder: Option<&TransferOwner>,
 ) -> std::io::Result<Value> {
     const VERB: &str = "file-cancel";
     let value = parse_object(payload, VERB)?;
@@ -1538,7 +1623,7 @@ fn restore_index() -> usize {
                 last_activity_ms,
             },
         );
-        set_session_owner(transfer_id, None);
+        set_session_owner(transfer_id, None, None);
         restored += 1;
     }
     restored

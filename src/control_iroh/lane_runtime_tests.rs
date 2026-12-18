@@ -743,3 +743,298 @@ fn a_lane_aborted_mid_upload_still_resumes_on_the_next_attempt() {
     rt.shutdown_background();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn same_owner_token_new_lane_resumes_while_old_lane_is_still_alive() {
+    use crate::transfer_cli::{iroh_exchange, LineExchange, TransferIdStore};
+    use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+    use serde_json::Value;
+    use sha2::{Digest, Sha256};
+    use std::sync::mpsc;
+
+    let dir = std::env::temp_dir().join(format!("rdog-lane-live-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let key_file = dir.join("client.key");
+    let local = dir.join("source.bin");
+    let remote = dir.join("landed.bin");
+    let payload: Vec<u8> = (0..400_000u32).map(|byte| (byte % 251) as u8).collect();
+    std::fs::write(&local, &payload).unwrap();
+    let sha = format!("{:x}", Sha256::digest(&payload));
+    let transfer_id = format!("rai526-live-{}", uuid::Uuid::new_v4());
+    let first_chunk_len = 100_000;
+    let ids = TransferIdStore::at(dir.join("ids"));
+    let token = ids.owner().to_owned();
+    let remote_text = remote.display().to_string();
+    ids.seed("loopback", &local, &remote_text, &transfer_id);
+
+    let rt = runtime().unwrap();
+    let server_key = SecretKey::generate();
+    let (server, addr) = rt.block_on(async {
+        let server = endpoint(
+            server_key.clone(),
+            Some("127.0.0.1:0".parse().unwrap()),
+            TEST_ALPN,
+            None,
+        )
+        .await
+        .unwrap();
+        let addr = server.addr();
+        (server, addr)
+    });
+    let admission = loopback_admission(&dir, server_key.public());
+
+    // 第一条 lane 用同一客户端身份 (同 peer) 的 TCP 准入替身保持 OwnerLease 活着:
+    // 真 iroh 1.4.1 的同一对 endpoint 多连接共用一套 remote path 选择, 两条真 lane
+    // 同时在线时第二条会被采样成 selected=false (与本票的 owner 逻辑无关)。这里仍走
+    // 真 `serve_admitted` → `serve_lane` → `serve_bulk_request` 与会话表, 第二条 lane
+    // 走真 quinn 流, 覆盖的是同 peer 新 lane 在旧 lease 未释放时续传。
+    let first_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let first_addr = first_listener.local_addr().unwrap();
+    let first_client_key = SecretKey::from_bytes(&[7u8; 32]);
+    let first_session = uuid::Uuid::new_v4().to_string();
+    let first_grant = admission::SignedGrant::issue(
+        &first_client_key,
+        server_key.public(),
+        &first_session,
+        super::utc_ms(),
+        Duration::from_secs(60),
+    )
+    .unwrap();
+    let first_handshake =
+        serde_json::to_string(&super::Handshake::Admit { grant: first_grant }).unwrap();
+
+    let (first_opened_tx, first_opened_rx) = mpsc::channel::<()>();
+    let (release_first_tx, release_first_rx) = mpsc::channel::<()>();
+    let (first_done_tx, first_done_rx) = mpsc::channel::<()>();
+    let first_admission = Arc::clone(&admission);
+    let first_peer = first_client_key.public();
+    let first_server = std::thread::spawn(move || {
+        let (stream, _) = first_listener.accept().unwrap();
+        let transport = ControlTransport::from_tcp_stream(stream).unwrap();
+        let sampler =
+            PathSampler::script_with_relay(vec![crate::bulk_path::PathClass::Direct], vec![None]);
+        let mut gate = BulkPathGate::new(ADMITTED_LANE_PATH_CAPABILITY);
+        let result = serve_admitted(
+            transport,
+            first_peer,
+            "loopback-tcp",
+            first_admission,
+            &sampler,
+            &mut gate,
+            None,
+        );
+        let _ = first_done_tx.send(());
+        result
+    });
+
+    let first_remote = remote_text.clone();
+    let first_token = token.clone();
+    let first_id = transfer_id.clone();
+    let first_sha = sha.clone();
+    let first_payload = payload.clone();
+    let first_client = std::thread::spawn(move || {
+        use std::io::{BufRead as _, BufReader, Write as _};
+        let stream = std::net::TcpStream::connect(first_addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut writer = stream.try_clone().unwrap();
+        let mut reader = BufReader::new(stream);
+        writeln!(writer, "{first_handshake}").unwrap();
+        writer.flush().unwrap();
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert!(line.contains("admitted"), "{line}");
+        let open = serde_json::json!({
+            "transfer_id": first_id,
+            "owner_token": first_token,
+            "attempt_id": "first-lane",
+            "path": first_remote,
+            "size": first_payload.len(),
+            "sha256": first_sha,
+            "resume": false,
+        });
+        writeln!(writer, "@put-file:{open}").unwrap();
+        writer.flush().unwrap();
+        line.clear();
+        reader.read_line(&mut line).unwrap();
+        let opened: Value = serde_json::from_str(
+            line.trim()
+                .strip_prefix("@response ")
+                .unwrap_or(line.trim()),
+        )
+        .unwrap();
+        assert_eq!(opened.get("state").and_then(Value::as_str), Some("open"));
+        let chunk = serde_json::json!({
+            "transfer_id": first_id,
+            "owner_token": first_token,
+            "offset": 0,
+            "data": BASE64.encode(&first_payload[..first_chunk_len]),
+        });
+        writeln!(writer, "@file-chunk:{chunk}").unwrap();
+        writer.flush().unwrap();
+        line.clear();
+        reader.read_line(&mut line).unwrap();
+        let accepted: Value = serde_json::from_str(
+            line.trim()
+                .strip_prefix("@response ")
+                .unwrap_or(line.trim()),
+        )
+        .unwrap();
+        assert_eq!(
+            accepted.get("written").and_then(Value::as_u64),
+            Some(first_chunk_len as u64)
+        );
+        first_opened_tx.send(()).unwrap();
+        // 保持旧 lane 的准入会话与 OwnerLease 活着, 直到新 lane 接管同一逻辑作业。
+        release_first_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("first lane release");
+        drop(writer);
+        drop(reader);
+    });
+    first_opened_rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("first lane must open and move bytes");
+
+    let second_serve = serve_real_daemon_lane(&rt, &server, Arc::clone(&admission));
+    let second_cfg = client_config_for(&key_file);
+    let second_addr = addr.clone();
+    let second_remote = remote_text.clone();
+    let second_token = token.clone();
+    let second_id = transfer_id.clone();
+    let second_sha = sha.clone();
+    let second_payload = payload.clone();
+    let foreign_token = format!("{}:foreign", std::process::id());
+    let second_result = with_bulk_lane_at(second_cfg, second_addr, move |lane| {
+        lane.set_owner_token(second_token.clone());
+        let exchange = iroh_exchange(lane, 20_000);
+
+        // 同一 peer 的另一作业 (不同 token) 不能取消 / 抢占旧 lane 的会话。
+        let foreign_cancel = serde_json::json!({
+            "transfer_id": second_id,
+            "owner_token": foreign_token,
+        });
+        let refused_cancel = exchange
+            .request(&format!("@file-cancel:{foreign_cancel}"))
+            .expect_err("foreign token must not cancel the owner's session");
+        assert!(
+            refused_cancel
+                .to_string()
+                .contains("file_transfer_owner_mismatch"),
+            "{refused_cancel}"
+        );
+        let listed = exchange.request("@file-list").expect("list");
+        assert!(
+            listed
+                .get("transfers")
+                .and_then(Value::as_array)
+                .is_some_and(|entries| entries.iter().any(|entry| {
+                    entry["transfer_id"] == second_id.as_str()
+                        && entry["written"].as_u64() == Some(first_chunk_len as u64)
+                })),
+            "old lane session must stay intact: {listed:?}"
+        );
+
+        // 同一 token 的新 lane 在旧 lane 还活着时接手并续传。
+        let open = serde_json::json!({
+            "transfer_id": second_id,
+            "owner_token": second_token,
+            "attempt_id": "second-lane",
+            "path": second_remote,
+            "size": second_payload.len(),
+            "sha256": second_sha,
+            "resume": true,
+        });
+        let opened = exchange
+            .request(&format!("@put-file:{open}"))
+            .expect("same-token new lane must resume while old lane owns the session");
+        assert_eq!(opened.get("state").and_then(Value::as_str), Some("resumed"));
+        assert_eq!(
+            opened.get("written").and_then(Value::as_u64),
+            Some(first_chunk_len as u64)
+        );
+
+        // 放掉旧 lane 的连接, 等它的 serve_admitted 返回 (OwnerLease drop); 新 lane 已被
+        // 接管, 旧 lease 的 drop 不得清掉新 lease。
+        release_first_tx.send(()).unwrap();
+        first_client.join().unwrap();
+        first_done_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("old lane must finish and drop its OwnerLease");
+
+        // 旧 lane 已退, 但新 lane 已接管租约: 另一 token 换新 id 同路径仍被 conflict 拒。
+        let foreign_open = serde_json::json!({
+            "transfer_id": format!("{second_id}-foreign"),
+            "owner_token": format!("{}:foreign", std::process::id()),
+            "path": second_remote,
+            "size": second_payload.len(),
+            "sha256": second_sha,
+            "resume": false,
+        });
+        let refused_open = exchange
+            .request(&format!("@put-file:{foreign_open}"))
+            .expect_err("foreign token on the same path must be refused");
+        assert!(
+            refused_open
+                .to_string()
+                .contains("file_transfer_owner_conflict"),
+            "{refused_open}"
+        );
+
+        let chunk = serde_json::json!({
+            "transfer_id": second_id,
+            "owner_token": second_token,
+            "offset": first_chunk_len,
+            "data": BASE64.encode(&second_payload[first_chunk_len..]),
+        });
+        let accepted = exchange
+            .request(&format!("@file-chunk:{chunk}"))
+            .expect("new lane must keep writing after old lane dropped");
+        assert_eq!(
+            accepted.get("written").and_then(Value::as_u64),
+            Some(second_payload.len() as u64)
+        );
+        let end = serde_json::json!({
+            "transfer_id": second_id,
+            "owner_token": second_token,
+            "sha256": second_sha,
+        });
+        let committed = exchange
+            .request(&format!("@file-end:{end}"))
+            .expect("new lane must commit");
+        assert_eq!(
+            committed.get("state").and_then(Value::as_str),
+            Some("committed")
+        );
+        assert_eq!(
+            committed.get("sha256").and_then(Value::as_str),
+            Some(second_sha.as_str())
+        );
+        committed
+    });
+    let committed = second_result
+        .map_err(|err| err.to_string())
+        .expect("second lane ran");
+    assert_eq!(
+        committed.get("state").and_then(Value::as_str),
+        Some("committed")
+    );
+    assert_eq!(std::fs::read(&remote).unwrap(), payload);
+
+    let first_outcome = first_server.join().expect("first daemon lane thread");
+    // 客户端先断之后 TCP 替身收尾的 shutdown 在 macOS 上会回 ENOTCONN; 不是 lane 的结论。
+    assert!(
+        first_outcome.is_ok()
+            || matches!(&first_outcome, Err(err) if err.kind() == std::io::ErrorKind::NotConnected),
+        "first daemon lane failed: {first_outcome:?}"
+    );
+    second_serve.abort();
+    crate::control_file_transfer::forget_sessions_for_tests(&[&transfer_id]);
+    let _ = ids.remove("loopback", &local, &remote_text);
+    rt.block_on(async {
+        let _ = timeout(CONNECT, server.close()).await;
+    });
+    rt.shutdown_background();
+    let _ = std::fs::remove_dir_all(&dir);
+}
