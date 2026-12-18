@@ -608,7 +608,7 @@ impl TransferIdStore {
         let Ok(pid) = pid.parse::<u32>() else {
             return true;
         };
-        crate::control_forward::process_alive(pid)
+        owner_pid_alive(pid)
     }
 
     /// 在持锁状态下判断当前租约持有者: 别的仍活着的 owner 才算持有; 死进程的残留
@@ -846,6 +846,46 @@ impl TransferIdStore {
             }
         }
         released
+    }
+}
+
+/// 租约持有者进程是否还活着 (崩溃残留的租约可被接管)。
+///
+/// 不复用 `control_forward::process_alive`: 它按设计在 Windows 上恒为 true (forward 靠快照
+/// 新鲜度判活); 这里需要真探活, Windows 用 `OpenProcess` + `GetExitCodeProcess`。
+fn owner_pid_alive(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        crate::control_forward::process_alive(pid)
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{
+            CloseHandle, GetLastError, ERROR_INVALID_PARAMETER, STILL_ACTIVE,
+        };
+        use windows_sys::Win32::System::Threading::{
+            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        if pid == 0 {
+            return false;
+        }
+        // SAFETY: 只查询目标进程的退出码, 不写目标进程状态; 句柄用后关闭。
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() {
+                // 只有 "没有这个进程" 才算死; 拒绝访问等其余错误按仍活着算 (保守, 不抢租约)。
+                return GetLastError() != ERROR_INVALID_PARAMETER;
+            }
+            let mut code: u32 = 0;
+            let ok = GetExitCodeProcess(handle, &mut code) != 0;
+            CloseHandle(handle);
+            ok && code == STILL_ACTIVE as u32
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = pid;
+        true
     }
 }
 
