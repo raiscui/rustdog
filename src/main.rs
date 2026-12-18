@@ -643,10 +643,12 @@ fn run(opts: input::Opts) -> Result<(), String> {
                     (Some(local), None) => {
                         let remote = remote_path
                             .ok_or("`--put` 需要 `--remote-path <REMOTE>`".to_string())?;
+                        let ids = transfer_cli::TransferIdStore::user_default();
+                        let _ids_lease = ids.lease_guard();
                         transfer_cli::run_put(
                             &peer,
                             &mut recorder,
-                            &transfer_cli::TransferIdStore::user_default(),
+                            &ids,
                             &transfer_cli::target_label(&invocation),
                             &local,
                             &remote,
