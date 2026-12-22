@@ -281,11 +281,12 @@ fn run(opts: input::Opts) -> Result<(), String> {
             port,
             directory,
             iroh_config,
+            cached,
             probe,
             json,
         } => {
             if let (Some(directory), Some(profile)) = (directory, iroh_config) {
-                control_iroh::run_peers(&profile, &directory, json, probe)
+                control_iroh::run_peers(&profile, &directory, json, probe, cached)
                     .map_err(|err| err.to_string())?;
             } else {
                 zenoh_runtime::peers::run(

@@ -43,7 +43,7 @@ use crate::{
 
 pub(crate) mod admission;
 
-mod peers;
+pub(crate) mod peers;
 pub(crate) use peers::run_peers;
 
 mod roaming;

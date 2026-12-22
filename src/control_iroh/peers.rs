@@ -1,18 +1,48 @@
 use super::{
     bind_addr, connect_with_path, direct_ping_probe, exchange_ping, identity, profile,
     query_directory, relay_client_lock, runtime, ClientConfig, DirectoryDial, DirectoryEntry,
-    DirectoryReply, DirectoryRequest, EndpointAddr, PathClass, PingReply, RelayUrl, Result, Route,
-    SecretKey, TransportAddr, LEASE,
+    DirectoryRejection, DirectoryReply, DirectoryRequest, EndpointAddr, PathClass, PingReply,
+    RelayUrl, Result, Route, SecretKey, TransportAddr, LEASE,
 };
 use serde::Serialize;
 use std::{net::SocketAddr, path::Path, time::Duration};
 
+mod cache;
+
 #[derive(Serialize)]
-struct Peer {
+pub(crate) struct Peer {
     #[serde(flatten)]
     entry: DirectoryEntry,
     #[serde(skip_serializing_if = "Option::is_none")]
     probe: Option<Probe>,
+}
+
+impl Peer {
+    pub(crate) fn name(&self) -> &str {
+        &self.entry.name
+    }
+
+    pub(crate) fn relay(&self) -> &RelayUrl {
+        &self.entry.relay
+    }
+
+    pub(crate) fn lease_remaining_ms(&self) -> u64 {
+        self.entry.lease_remaining_ms
+    }
+}
+
+pub(crate) struct DirectoryPeers {
+    pub(crate) peers: Vec<Peer>,
+    pub(crate) observed_at_unix_ms: Option<u64>,
+}
+
+const CACHED_SOURCE: &str = "directory_cached";
+
+#[derive(Serialize)]
+struct CachedPeers<'a> {
+    source: &'static str,
+    observed_at_unix_ms: u64,
+    peers: &'a [Peer],
 }
 
 #[derive(Serialize)]
@@ -44,22 +74,95 @@ impl From<Result<PingReply>> for Probe {
     }
 }
 
-pub(crate) fn run_peers(profile_path: &Path, url: &str, json: bool, probe: bool) -> Result<()> {
+pub(crate) fn run_peers(
+    profile_path: &Path,
+    url: &str,
+    json: bool,
+    probe: bool,
+    cached: bool,
+) -> Result<()> {
+    let DirectoryPeers {
+        peers,
+        observed_at_unix_ms,
+    } = collect_directory_peers(profile_path, url, probe, cached)?;
+    match (json, observed_at_unix_ms) {
+        (true, Some(observed_at_unix_ms)) => {
+            let snapshot = CachedPeers {
+                source: CACHED_SOURCE,
+                observed_at_unix_ms,
+                peers: &peers,
+            };
+            println!("{}", serde_json::to_string(&snapshot)?);
+        }
+        (true, None) => println!("{}", serde_json::to_string(&peers)?),
+        (false, observed_at_unix_ms) => {
+            if let Some(timestamp) = observed_at_unix_ms {
+                println!("source={CACHED_SOURCE} observed_at_unix_ms={timestamp}");
+            }
+            print_table(&peers, probe);
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn collect_directory_peers(
+    profile_path: &Path,
+    url: &str,
+    probe: bool,
+    cached: bool,
+) -> Result<DirectoryPeers> {
     let cfg: ClientConfig = profile(profile_path)?;
     let dial =
         directory_for_url(&cfg, url).map_err(|err| format!("iroh directory {url}: {err}"))?;
+    if cached {
+        if probe {
+            return Err("--cached cannot be used with --probe".into());
+        }
+        let reader = identity(&cfg.key_file)?.public();
+        return cache::read(reader, &dial, cfg.routable)
+            .map_err(|err| format!("iroh directory {url}: {err}").into());
+    }
     let direct_budget = probe.then(|| cfg.ping_direct_budget()).transpose()?;
     let key = identity(&cfg.key_file)?;
     let bind = bind_addr(cfg.bind, cfg.routable)?;
-    let peers = runtime()?.block_on(async {
-        let reply = query_directory(&cfg, &key, bind, &dial, DirectoryRequest::List, None)
-            .await
-            .map_err(|err| format!("iroh directory {url}: {err}"))?;
-        let DirectoryReply::List { entries } = reply else {
-            return Err::<_, Box<dyn std::error::Error + Send + Sync>>(
-                format!("iroh directory {url} did not return a peer list").into(),
-            );
-        };
+    let runtime = runtime()?;
+    let writer = match cache::Writer::open(key.public(), &dial, cfg.routable) {
+        Ok(writer) => Some(writer),
+        Err(err) => {
+            log::warn!("iroh_peers_cache_unavailable: {err}");
+            None
+        }
+    };
+    let reply = runtime.block_on(query_directory(
+        &cfg,
+        &key,
+        bind,
+        &dial,
+        DirectoryRequest::List,
+        None,
+    ));
+    let entries = match reply {
+        Ok(DirectoryReply::List { entries }) => {
+            if let Some(writer) = writer {
+                if let Err(err) = writer.replace(&dial, cfg.routable, &entries) {
+                    log::warn!("iroh_peers_cache_unavailable: {err}");
+                }
+            }
+            entries
+        }
+        Err(err) => {
+            if err.is::<DirectoryRejection>() {
+                if let Some(writer) = writer {
+                    if let Err(err) = writer.invalidate() {
+                        log::warn!("iroh_peers_cache_unavailable: {err}");
+                    }
+                }
+            }
+            return Err(format!("iroh directory {url}: {err}").into());
+        }
+        Ok(_) => return Err(format!("iroh directory {url} did not return a peer list").into()),
+    };
+    let peers = runtime.block_on(async {
         let mut peers = Vec::with_capacity(entries.len());
         for entry in entries {
             let probe = if let Some(budget) = direct_budget {
@@ -69,14 +172,12 @@ pub(crate) fn run_peers(profile_path: &Path, url: &str, json: bool, probe: bool)
             };
             peers.push(Peer { entry, probe });
         }
-        Ok(peers)
-    })?;
-    if json {
-        println!("{}", serde_json::to_string(&peers)?);
-    } else {
-        print_table(&peers, probe);
-    }
-    Ok(())
+        peers
+    });
+    Ok(DirectoryPeers {
+        peers,
+        observed_at_unix_ms: None,
+    })
 }
 
 fn directory_for_url(cfg: &ClientConfig, url: &str) -> Result<DirectoryDial> {
@@ -137,13 +238,13 @@ async fn probe_peer(
 fn print_table(peers: &[Peer], probe: bool) {
     let name_width = peers
         .iter()
-        .map(|peer| peer.entry.name.len())
+        .map(|peer| peer.name().len())
         .max()
         .unwrap_or(0)
         .max(4);
     let relay_width = peers
         .iter()
-        .map(|peer| peer.entry.relay.to_string().len())
+        .map(|peer| peer.relay().to_string().len())
         .max()
         .unwrap_or(0)
         .max(5);
@@ -155,16 +256,16 @@ fn print_table(peers: &[Peer], probe: bool) {
         print!("  {:<7}  RTT (ms)", "PATH");
     }
     println!();
-    for Peer { entry, probe } in peers {
-        let age = LEASE.saturating_sub(Duration::from_millis(entry.lease_remaining_ms));
+    for peer in peers {
+        let age = LEASE.saturating_sub(Duration::from_millis(peer.lease_remaining_ms()));
         print!(
             "{:<name_width$}  {:<11}  {:<relay_width$}  {:<14}",
-            entry.name,
-            entry.endpoint_id.fmt_short().to_string(),
-            entry.relay.to_string(),
+            peer.name(),
+            peer.entry.endpoint_id.fmt_short().to_string(),
+            peer.relay().to_string(),
             format!("{:.1}s", age.as_secs_f64()),
         );
-        if let Some(probe) = probe {
+        if let Some(probe) = &peer.probe {
             let rtt = probe
                 .rtt_ms
                 .map_or_else(|| "-".to_owned(), |ms| format!("{ms:.3}"));
