@@ -451,8 +451,9 @@ rdog peers --directory https://relay.example.com:7001 --iroh-config client.json 
 rdog peers --iroh-config client.json --cached --json
 ```
 
-`--all` 读 LAN 和 profile 里的一个目录, `--json` 返回 `{peers, errors}`。按完整 `namespace/name`
-归组, `sources` 标来源; 同名不证明同一设备。`lan` 是未认证的观察, `directory` 是目录记录,
+`--all` 读 LAN 和 profile 里的一个目录, `--json` 返回 `peers`、`errors` 和 `directory_list_received_at_unix_ms`。
+租约余额是查表时的读数。按完整 `namespace/name` 归组, `sources` 标来源; 同名不证明同一设备。
+`lan` 是未认证的观察, `directory` 是目录记录,
 `--probe` 只验证后者。部分失败仍保留另一侧记录, 同时非零退出; 先查 `errors`。
 `--cached` 单独读上次授权的目录快照, 不联网, 不和 `--all` / `--probe` 混用。缓存过期则重新实时查询,
 不要把快照当作在线、授权或拨号依据。见 [联合视图](../../../specs/rdog-peer-connectivity.md)。
@@ -480,6 +481,8 @@ rdog forward --close <forward_id>
 
 - 多服务时每项用 `--map 本机端口=远端端口` 或 `--map 本机端口=远端主机:端口`, 每项独立准入。
   本端只监听回环, 不配 `--listen`。整组就绪不等于后端服务健康, 仍需逐项检查业务响应。
+  每个成员必须返回相同的 `daemon_instance_id`。不支持时升级目标端或使用独立的单条转发;
+  若实例不一致, 先核对目标, 不要把不同主机当作一个调试环境。
   `--close` 给 `group_id` 或任一成员 ID 都会关闭**整组**。需要独立关闭时分别启动。
 - 本端默认只绑 `127.0.0.1`; 只有 `--listen 0.0.0.0:PORT` 才对外, 回执 `exposed:true`。
 - 远端默认只能拨 loopback。放开到哪里由**被控机配置**决定:
