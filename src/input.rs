@@ -255,44 +255,7 @@ pub enum Command {
     },
 
     /// List reachable Rustdog daemons.
-    #[clap(group(clap::ArgGroup::new("peers_probe_target").args(["entry_point", "directory"])))]
-    Peers {
-        /// Query this Zenoh router directly (repeatable).
-        #[clap(long = "entry-point")]
-        entry_point: Vec<String>,
-
-        /// Probe an IPv4 LAN CIDR (/22 or narrower) instead of using multicast.
-        #[clap(long, conflicts_with = "broadcast")]
-        subnet: Option<String>,
-
-        /// Discover daemons using an IPv4 LAN broadcast instead of multicast.
-        #[clap(long)]
-        broadcast: bool,
-
-        /// UDP identity port for multicast discovery, --broadcast, or --subnet.
-        #[clap(long, value_parser = clap::value_parser!(u16).range(1..))]
-        port: Option<u16>,
-
-        /// Directory URL from the iroh profile (HTTPS relay or iroh://IP:PORT).
-        #[clap(long, requires = "iroh_config", conflicts_with_all = ["subnet", "broadcast", "port"])]
-        directory: Option<String>,
-
-        /// iroh client profile with the directory identity and reader key.
-        #[clap(long, requires = "directory")]
-        iroh_config: Option<PathBuf>,
-
-        /// Read the last authorized directory snapshot without connecting or probing.
-        #[clap(long, requires_all = ["directory", "iroh_config"], conflicts_with = "probe")]
-        cached: bool,
-
-        /// Ping peers from --directory or explicit --entry-point routes and report RTT.
-        #[clap(long, requires = "peers_probe_target")]
-        probe: bool,
-
-        /// Print JSON instead of a text list (a snapshot object with --cached).
-        #[clap(long)]
-        json: bool,
-    },
+    Peers(crate::peer_view::PeersArgs),
 
     /// Map a remote service or a group of explicit services onto this machine (`rdog forward`).
     ///

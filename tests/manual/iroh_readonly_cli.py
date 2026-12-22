@@ -1,6 +1,7 @@
 import errno
 import json
 import os
+import shutil
 import signal
 import socket
 import subprocess
@@ -11,6 +12,9 @@ from pathlib import Path
 
 binary = str(Path(sys.argv[1]).resolve(strict=True))
 scratch = Path(sys.argv[2]).resolve(strict=True)
+openssl = shutil.which("openssl")
+if not openssl:
+    raise SystemExit("OpenSSL with Ed25519 support must be on PATH")
 os.umask(0o077)
 
 
@@ -21,7 +25,7 @@ def identity(home, label):
     private_prefix = bytes.fromhex("302e020100300506032b657004220420")
     public_prefix = bytes.fromhex("302a300506032b6570032100")
     result = subprocess.run(
-        ["openssl", "pkey", "-inform", "DER", "-pubout", "-outform", "DER"],
+        [openssl, "pkey", "-inform", "DER", "-pubout", "-outform", "DER"],
         input=private_prefix + seed, capture_output=True, check=True, timeout=5,
     ).stdout
     assert result.startswith(public_prefix) and len(result) == len(public_prefix) + 32
@@ -54,7 +58,7 @@ with tempfile.TemporaryDirectory(prefix="iroh-cli-", dir=scratch) as dirname:
     denied_key, denied_id = identity(home, "denied")
     cert, key = home / "relay.pem", home / "relay-key.pem"
     subprocess.run(
-        ["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
+        [openssl, "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
          "-nodes", "-subj", "/CN=localhost", "-addext", "subjectAltName=IP:127.0.0.1",
          "-addext", "basicConstraints=critical,CA:FALSE",
          "-days", "1", "-keyout", key, "-out", cert],
@@ -243,7 +247,7 @@ with tempfile.TemporaryDirectory(prefix="iroh-cli-", dir=scratch) as dirname:
         cert_copy = home / "same-root.pem"
         cert_copy.write_bytes(cert.read_bytes())
         other_cert = home / "other-root.pem"
-        subprocess.run(["openssl", "req", "-x509", "-key", key, "-subj", "/CN=other",
+        subprocess.run([openssl, "req", "-x509", "-key", key, "-subj", "/CN=other",
                         "-days", "1", "-out", other_cert], env=env,
                        capture_output=True, check=True, timeout=5)
         for child in processes[1:]:

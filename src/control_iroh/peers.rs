@@ -29,6 +29,23 @@ impl Peer {
     pub(crate) fn lease_remaining_ms(&self) -> u64 {
         self.entry.lease_remaining_ms
     }
+
+    pub(crate) fn candidates(&self) -> &[SocketAddr] {
+        &self.entry.candidates
+    }
+
+    pub(crate) fn probe_summary(&self) -> String {
+        match &self.probe {
+            Some(probe) => match probe.rtt_ms {
+                Some(ms) => format!("{} {ms:.3}ms", probe.path),
+                None => format!(
+                    "unknown ({})",
+                    probe.error.as_deref().unwrap_or("-").escape_debug()
+                ),
+            },
+            None => "-".to_owned(),
+        }
+    }
 }
 
 pub(crate) struct DirectoryPeers {
@@ -76,7 +93,7 @@ impl From<Result<PingReply>> for Probe {
 
 pub(crate) fn run_peers(
     profile_path: &Path,
-    url: &str,
+    url: Option<&str>,
     json: bool,
     probe: bool,
     cached: bool,
@@ -107,13 +124,12 @@ pub(crate) fn run_peers(
 
 pub(crate) fn collect_directory_peers(
     profile_path: &Path,
-    url: &str,
+    url: Option<&str>,
     probe: bool,
     cached: bool,
 ) -> Result<DirectoryPeers> {
     let cfg: ClientConfig = profile(profile_path)?;
-    let dial =
-        directory_for_url(&cfg, url).map_err(|err| format!("iroh directory {url}: {err}"))?;
+    let (dial, url) = directory_for_url(&cfg, url)?;
     if cached {
         if probe {
             return Err("--cached cannot be used with --probe".into());
@@ -180,19 +196,24 @@ pub(crate) fn collect_directory_peers(
     })
 }
 
-fn directory_for_url(cfg: &ClientConfig, url: &str) -> Result<DirectoryDial> {
+fn directory_for_url(cfg: &ClientConfig, url: Option<&str>) -> Result<(DirectoryDial, String)> {
     let dial = cfg.directory.dial(cfg.routable)?;
-    let matches = if let Some(relay) = &dial.relay {
-        url.parse::<RelayUrl>().is_ok_and(|url| url == relay.url)
+    let (address, matches) = if let Some(relay) = &dial.relay {
+        let matches =
+            url.is_none_or(|url| url.parse::<RelayUrl>().is_ok_and(|url| url == relay.url));
+        (relay.url.origin().ascii_serialization(), matches)
     } else {
-        cfg.directory
-            .addr
-            .is_some_and(|addr| url == format!("iroh://{addr}"))
+        let address = format!(
+            "iroh://{}",
+            cfg.directory.addr.ok_or("missing directory address")?
+        );
+        let matches = url.is_none_or(|url| url == address);
+        (address, matches)
     };
     if !matches {
         return Err("--directory does not match the directory address in --iroh-config".into());
     }
-    Ok(dial)
+    Ok((dial, address))
 }
 
 async fn probe_peer(

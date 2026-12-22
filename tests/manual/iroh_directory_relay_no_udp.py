@@ -201,6 +201,15 @@ def main(binary, openssl, home):
         assert entries[0]["candidates"] and entries[0]["lease_remaining_ms"] > 0, "missing live lease"
         print("CLI via_relay List: exit=0; directory=relay; one registered daemon with a live lease")
 
+        combined = run_client([binary, "peers", "--all", "--iroh-config", auto,
+                               "--subnet", "127.0.0.1/32", "--json"])
+        assert combined.returncode == 1, "blocked LAN discovery should report partial failure"
+        view = json.loads(combined.stdout)
+        assert list(view["errors"]) == ["lan"], view["errors"]
+        assert len(view["peers"]) == 1 and view["peers"][0]["sources"] == ["directory"]
+        assert view["peers"][0]["directory"]["endpoint_id"] == daemon_id
+        print("CLI combined view: LAN failed, authorized directory identity retained")
+
         answered = ping(auto, 42)
         check_pong(answered, 42)
         assert "iroh_path=direct unavailable" in answered.stderr and paths(answered) == ["relay"], \

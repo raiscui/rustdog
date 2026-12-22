@@ -25,13 +25,13 @@ const QUERY_TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_IN_FLIGHT: usize = 64;
 
 #[derive(Default, Serialize)]
-struct Peer {
+pub(crate) struct Peer {
     namespace: String,
     name: String,
     build: Option<String>,
-    address: Option<IpAddr>,
-    last_seen: u64,
-    entry_points: BTreeSet<String>,
+    pub(crate) address: Option<IpAddr>,
+    pub(crate) last_seen: u64,
+    pub(crate) entry_points: BTreeSet<String>,
     relay: Option<String>,
     #[serde(skip)]
     probe_endpoint: Option<String>,
@@ -40,6 +40,12 @@ struct Peer {
 }
 
 type PeerList = BTreeMap<(String, String), Peer>;
+
+#[derive(Default)]
+pub(crate) struct Discovery {
+    pub(crate) peers: PeerList,
+    pub(crate) probed: bool,
+}
 
 pub(crate) fn run(
     entry_points: Vec<String>,
@@ -50,7 +56,6 @@ pub(crate) fn run(
     json: bool,
 ) -> io::Result<()> {
     let lan_probe = broadcast || subnet.is_some();
-    let scout = entry_points.is_empty() && !lan_probe;
     if port.is_some() && !lan_probe && !entry_points.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -68,7 +73,40 @@ pub(crate) fn run(
         endpoints.insert(endpoint);
     }
 
-    let scouted_ips = if scout {
+    let Discovery { mut peers, probed } = if endpoints.is_empty() || lan_probe {
+        discover(subnet, broadcast, port)?
+    } else {
+        Discovery::default()
+    };
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()?;
+    runtime.block_on(query_endpoints(endpoints, &mut peers, active_probe))?;
+    let mut peers = peers.into_values().collect::<Vec<_>>();
+    if active_probe {
+        runtime.block_on(ping_peers(&mut peers))?;
+    }
+    let no_reply = probed && peers.is_empty();
+    if json {
+        if no_reply {
+            eprintln!("UDP 身份探测无人应答");
+        }
+        println!("{}", serde_json::to_string(&peers)?);
+    } else if no_reply {
+        println!("UDP 身份探测无人应答");
+    } else {
+        print_table(peers, active_probe);
+    }
+    Ok(())
+}
+
+pub(crate) fn discover(
+    subnet: Option<&str>,
+    broadcast: bool,
+    port: Option<u16>,
+) -> io::Result<Discovery> {
+    let scouted_ips = if subnet.is_none() && !broadcast {
         scout_peer_endpoints(DISCOVERY_WINDOW)?
             .iter()
             .filter_map(|endpoint| match parse_network_locator(endpoint) {
@@ -121,27 +159,10 @@ pub(crate) fn run(
                 }));
         }
     }
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(1)
-        .enable_all()
-        .build()?;
-    runtime.block_on(query_endpoints(endpoints, &mut peers, active_probe))?;
-    let mut peers = peers.into_values().collect::<Vec<_>>();
-    if active_probe {
-        runtime.block_on(ping_peers(&mut peers))?;
-    }
-    let no_reply = udp_probe && peers.is_empty();
-    if json {
-        if no_reply {
-            eprintln!("UDP 身份探测无人应答");
-        }
-        println!("{}", serde_json::to_string(&peers)?);
-    } else if no_reply {
-        println!("UDP 身份探测无人应答");
-    } else {
-        print_table(peers, active_probe);
-    }
-    Ok(())
+    Ok(Discovery {
+        probed: udp_probe,
+        peers,
+    })
 }
 
 fn print_table(peers: Vec<Peer>, active_probe: bool) {
