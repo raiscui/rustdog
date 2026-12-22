@@ -1442,10 +1442,7 @@ fn forward_group_should_hide_an_uncommitted_member_from_list_and_close() {
     }
 }
 
-fn assert_group_clean(home: &std::path::Path, ports: &[u16]) {
-    for &port in ports {
-        assert!(!is_listening(port), "local port {port} still listening");
-    }
+fn assert_group_clean(home: &std::path::Path) {
     let dir = home.join(".rdog/forward");
     if dir.exists() {
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "{dir:?}");
@@ -1540,6 +1537,7 @@ fn forward_group_should_route_two_services_and_stop_together() {
         assert_eq!(members[1]["listen"], format!("127.0.0.1:{}", ports[1]));
         assert_eq!(read_http_body(ports[0], "/big"), "chrome-discovery");
         assert_eq!(read_http_body(ports[1], "/big"), "application-api");
+        let connections = ports.map(|port| TcpStream::connect(("127.0.0.1", port)).unwrap());
         let snapshots = group_list(home.path());
         assert_eq!(snapshots.len(), 2, "{snapshots:?}");
         for member in members {
@@ -1594,7 +1592,17 @@ fn forward_group_should_route_two_services_and_stop_together() {
             line_rx.try_recv().is_err(),
             "{ending}: extra ready receipts"
         );
-        assert_group_clean(home.path(), &ports);
+        for mut connection in connections {
+            connection
+                .set_read_timeout(Some(Duration::from_secs(1)))
+                .unwrap();
+            match connection.read(&mut [0]) {
+                Ok(0) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::ConnectionReset => {}
+                result => panic!("{ending}: group connection not closed: {result:?}"),
+            }
+        }
+        assert_group_clean(home.path());
     }
 }
 
@@ -1609,16 +1617,14 @@ fn forward_group_should_reject_all_if_any_mapping_fails() {
     ));
     assert_daemon_ready(daemon_port);
     let target = format!("127.0.0.1:{daemon_port}");
-    let first_port = allocate_quiet_listen_port();
+    let [first_port, second_port] = group_ports();
     let first = format!("{first_port}=9222");
     let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
     let conflict = format!("{}=3000", occupied.local_addr().unwrap().port());
-    let second_port = allocate_quiet_listen_port();
-    let denied = format!("{second_port}=192.0.2.1:9222");
     let invalid = format!("{second_port}=127.0.0.1:0");
     let exposed = format!("0.0.0.0:{second_port}=3000");
     let excessive: Vec<String> = (1..=9).map(|port| format!("{port}=9222")).collect();
-    let assert_rejected = |mappings: &[&str], code: &str| {
+    let rejection = |mappings: &[&str]| {
         let mut command = group_command(home.path(), &[&target, "--json"]);
         for mapping in mappings {
             command.args(["--map", mapping]);
@@ -1626,9 +1632,12 @@ fn forward_group_should_reject_all_if_any_mapping_fails() {
         let output = command.output().unwrap();
         assert!(!output.status.success(), "{output:?}");
         assert!(output.stdout.is_empty(), "{output:?}");
-        let error = String::from_utf8_lossy(&output.stderr);
+        assert_group_clean(home.path());
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    };
+    let assert_rejected = |mappings: &[&str], code: &str| {
+        let error = rejection(mappings);
         assert!(error.contains(code), "wanted {code}: {error}");
-        assert_group_clean(home.path(), &[first_port, second_port]);
     };
     assert_rejected(&[&first, &first], "duplicate local port");
     assert_rejected(&[&first, &invalid], "invalid mapping");
@@ -1639,7 +1648,14 @@ fn forward_group_should_reject_all_if_any_mapping_fails() {
     );
     for _ in 0..3 {
         assert_rejected(&[&first, &conflict], "local_port_in_use");
-        assert_rejected(&[&first, &denied], "forward_remote_policy_denied");
+        let error = (0..5)
+            .map(|_| {
+                let [a, b] = group_ports();
+                rejection(&[&format!("{a}=9222"), &format!("{b}=192.0.2.1:9222")])
+            })
+            .find(|error| !error.contains("local_port_in_use"))
+            .expect("start policy test with two unoccupied ports");
+        assert!(error.contains("forward_remote_policy_denied"), "{error}");
     }
 }
 
@@ -1662,6 +1678,12 @@ fn forward_group_should_reject_missing_daemon_instance_proof() {
 }
 
 #[test]
+fn forward_group_should_suggest_upgrade_if_daemon_closes_before_ready() {
+    let _slot = process_slot();
+    exercise_group_startup(GroupStartup::EarlyEof);
+}
+
+#[test]
 fn forward_group_should_reject_mixed_daemon_instances() {
     let _slot = process_slot();
     exercise_group_startup(GroupStartup::MixedProof);
@@ -1671,6 +1693,7 @@ fn forward_group_should_reject_mixed_daemon_instances() {
 enum GroupStartup {
     Late,
     Expiring,
+    EarlyEof,
     MissingProof,
     MixedProof,
 }
@@ -1791,6 +1814,12 @@ fn exercise_group_startup(mode: GroupStartup) {
     };
     let advancing = if mode == GroupStartup::Expiring {
         &mut first
+    } else if mode == GroupStartup::EarlyEof {
+        let mut line = String::new();
+        second.read_line(&mut line).unwrap();
+        assert!(line.starts_with("@forward:"), "{line}");
+        second.get_mut().shutdown(Shutdown::Both).unwrap();
+        &mut first
     } else {
         if mode == GroupStartup::Late {
             thread::sleep(Duration::from_millis(5_100));
@@ -1831,6 +1860,15 @@ fn exercise_group_startup(mode: GroupStartup) {
     if mode != GroupStartup::Late {
         assert!(std::fs::read(&receipt_path).unwrap().is_empty());
     }
+    if mode == GroupStartup::EarlyEof {
+        let error = std::fs::read_to_string(&diagnostics).unwrap();
+        assert!(
+            error.contains("forward_open_aborted")
+                && error.contains("upgrade")
+                && error.contains("--map"),
+            "{error}"
+        );
+    }
     if matches!(mode, GroupStartup::MixedProof | GroupStartup::MissingProof) {
         let error = std::fs::read_to_string(&diagnostics).unwrap();
         assert!(
@@ -1841,7 +1879,7 @@ fn exercise_group_startup(mode: GroupStartup) {
             assert!(error.contains("mismatched"), "{error}");
         }
     }
-    assert_group_clean(home.path(), &[]);
+    assert_group_clean(home.path());
 }
 
 // ---------------------------------------------------------------------------

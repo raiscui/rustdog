@@ -381,6 +381,8 @@ rdog forward <TARGET> --map <LOCAL_PORT>=<REMOTE_HOST>:<PORT> [--map ...]
   `[forward].max_sessions`。`--allow-remote-host` 仍仅是意图声明，不放宽策略。
   所有成员的 `daemon_instance_id` 必须有效且相同；缺失或老 daemon 不认识请求字段时
   提示升级，混合实例时不要用负载均衡地址，应指向一个 daemon。不会降级为无证明的组。
+  若握手前连接已关闭 (`forward_open_aborted`)，先检查连接；旧 daemon 也可能直接断开。
+  不能升级时仍可用原单端口命令。
 - 所有会话就绪前不转发应用连接、不发布 `--list` 快照、不输出成功回执。协调器在
   发布时一起采样所有成员，`--list` / `--close` 只解析已原子发布的组记录。本地 socket
   已预绑定，TCP 握手可能先成功，但不会向远端拨号。就绪表示 daemon 接受所有映射，

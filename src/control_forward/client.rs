@@ -1018,10 +1018,16 @@ fn wait_for_ready(
             Ok(Some(line)) => line,
             // 读侧给了读超时 (TCP 250ms 轮询): 超时只是「这一轮到点」, 不是结论。
             Ok(None) => {
+                let message = if group.is_some() {
+                    "会话在 @forward-ready 之前被关闭; 检查连接, 若目标是旧版请升级 (upgrade the target daemon for --map)"
+                } else {
+                    "会话在 @forward-ready 之前被关闭"
+                };
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
-                    "{\"error_code\":\"forward_open_aborted\",\"error\":\"会话在 @forward-ready 之前被关闭\"}",
-                ))
+                    serde_json::json!({"error_code": "forward_open_aborted", "error": message})
+                        .to_string(),
+                ));
             }
             Err(err)
                 if matches!(

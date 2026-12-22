@@ -101,47 +101,55 @@ impl Writer {
     }
 
     pub(super) fn invalidate(self) -> Result<()> {
-        let refused_at = unix_ms();
-        let lock = self.update_lock();
-        let record = (|| -> Result<()> {
-            lock.as_ref().map_err(|err| err.to_string())?;
-            let refused_at = refused_at?;
-            if !refused_since(&self.dir, &self.reader_directory, refused_at)? {
-                stage(&self.dir, &refused_at)?
-                    .persist(refusal_path(&self.dir, &self.reader_directory))?;
-            }
-            Ok(())
-        })();
-        let retry_fallback = record.is_err() && self.touch_fallback_refusal().is_err();
-        let purged = self.purge_snapshots();
-        if retry_fallback {
-            if let Err(err) = self.touch_fallback_refusal() {
-                log::warn!("cannot write fallback iroh peers refusal marker: {err}");
-            }
+        self.invalidate_at(unix_ms()?)
+    }
+
+    fn invalidate_at(self, refused_at: u64) -> Result<()> {
+        let Ok(_lock) = self.update_lock() else {
+            return self.record_fallback(refused_at);
+        };
+        let record =
+            self.record_refusal(refusal_path(&self.dir, &self.reader_directory), refused_at);
+        let purged = self.purge_snapshots(refused_at);
+        record.or_else(|_| self.record_fallback(refused_at))?;
+        purged
+    }
+
+    fn record_fallback(&self, refused_at: u64) -> Result<()> {
+        let _guard = lock_file(
+            &self
+                .dir
+                .join(format!("{}.refusal-lock", self.reader_directory)),
+        )?;
+        self.record_refusal(
+            fallback_refusal_path(&self.dir, &self.reader_directory),
+            refused_at,
+        )
+    }
+
+    fn record_refusal(&self, path: PathBuf, refused_at: u64) -> Result<()> {
+        if !marker_refuses(&path, refused_at)? {
+            stage(&self.dir, &refused_at)?.persist(path)?;
         }
-        record.and(purged)
+        Ok(())
     }
 
-    fn touch_fallback_refusal(&self) -> io::Result<()> {
-        OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(fallback_refusal_path(&self.dir, &self.reader_directory))?
-            .write_all(b"1")
-    }
-
-    fn purge_snapshots(&self) -> Result<()> {
+    fn purge_snapshots(&self, refused_at: u64) -> Result<()> {
         let prefix = format!("{}-", self.reader_directory);
         let mut result = Ok(());
         for entry in fs::read_dir(&self.dir)? {
             let purged = entry.and_then(|entry| {
-                if entry
+                let path = entry.path();
+                let Some(scope) = path
                     .file_name()
-                    .to_str()
-                    .is_some_and(|name| name.starts_with(&prefix) && name.ends_with(".json"))
-                {
-                    remove_if_exists(entry.path())?;
+                    .and_then(|name| name.to_str())
+                    .and_then(|name| name.strip_suffix(".json"))
+                    .filter(|name| name.starts_with(&prefix))
+                else {
+                    return Ok(());
+                };
+                if !load_snapshot(&path, scope).is_ok_and(|s| s.observed_at_unix_ms > refused_at) {
+                    remove_if_exists(path)?;
                 }
                 Ok(())
             });
@@ -153,21 +161,27 @@ impl Writer {
     }
 
     fn update_lock(&self) -> Result<File> {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(self.dir.join(format!("{}.lock", self.reader_directory)))?;
-        let deadline = Instant::now() + LOCK_BUDGET;
-        loop {
-            match file.try_lock() {
-                Ok(()) => return Ok(file),
-                Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
-                    thread::sleep(LOCK_RETRY)
-                }
-                Err(err) => return Err(err.into()),
-            }
+        let path = self.dir.join(format!("{}.lock", self.reader_directory));
+        if path.is_dir() {
+            return lock_file(&path.with_extension("alternate-lock"));
+        }
+        lock_file(&path)
+    }
+}
+
+fn lock_file(path: &Path) -> Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?;
+    let deadline = Instant::now() + LOCK_BUDGET;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(TryLockError::WouldBlock) if Instant::now() < deadline => thread::sleep(LOCK_RETRY),
+            Err(err) => return Err(err.into()),
         }
     }
 }
@@ -326,19 +340,14 @@ fn fallback_refusal_path(dir: &Path, reader_directory: &str) -> PathBuf {
 }
 
 fn refused_since(dir: &Path, reader_directory: &str, observed_at: u64) -> Result<bool> {
-    match fs::metadata(fallback_refusal_path(dir, reader_directory)) {
-        Ok(meta) => {
-            if !meta.is_file() {
-                return Err("iroh_peers_cache_corrupt: invalid fallback refusal marker".into());
-            }
-            if meta.modified()?.duration_since(UNIX_EPOCH)?.as_millis() >= u128::from(observed_at) {
-                return Ok(true);
-            }
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-        Err(err) => return Err(read_error(err).into()),
-    }
-    let file = match File::open(refusal_path(dir, reader_directory)) {
+    Ok(
+        marker_refuses(&fallback_refusal_path(dir, reader_directory), observed_at)?
+            || marker_refuses(&refusal_path(dir, reader_directory), observed_at)?,
+    )
+}
+
+fn marker_refuses(path: &Path, observed_at: u64) -> Result<bool> {
+    let file = match File::open(path) {
         Ok(file) => file,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(err) => return Err(read_error(err).into()),
@@ -419,6 +428,44 @@ mod tests {
             !path.exists(),
             "a List started before refusal repopulated the cache"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn refusal_during_an_update_blocks_older_lists_without_unlocked_deletion() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let directory = SecretKey::from_bytes(&[2; 32]).public();
+        let dial = DirectoryDial {
+            addr: EndpointAddr::new(directory).with_ip_addr("127.0.0.1:1234".parse()?),
+            relay: None,
+        };
+        let id = reader_directory(SecretKey::from_bytes(&[1; 32]).public(), directory);
+        let store = |observed_at_unix_ms| Writer {
+            dir: dir.path().to_owned(),
+            reader_directory: id.clone(),
+            scope: scope(&id, &dial, false),
+            observed_at_unix_ms,
+        };
+        let fresh = unix_ms()?;
+        let cutoff = fresh - 1;
+        let old = cutoff - 1;
+        let scope = scope(&id, &dial, false)?;
+        let path = snapshot_path(dir.path(), &scope);
+        store(old).replace(&dial, false, &[])?;
+        let lock = store(old).update_lock()?;
+        store(old).invalidate_at(cutoff)?;
+        assert_eq!(load_snapshot(&path, &scope)?.observed_at_unix_ms, old);
+        drop(lock);
+        File::options()
+            .write(true)
+            .open(fallback_refusal_path(dir.path(), &id))?
+            .set_modified(UNIX_EPOCH)?;
+        assert!(refused_since(dir.path(), &id, old)?);
+        store(fresh).replace(&dial, false, &[])?;
+        store(old).invalidate_at(cutoff)?;
+        store(old).replace(&dial, false, &[])?;
+        assert!(!refused_since(dir.path(), &id, fresh)?);
+        assert_eq!(load_snapshot(&path, &scope)?.observed_at_unix_ms, fresh);
         Ok(())
     }
 

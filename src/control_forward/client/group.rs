@@ -95,6 +95,8 @@ impl ForwardGroup {
                 "missing or mismatched daemon_instance_id across group; pin the target to one daemon and upgrade any old target daemon",
             ));
         }
+        let path = group_snapshot_path(&self.id)?;
+        let rows = sample_rows(members.iter().map(|member| &member.snapshot));
         let check = || {
             if let Some(member) = members.iter().find(|member| !member.can_start()) {
                 return Err(io::Error::other(format!(
@@ -102,17 +104,16 @@ impl ForwardGroup {
                     member.ready.listen
                 )));
             }
+            if rows[0].is_stale(unix_now_ms()) {
+                return Err(io::Error::other("initial group snapshot is stale"));
+            }
             Ok(())
         };
         check()?;
-        let path = group_snapshot_path(&self.id)?;
-        let rows = sample_rows(members.iter().map(|member| &member.snapshot));
         let staged = stage_snapshot(&path, &rows)?;
         check()?;
-        if rows[0].is_stale(unix_now_ms()) {
-            return Err(io::Error::other("initial group snapshot is stale"));
-        }
-        fs::rename(staged, path)
+        fs::rename(staged, path)?;
+        check()
     }
 
     pub(crate) fn sample(&self) -> io::Result<()> {
@@ -205,7 +206,7 @@ pub(super) fn read_group_snapshot(path: &Path, now: u128) -> Option<Vec<ForwardS
         return None;
     }
     if first.is_stale(now) {
-        if !super::super::process_alive(first.pid) {
+        if !crate::transfer_cli::owner_pid_alive(first.pid) {
             let _ = fs::remove_file(path);
             let _ = fs::remove_file(path.with_extension("json.tmp"));
             let _ = fs::remove_file(path.with_extension("stop"));
