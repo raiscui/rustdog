@@ -108,6 +108,10 @@ exit: DeletePortMapping count=0, mapping left to expire
 | 打开开关，`path:"relay"` | 应答，`iroh_path=relay` |
 | 打开开关，`path:"auto"` + 黑洞掉 daemon 地址 | 先 `iroh_path=direct unavailable`，再 `iroh_path=relay` 应答 |
 
+**客户端不能发 UDP 时（RAI-1795）**：[锁定的 `iroh-relay` 1.4.1](../Cargo.lock) 的 [HTTPS relay 客户端](https://docs.rs/crate/iroh-relay/1.4.1/source/src/client.rs) 使用 WebSocket over TCP/TLS；QAD 的 UDP 不承载此 relay 数据。macOS 回归可运行 `python3 tests/manual/iroh_directory_relay_no_udp.py target/debug/rdog`。测试只在自有客户端子进程禁用出站 UDP，限制出站 TCP 到回环 fixture 的 HTTPS 端口。IPv4 和 IPv6 的对照探针均先在无沙箱时收到数据报，再验证沙箱内发送被拒且收端无包。
+
+同一 fixture 中，无沙箱的显式 `direct` 成功；禁用出站 UDP 后，`via_relay` 的 [`List`](../src/control_iroh/peers.rs) 仍返回已注册 daemon，显式 `direct` 在目录查询成功后拒绝回退，允许的 `auto` `@ping` 返回 pong 且客户端与 daemon 都报告实际走 relay。只有目录查找权限、未获 daemon 准入的身份仍收到 `iroh_target_denied`，没有 pong，也未进入 ping handler。该验收只证明本机回环 fixture 在客户端无法发 UDP 时的行为，不代表公网、NAT 或双端断 UDP 的表现。
+
 `data.online()` 的语义要读准：它只表示「relay map 里**至少一条** home 连接已建立」，当 endpoint 同时挂着 lane relay 与目录 relay 时，先通的可能是后者。**注册成功证明的是「目录这一跳可达」**；lane relay 是否承载这个 daemon 要另看该 relay 自己的连接状态 —— Registry 的 `Register` 只做形状校验（id、IP 候选、恰好 1 个等于配置值的 relay），不做任何可达性探测，而注册本身走的是目录 relay。
 
 注册契约的形状（[`Registry::request`](../src/control_iroh.rs) 的 `Register` 分支）。**registry 期望的那个 relay 默认是 rendezvous 自己广告的 relay**；当 daemon 的数据路径使用别的 relay（典型是两端都在 NAT 后、lane 走公共 relay）时，rendezvous 必须用 `registry_relay` 显式声明它 —— 否则合法配置会被 `iroh_registration_denied` 拒掉。这条只改「期望值是哪个」，校验本身不变：注册带的 relay 仍须**恰好等于**期望值。`registry_relay` 是**这个 rendezvous 的单一期望值** —— 在它这里注册的所有 daemon 必须共用同一条 lane relay；两个 daemon 各用一条不同的公共 relay 时，只有与期望值一致的那个能注册。该值启动时按目录 relay 同一套 URL 门禁校验，并在 ready 行以 `registry_relay=<url>` 露出；任何注册拒绝都会落 `expected_relay=… carried_relay=…`，让跨 profile 的配对错位可归因。
