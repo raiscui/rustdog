@@ -281,11 +281,15 @@ pub enum Command {
         #[clap(long, requires = "directory")]
         iroh_config: Option<PathBuf>,
 
+        /// Read the last authorized directory snapshot without connecting or probing.
+        #[clap(long, requires_all = ["directory", "iroh_config"], conflicts_with = "probe")]
+        cached: bool,
+
         /// Ping peers from --directory or explicit --entry-point routes and report RTT.
         #[clap(long, requires = "peers_probe_target")]
         probe: bool,
 
-        /// Print a JSON array instead of a text list.
+        /// Print JSON instead of a text list (a snapshot object with --cached).
         #[clap(long)]
         json: bool,
     },

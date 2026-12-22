@@ -134,7 +134,32 @@ with tempfile.TemporaryDirectory(prefix="iroh-cli-", dir=scratch) as dirname:
         assert result.returncode == 0, result
         return json.loads(result.stdout)
 
+    def cache_cli(*flags, key_path=allowed_key, via_relay=True,
+                  profile_directory=None, url=None, as_json=True, run_env=env):
+        if profile_directory is None:
+            profile_directory = directory_via_relay if via_relay else directory_config
+        if url is None:
+            url = relay["url"] if via_relay else f"iroh://{addr(directory)}"
+        client = config("peers-cache", key_file=key_path, directory=profile_directory,
+                        relay=relay, path="direct")
+        return run(["peers", "--directory", url, "--iroh-config", client, *flags,
+                    *(["--json"] if as_json else [])],
+                   cwd=home, env=run_env, capture_output=True, text=True, timeout=4)
+
+    def cache_error(result, reason):
+        assert result.returncode != 0 and reason in result.stderr and not result.stdout, result
+
+    def cached_listing(**kwargs):
+        result = cache_cli("--cached", **kwargs)
+        cached = listing(result)
+        assert cached["source"] == "directory_cached" and cached["observed_at_unix_ms"] > 0, cached
+        assert "iroh_directory_path" not in result.stderr, result
+        return cached
+
+    cache_dir = home / ".rdog" / "iroh-peers"
     try:
+        cache_error(run(["peers", "--cached"], cwd=home, env=env,
+                        capture_output=True, text=True, timeout=4), "--iroh-config")
         start("rendezvous", ["rendezvous", "-c", rendezvous],
               f"iroh rendezvous ready relay_https={addr(https)} advertised={addr(https)} qad={addr(qad)}")
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
@@ -146,9 +171,19 @@ with tempfile.TemporaryDirectory(prefix="iroh-cli-", dir=scratch) as dirname:
                 raise AssertionError("rendezvous did not bind its QAD UDP port")
         print("rendezvous: embedded HTTPS relay ready; QAD UDP bind confirmed")
         assert listing(peers()) == []
+        empty = cached_listing()
+        assert empty["peers"] == [], empty
+        (relay_snapshot,) = cache_dir.glob("*.json")
+        assert relay_snapshot.stat().st_mode & 0o077 == 0
+        assert cache_dir.stat().st_mode & 0o077 == 0
+        cache_error(cache_cli("--cached", "--probe"), "--probe")
+        blocked_home = home / "non-directory-home"
+        blocked_home.touch()
+        assert listing(cache_cli(via_relay=False, run_env=dict(env, HOME=str(blocked_home)))) == []
         denied = peers(key_path=daemon_key)
         assert denied.returncode != 0 and "iroh_lookup_denied" in denied.stderr, denied
         assert not denied.stdout, denied
+        cache_error(cache_cli("--cached", key_path=daemon_key), "iroh_peers_cache_missing")
         print("peers: empty array and registration owner denied without reader membership")
         daemon_log = start("daemon", ["daemon", "--transport", "iroh", "-c", daemon],
                            "iroh daemon registered")
@@ -159,6 +194,7 @@ with tempfile.TemporaryDirectory(prefix="iroh-cli-", dir=scratch) as dirname:
         assert "iroh_directory_path=relay" in relayed.stderr, relayed
         assert [entry["name"] for entry in entries] == [target, second_target], entries
         assert [entry["name"] for entry in listing(peers(via_relay=False))] == [target, second_target]
+        (direct_snapshot,) = set(cache_dir.glob("*.json")) - {relay_snapshot}
         for entry, endpoint in zip(entries, [daemon_id, second_id]):
             assert entry["endpoint_id"] == endpoint and entry["relay"].rstrip("/") == relay["url"], entry
             assert entry["candidates"] and entry["lease_remaining_ms"] > 0, entry
@@ -174,6 +210,7 @@ with tempfile.TemporaryDirectory(prefix="iroh-cli-", dir=scratch) as dirname:
                 assert observation["path"] == path and observation["rtt_ms"] > 0, entry
                 assert log.read_text().count(f"iroh ping dispatch path={path} id=1") == 1, entry
                 print(f"peers: {entry['name']} {path} rtt_ms={observation['rtt_ms']:.3f}")
+        assert all("probe" not in row for row in cached_listing()["peers"])
         for path in ("direct", "relay"):
             ping(path, allowed_key, True)
             ping(path, denied_key, False)
@@ -200,12 +237,96 @@ with tempfile.TemporaryDirectory(prefix="iroh-cli-", dir=scratch) as dirname:
         ping("direct", allowed_key, True)
         assert all(child.poll() is None for child in processes)
         print("renegotiated direct session reached the original running daemon")
+        live = listing(peers())
+        assert [entry["name"] for entry in live] == [target, second_target], live
+        assert listing(peers(via_relay=False))
+        cert_copy = home / "same-root.pem"
+        cert_copy.write_bytes(cert.read_bytes())
+        other_cert = home / "other-root.pem"
+        subprocess.run(["openssl", "req", "-x509", "-key", key, "-subj", "/CN=other",
+                        "-days", "1", "-out", other_cert], env=env,
+                       capture_output=True, check=True, timeout=5)
+        for child in processes[1:]:
+            child.terminate()
         processes[0].terminate()
         processes[0].wait(timeout=5)
+        for child in processes[1:]:
+            child.wait(timeout=5)
+        cached = cached_listing(url=relay["url"] + "/")
+        assert [entry["name"] for entry in cached["peers"]] == [target, second_target], cached
+        for row, current in zip(cached["peers"], live):
+            assert 0 < row["lease_remaining_ms"] < current["lease_remaining_ms"], (row, current)
+            assert row["endpoint_id"] == current["endpoint_id"] and "probe" not in row, row
+        table = cache_cli("--cached", as_json=False)
+        assert table.returncode == 0 and "directory_cached" in table.stdout, table
+        assert str(cached["observed_at_unix_ms"]) in table.stdout and target in table.stdout, table
+        cache_error(cache_cli("--cached", profile_directory=dict(directory_via_relay, id=second_id)),
+                    "iroh_peers_cache_missing")
+        copied_root = dict(directory_via_relay, relay=dict(directory_relay, root_cert=str(cert_copy)))
+        same_trust = cached_listing(profile_directory=copied_root)
+        assert same_trust["observed_at_unix_ms"] == cached["observed_at_unix_ms"], same_trust
+        changed_root = dict(directory_via_relay, relay=dict(directory_relay, root_cert=str(other_cert)))
+        cache_error(cache_cli("--cached", profile_directory=changed_root), "iroh_peers_cache_missing")
+        assert cached_listing(via_relay=False)["peers"]
+        cache_error(cache_cli("--cached", key_path=allowed_key, via_relay=False,
+                              profile_directory=dict(directory_config, addr=addr(qad)),
+                              url=f"iroh://{addr(qad)}"), "iroh_peers_cache_missing")
+        saved_snapshot = relay_snapshot.read_text()
+        snapshot = json.loads(saved_snapshot)
+        snapshot["entries"][0]["lease_remaining_ms"] = 1
+        relay_snapshot.write_text(json.dumps(snapshot))
+        assert [row["name"] for row in cached_listing()["peers"]] == [second_target]
+        snapshot["entries"][1]["lease_remaining_ms"] = 1
+        relay_snapshot.write_text(json.dumps(snapshot))
+        cache_error(cache_cli("--cached"), "iroh_peers_cache_expired")
+        snapshot["observed_at_unix_ms"] = time.time_ns() // 1_000_000 + 60_000
+        relay_snapshot.write_text(json.dumps(snapshot))
+        cache_error(cache_cli("--cached"), "iroh_peers_cache_future")
+        relay_snapshot.write_text("{")
+        cache_error(cache_cli("--cached"), "iroh_peers_cache_corrupt")
+        relay_snapshot.write_text(saved_snapshot)
+        assert cached_listing()["observed_at_unix_ms"] == cached["observed_at_unix_ms"]
+        assert relay_snapshot.read_text() == saved_snapshot
+        print("peers: cached without directory, entries age out, invalid snapshots fail nonzero")
         unavailable = peers()
         assert unavailable.returncode != 0 and relay["url"] in unavailable.stderr, unavailable
         assert not unavailable.stdout, unavailable
         print("peers: stopped directory returned nonzero with its URL")
+        start("rendezvous-empty", ["rendezvous", "-c", rendezvous],
+              f"iroh rendezvous ready relay_https={addr(https)} advertised={addr(https)} qad={addr(qad)}")
+        assert listing(peers()) == []
+        assert listing(peers(via_relay=False)) == []
+        replacement = cached_listing()
+        assert replacement["peers"] == [] and replacement["observed_at_unix_ms"] > cached["observed_at_unix_ms"]
+        direct_payload = direct_snapshot.read_text()
+        processes[-1].terminate()
+        processes[-1].wait(timeout=5)
+        rendezvous_profile = json.loads(Path(rendezvous).read_text())
+        rendezvous_profile["lookups"] = [denied_id]
+        revoked = config("rendezvous-revoked", **rendezvous_profile)
+        start("rendezvous-revoked", ["rendezvous", "-c", revoked],
+              f"iroh rendezvous ready relay_https={addr(https)} advertised={addr(https)} qad={addr(qad)}")
+        assert cached_listing(via_relay=False)["peers"] == []
+        cache_error(peers(via_relay=False), "iroh_lookup_denied")
+        cache_error(cache_cli("--cached", via_relay=False), "iroh_peers_cache_missing")
+        cache_error(cache_cli("--cached"), "iroh_peers_cache_missing")
+        result = run(["control", "--transport", "iroh", "--iroh-config", client, target, "@ping#42"],
+                     cwd=home, env=env, capture_output=True, text=True, timeout=15)
+        cache_error(result, "iroh_lookup_denied")
+        vacant_before = set(cache_dir.glob("*.json"))
+        assert listing(peers(key_path=denied_key, via_relay=False)) == []
+        vacant = cached_listing(key_path=denied_key, via_relay=False)
+        assert vacant["peers"] == [], vacant
+        (vacant_snapshot,) = set(cache_dir.glob("*.json")) - vacant_before
+        vacant_payload = json.loads(vacant_snapshot.read_text())
+        vacant_snapshot.write_text(direct_payload)
+        cache_error(cache_cli("--cached", key_path=denied_key, via_relay=False),
+                    "iroh_peers_cache_corrupt")
+        vacant_payload["observed_at_unix_ms"] -= 60_000
+        vacant_snapshot.write_text(json.dumps(vacant_payload))
+        cache_error(cache_cli("--cached", key_path=denied_key, via_relay=False),
+                    "iroh_peers_cache_expired")
+        print("peers: explicit refusal invalidates former reader snapshot; empty snapshot expires")
     finally:
         for child in reversed(processes):
             if child.poll() is None:
