@@ -91,6 +91,9 @@ sequenceDiagram
 - `allow_non_loopback_dial`: 客户端的**意图声明** (`--allow-remote-host`)。它不再能单独
   放行任何东西: 非 loopback 目标能不能拨, 只由 daemon 的 `[forward].dial_policy` 决定
   (见「准入策略」)。保留这个字段是为了让拒绝原因码分得开。
+- `require_daemon_instance: true`: 组客户端请求在 `@forward-ready` 中附带 `daemon_instance_id`。
+  它是 daemon 进程内生成的、不跨重启复用的 UUID，用于比较组成员是否由同一进程接纳，
+  不是主机身份、认证凭据或新的权限。普通单条转发不发送该请求字段，其回执也不包含 UUID。
 
 `listen` 缺省为 `127.0.0.1:<remote port>`; `remote` 缺省 host 为 `127.0.0.1`。
 
@@ -329,6 +332,8 @@ max_ttl_ms = 86400000
 ```
 ~/.rdog/forward/<forward_id>.json   # 属主每 500ms 重写的状态快照
 ~/.rdog/forward/<forward_id>.stop   # --close 写入的结束标记
+~/.rdog/forward/<group_id>.group    # 协调器原子发布、刷新整组快照
+~/.rdog/forward/<group_id>.stop     # 组 ID 或任一成员 ID 都写此标记
 ```
 
 快照字段: `id`、`pid`、`target`、`listen`、`remote`、`status`、`exposed`、`dial_policy`、`bytes_up`、
@@ -374,7 +379,10 @@ rdog forward <TARGET> --map <LOCAL_PORT>=<REMOTE_HOST>:<PORT> [--map ...]
 - 同一个前台客户端进程管理整组。先验证所有映射并绑定本地端口，再为每个映射独立走
   现有控制链路的认证、`@forward` 准入和信用窗口协商；每条照常计入 daemon 的
   `[forward].max_sessions`。`--allow-remote-host` 仍仅是意图声明，不放宽策略。
-- 所有会话就绪前不转发应用连接、不发布 `--list` 快照、不输出成功回执。本地 socket
+  所有成员的 `daemon_instance_id` 必须有效且相同；缺失或老 daemon 不认识请求字段时
+  提示升级，混合实例时不要用负载均衡地址，应指向一个 daemon。不会降级为无证明的组。
+- 所有会话就绪前不转发应用连接、不发布 `--list` 快照、不输出成功回执。协调器在
+  发布时一起采样所有成员，`--list` / `--close` 只解析已原子发布的组记录。本地 socket
   已预绑定，TCP 握手可能先成功，但不会向远端拨号。就绪表示 daemon 接受所有映射，
   **不**保证服务已监听：仍在每条应用连接到来时才拨远端。
 - `--json` 就绪只输出一条 `{ "ok": true, "group_id": "...", "target": "...", "forwards": [...] }`。
@@ -383,8 +391,9 @@ rdog forward <TARGET> --map <LOCAL_PORT>=<REMOTE_HOST>:<PORT> [--map ...]
   (文本的 `GROUP` 列)，保留每个映射自己的流量和连接统计。
 - 重复、无效映射、本地 bind 失败或任一成员被拒使整组非零退出，错误写 stderr，不报就绪。
   运行后 Ctrl-C (Unix)、任一成员 TTL 到期、或用组 ID / 任一成员 ID 执行 `--close`
-  都正常结束整组；任一控制会话丢失或异常结束使整组非零退出。关闭会收回所有本地
-  监听、成员快照及结束标记，不影响其它命令启动的转发。Windows 未验证优雅 Ctrl-C。
+  都正常结束整组；任一控制会话丢失或异常结束使整组非零退出。任一关闭请求直接通知
+  协调器，不依赖个别会话线程。关闭会收回所有本地监听、组快照及结束标记，不影响
+  其它命令启动的转发。Windows 未验证优雅 Ctrl-C。
 
 ## 能力协商
 
@@ -430,7 +439,7 @@ e2e 走真实二进制 + 真实 socket。既有用例在 `tests/control_forward.
 | 9 | 本地端口占用 | 客户端在拨号前报 `local_port_in_use`, 不建立会话 |
 | 10 | `--list` / `--close` | 不等长的请求和响应在列表中分别对上字节数; close 后进程退出、监听关闭、文件清理 |
 | 10a | Zenoh HTTP 往返后分别测 `--close`、TTL、daemon 断开 | 客户端自行退出、监听关闭；关闭或到期不影响同 daemon 上的另一条转发 |
-| 11 | `--map` 组: 两个独立 HTTP 服务、等待所有成员就绪、启动失败回滚、运行时关闭 | 两条不同正文、单条聚合回执，部分就绪不可见；策略拒绝或端口占用无监听/快照残留；任一成员断链时整组退出 |
+| 11 | `--map` 组: 两个独立 HTTP 服务、等待所有成员就绪、启动失败回滚、运行时关闭 | 两条不同正文、单条聚合回执，部分就绪不可见，延迟就绪后一并采样；实例证明缺失或不同、策略拒绝或端口占用均不报就绪；任一成员断链时整组退出 |
 
 ## 未覆盖面 (写进 PR 描述)
 

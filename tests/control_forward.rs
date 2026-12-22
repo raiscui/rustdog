@@ -15,7 +15,7 @@ use std::{
         Arc, Condvar, Mutex, OnceLock,
     },
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 #[path = "support/child_guard.rs"]
@@ -1416,6 +1416,32 @@ fn group_list(home: &std::path::Path) -> Vec<serde_json::Value> {
         .to_owned()
 }
 
+#[test]
+fn forward_group_should_hide_an_uncommitted_member_from_list_and_close() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join(".rdog/forward");
+    std::fs::create_dir_all(&dir).unwrap();
+    let member = uuid::Uuid::new_v4().to_string();
+    let group = uuid::Uuid::new_v4().to_string();
+    std::fs::write(
+        dir.join(format!("{member}.json")),
+        serde_json::json!({
+            "id": member, "group_id": group, "pid": std::process::id(),
+            "sampled_at_unix_ms": unix_ms(),
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert!(group_list(home.path()).is_empty());
+    for id in [&member, &group] {
+        let output = group_command(home.path(), &["--close", id, "--json"])
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{output:?}");
+        assert!(!dir.join(format!("{id}.stop")).exists());
+    }
+}
+
 fn assert_group_clean(home: &std::path::Path, ports: &[u16]) {
     for &port in ports {
         assert!(!is_listening(port), "local port {port} still listening");
@@ -1425,6 +1451,18 @@ fn assert_group_clean(home: &std::path::Path, ports: &[u16]) {
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "{dir:?}");
     }
     assert!(group_list(home).is_empty());
+}
+
+fn group_ports() -> [u16; 2] {
+    let reserved = [(); 2].map(|()| TcpListener::bind("127.0.0.1:0").unwrap());
+    reserved.map(|socket| socket.local_addr().unwrap().port())
+}
+
+fn unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
 }
 
 #[test]
@@ -1445,36 +1483,54 @@ fn forward_group_should_route_two_services_and_stop_together() {
         "control-lost",
     ] {
         let home = tempfile::tempdir().unwrap();
-        let ports = [allocate_quiet_listen_port(), allocate_quiet_listen_port()];
-        let first_map = format!("{}=127.0.0.1:{}", ports[0], first.port);
-        let second_map = format!("{}={}", ports[1], second.port);
-        let mut child = group_command(
-            home.path(),
-            &[
-                &target,
-                "--map",
-                &first_map,
-                "--map",
-                &second_map,
-                "--ttl",
-                "10s",
-                "--json",
-            ],
-        )
-        .stdout(Stdio::piped())
-        .spawn()
-        .map(ChildGuard::new)
-        .unwrap();
-        let stdout = child.stdout.take().unwrap();
-        let (line_tx, line_rx) = std::sync::mpsc::channel();
-        let reader = thread::spawn(move || {
-            for line in BufReader::new(stdout).lines() {
-                if line_tx.send(line.unwrap()).is_err() {
-                    break;
+        let diagnostics = home.path().join("stderr");
+        let (ports, mut child, reader, line_rx, receipt) = (0..5)
+            .find_map(|_| {
+                let ports = group_ports();
+                let first_map = format!("{}=127.0.0.1:{}", ports[0], first.port);
+                let second_map = format!("{}={}", ports[1], second.port);
+                let mut child = group_command(
+                    home.path(),
+                    &[
+                        &target,
+                        "--map",
+                        &first_map,
+                        "--map",
+                        &second_map,
+                        "--ttl",
+                        "10s",
+                        "--json",
+                    ],
+                )
+                .stdout(Stdio::piped())
+                .stderr(std::fs::File::create(&diagnostics).unwrap())
+                .spawn()
+                .map(ChildGuard::new)
+                .unwrap();
+                let stdout = child.stdout.take().unwrap();
+                let (line_tx, line_rx) = std::sync::mpsc::channel();
+                let reader = thread::spawn(move || {
+                    for line in BufReader::new(stdout).lines() {
+                        if line_tx.send(line.unwrap()).is_err() {
+                            break;
+                        }
+                    }
+                });
+                match line_rx.recv_timeout(STARTUP_BUDGET) {
+                    Ok(receipt) => Some((ports, child, reader, line_rx, receipt)),
+                    Err(err) => {
+                        let error = std::fs::read_to_string(&diagnostics).unwrap();
+                        assert!(
+                            err == std::sync::mpsc::RecvTimeoutError::Disconnected
+                                && error.contains("local_port_in_use"),
+                            "group receipt: {err}: {error}"
+                        );
+                        reader.join().unwrap();
+                        None
+                    }
                 }
-            }
-        });
-        let receipt = line_rx.recv_timeout(STARTUP_BUDGET).expect("group receipt");
+            })
+            .expect("start group with unoccupied ports");
         let receipt: serde_json::Value = serde_json::from_str(&receipt).unwrap();
         assert_eq!(receipt["ok"], true, "{receipt}");
         let group_id = receipt["group_id"].as_str().expect("group id");
@@ -1590,64 +1646,116 @@ fn forward_group_should_reject_all_if_any_mapping_fails() {
 #[test]
 fn forward_group_should_wait_for_every_member_and_stop_on_one_control_loss() {
     let _slot = process_slot();
-    exercise_group_startup(false);
+    exercise_group_startup(GroupStartup::Late);
 }
 
 #[test]
 fn forward_group_should_rollback_if_first_member_expires_during_startup() {
     let _slot = process_slot();
-    exercise_group_startup(true);
+    exercise_group_startup(GroupStartup::Expiring);
 }
 
-fn exercise_group_startup(expire_first: bool) {
+#[test]
+fn forward_group_should_reject_missing_daemon_instance_proof() {
+    let _slot = process_slot();
+    exercise_group_startup(GroupStartup::MissingProof);
+}
+
+#[test]
+fn forward_group_should_reject_mixed_daemon_instances() {
+    let _slot = process_slot();
+    exercise_group_startup(GroupStartup::MixedProof);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GroupStartup {
+    Late,
+    Expiring,
+    MissingProof,
+    MixedProof,
+}
+
+fn exercise_group_startup(mode: GroupStartup) {
     let home = tempfile::tempdir().unwrap();
     let daemon = TcpListener::bind("127.0.0.1:0").unwrap();
     daemon.set_nonblocking(true).unwrap();
     let target = daemon.local_addr().unwrap().to_string();
-    let ports = [allocate_quiet_listen_port(), allocate_quiet_listen_port()];
     let receipt_path = home.path().join("receipt");
-    let mut child = group_command(
-        home.path(),
-        &[
-            &target,
-            "--map",
-            &format!("{}=9222", ports[0]),
-            "--map",
-            &format!("{}=3000", ports[1]),
-            "--json",
-        ],
-    )
-    .stdout(std::fs::File::create(&receipt_path).unwrap())
-    .spawn()
-    .map(ChildGuard::new)
-    .unwrap();
-    let accept = || {
-        let mut socket = None;
-        assert!(wait_until(STARTUP_BUDGET, || {
-            socket = daemon.accept().ok().map(|(socket, _)| socket);
-            socket.is_some()
-        }));
-        let socket = socket.unwrap();
+    let diagnostics = home.path().join("stderr");
+    let (mut child, first) = (0..5)
+        .find_map(|_| {
+            let ports = group_ports();
+            let mut child = group_command(
+                home.path(),
+                &[
+                    &target,
+                    "--map",
+                    &format!("{}=9222", ports[0]),
+                    "--map",
+                    &format!("{}=3000", ports[1]),
+                    "--json",
+                ],
+            )
+            .stdout(std::fs::File::create(&receipt_path).unwrap())
+            .stderr(std::fs::File::create(&diagnostics).unwrap())
+            .spawn()
+            .map(ChildGuard::new)
+            .unwrap();
+            let mut socket = None;
+            assert!(wait_until(STARTUP_BUDGET, || {
+                socket = daemon.accept().ok().map(|(socket, _)| socket);
+                socket.is_some() || child.try_wait().unwrap().is_some()
+            }));
+            if let Some(socket) = socket {
+                return Some((child, socket));
+            }
+            let error = std::fs::read_to_string(&diagnostics).unwrap();
+            assert!(error.contains("local_port_in_use"), "{error}");
+            None
+        })
+        .expect("start group with unoccupied ports");
+    let read_socket = |socket: TcpStream| {
         socket.set_nonblocking(false).unwrap();
         socket
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
         BufReader::new(socket)
     };
-    let mut first = accept();
-    let mut second = accept();
+    let mut first = read_socket(first);
+    let mut second = None;
+    assert!(wait_until(STARTUP_BUDGET, || {
+        second = daemon.accept().ok().map(|(socket, _)| socket);
+        second.is_some()
+    }));
+    let mut second = read_socket(second.unwrap());
+    let instance = uuid::Uuid::new_v4().to_string();
+    let other_instance = uuid::Uuid::new_v4().to_string();
     let allow = |socket: &mut BufReader<TcpStream>, id: &str, ttl_ms: u64| {
         let mut line = String::new();
         socket.read_line(&mut line).unwrap();
         let request: serde_json::Value =
             serde_json::from_str(line.strip_prefix("@forward:").unwrap()).unwrap();
-        let ready = serde_json::json!({
+        assert_eq!(request["require_daemon_instance"], true, "{request}");
+        let mut ready = serde_json::json!({
             "forward_id": id, "listen": request["listen"], "remote": request["remote"],
             "ttl_ms": ttl_ms, "dial_policy": "loopback_only", "exposed": false,
             "expires_at": "2026-12-22T00:00:00Z",
         });
+        let missing = mode == GroupStartup::MissingProof && id == "second";
+        if !missing {
+            let proof = if mode == GroupStartup::MixedProof && id == "second" {
+                &other_instance
+            } else {
+                &instance
+            };
+            ready["daemon_instance_id"] = serde_json::json!(proof);
+        }
         writeln!(socket.get_mut(), "@forward-ready {ready}").unwrap();
         line.clear();
+        if missing {
+            assert_eq!(socket.read_line(&mut line).unwrap(), 0, "{line}");
+            return request;
+        }
         socket.read_line(&mut line).unwrap();
         assert!(line.starts_with("@forward-credit "), "{line}");
         writeln!(
@@ -1658,39 +1766,82 @@ fn exercise_group_startup(expire_first: bool) {
         line.clear();
         socket.read_line(&mut line).unwrap();
         assert_eq!(line.trim_end(), r#"@forward-credit {"ready":true}"#);
+        request
     };
 
-    allow(
+    let first_request = allow(
         &mut first,
         "first",
-        if expire_first { 500 } else { 1_800_000 },
+        if mode == GroupStartup::Expiring {
+            500
+        } else {
+            1_800_000
+        },
     );
     assert!(group_list(home.path()).is_empty());
     assert!(std::fs::read(&receipt_path).unwrap().is_empty());
-    let advancing = if expire_first {
+    let _application = if mode == GroupStartup::MixedProof {
+        let mut connection = TcpStream::connect(first_request["listen"].as_str().unwrap()).unwrap();
+        connection
+            .write_all(b"must not reach either daemon")
+            .unwrap();
+        Some(connection)
+    } else {
+        None
+    };
+    let advancing = if mode == GroupStartup::Expiring {
         &mut first
     } else {
+        if mode == GroupStartup::Late {
+            thread::sleep(Duration::from_millis(5_100));
+        }
+        let released = unix_ms();
         allow(&mut second, "second", 1_800_000);
-        assert!(wait_until(STARTUP_BUDGET, || {
-            std::fs::metadata(&receipt_path).unwrap().len() > 0
-        }));
-        assert_eq!(group_list(home.path()).len(), 2);
-        first.get_mut().shutdown(Shutdown::Both).unwrap();
-        &mut second
+        if mode == GroupStartup::Late {
+            assert!(wait_until(STARTUP_BUDGET, || {
+                std::fs::metadata(&receipt_path).unwrap().len() > 0
+            }));
+            let rows = group_list(home.path());
+            assert_eq!(rows.len(), 2);
+            let sample = rows[0]["sampled_at_unix_ms"].as_u64().unwrap();
+            assert!(sample >= released, "{rows:?}");
+            assert_eq!(rows[1]["sampled_at_unix_ms"], sample);
+            first.get_mut().shutdown(Shutdown::Both).unwrap();
+        }
+        if matches!(mode, GroupStartup::MixedProof | GroupStartup::MissingProof) {
+            &mut first
+        } else {
+            &mut second
+        }
     };
     let mut close = String::new();
     advancing.read_line(&mut close).unwrap();
     assert!(close.starts_with("@forward-close:"), "{close}");
+    if mode == GroupStartup::MixedProof {
+        close.clear();
+        second.read_line(&mut close).unwrap();
+        assert!(close.starts_with("@forward-close:"), "{close}");
+    }
     let mut status = None;
     assert!(wait_until(Duration::from_secs(5), || {
         status = child.try_wait().unwrap();
         status.is_some()
     }));
     assert!(!status.unwrap().success());
-    if expire_first {
+    if mode != GroupStartup::Late {
         assert!(std::fs::read(&receipt_path).unwrap().is_empty());
     }
-    assert_group_clean(home.path(), &ports);
+    if matches!(mode, GroupStartup::MixedProof | GroupStartup::MissingProof) {
+        let error = std::fs::read_to_string(&diagnostics).unwrap();
+        assert!(
+            error.contains("upgrade") && error.contains("daemon_instance_id"),
+            "{error}"
+        );
+        if mode == GroupStartup::MixedProof {
+            assert!(error.contains("mismatched"), "{error}");
+        }
+    }
+    assert_group_clean(home.path(), &[]);
 }
 
 // ---------------------------------------------------------------------------

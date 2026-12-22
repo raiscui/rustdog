@@ -4,6 +4,7 @@
 //! 是进程语义而不是清理约定: 进程没了, socket 就没了。
 
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
+use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     fs, io,
@@ -34,6 +35,8 @@ use super::{
 
 mod group;
 pub(crate) use group::{ForwardGroup, GroupMember};
+
+pub(crate) const SNAPSHOT_INTERVAL: Duration = Duration::from_millis(500);
 
 /// 一次 forward 客户端运行的输入。
 pub(crate) struct ForwardClientOptions {
@@ -136,6 +139,7 @@ pub(crate) fn run_forward_client(
         listen: Some(bound.to_string()),
         ttl_ms: Some(options.ttl.as_millis() as u64),
         allow_non_loopback_dial: options.allow_non_loopback_dial,
+        require_daemon_instance: group.is_some(),
     };
     let open_line = render_forward_open_line(&request);
 
@@ -160,9 +164,6 @@ pub(crate) fn run_forward_client(
 
     let forward_id = ready.forward_id.clone();
     let created_at = super::now_rfc3339();
-
-    let state_path = state_file_path(&forward_id);
-    let dial_policy = ready.dial_policy.clone();
 
     let stop_flag = Arc::new(AtomicBool::new(false));
     let control_lost = Arc::new(AtomicBool::new(false));
@@ -247,42 +248,52 @@ pub(crate) fn run_forward_client(
     } else {
         Instant::now() + options.ttl
     };
-    let stop_path = stop_marker_path(&forward_id);
-    let group_id = group.as_ref().map(|(group, _)| group.id.as_str());
-    if group_id.is_some() {
+    if group.is_some() {
         ready.listen = bound.to_string();
     }
-    let initial_snapshot = snapshot_of(&SnapshotInput {
-        forward_id: &forward_id,
-        group_id,
-        options: &options,
-        bound,
-        exposed,
-        dial_policy: &dial_policy,
-        created_at: &created_at,
-        bytes_up: 0,
-        bytes_down: 0,
-        streams_open: 0,
-        streams_total: 0,
-        rejected: 0,
-    });
-    match &group {
-        Some((group, index)) => group.ready(
-            *index,
-            group::PendingMember {
-                deadline,
-                ready,
-                snapshot: initial_snapshot,
-                control_lost: Arc::clone(&control_lost),
-                remote_closed: Arc::clone(&remote_closed),
-            },
-        ),
-        None => {
-            print_receipt(&ready, &options, bound, exposed);
-            let _ = write_snapshot(&state_path, &initial_snapshot);
+    let snapshot = SnapshotSource {
+        counters: Arc::clone(&counters),
+        row: ForwardSnapshot {
+            id: forward_id.clone(),
+            group_id: group.as_ref().map(|(group, _)| group.id.clone()),
+            pid: std::process::id(),
+            target: options.target_label.clone(),
+            listen: bound.to_string(),
+            remote: options.remote.display(),
+            status: "listening".to_owned(),
+            exposed,
+            dial_policy: ready.dial_policy.clone(),
+            bytes_up: 0,
+            bytes_down: 0,
+            streams_open: 0,
+            streams_total: 0,
+            rejected: 0,
+            created_at,
+            sampled_at_unix_ms: 0,
+        },
+    };
+    let single_snapshot = match &group {
+        Some((group, index)) => {
+            group.ready(
+                *index,
+                group::PendingMember {
+                    deadline,
+                    ready,
+                    snapshot,
+                    control_lost: Arc::clone(&control_lost),
+                    remote_closed: Arc::clone(&remote_closed),
+                },
+            );
+            None
         }
-    }
-    let mut next_sample = Instant::now() + Duration::from_millis(500);
+        None => {
+            let path = state_file_path(&forward_id);
+            print_receipt(&ready, &options, bound, exposed);
+            let _ = write_snapshot(&path, &snapshot.sample(unix_now_ms()));
+            Some((path, stop_marker_path(&forward_id), snapshot))
+        }
+    };
+    let mut next_sample = Instant::now() + SNAPSHOT_INTERVAL;
     let end: ForwardRunEnd;
 
     loop {
@@ -297,7 +308,9 @@ pub(crate) fn run_forward_client(
         if stop_flag.load(Ordering::SeqCst)
             || interrupt.load(Ordering::SeqCst)
             || group.as_ref().is_some_and(|(group, _)| group.is_stopping())
-            || stop_path.exists()
+            || single_snapshot
+                .as_ref()
+                .is_some_and(|(_, stop, _)| stop.exists())
         {
             end = ForwardRunEnd::Requested {
                 reason: "client_close",
@@ -336,25 +349,11 @@ pub(crate) fn run_forward_client(
             }
         }
 
-        if Instant::now() >= next_sample {
-            next_sample = Instant::now() + Duration::from_millis(500);
-            let _ = write_snapshot(
-                &state_path,
-                &snapshot_of(&SnapshotInput {
-                    forward_id: &forward_id,
-                    group_id,
-                    options: &options,
-                    bound,
-                    exposed,
-                    dial_policy: &dial_policy,
-                    created_at: &created_at,
-                    bytes_up: counters.bytes_up.load(Ordering::SeqCst),
-                    bytes_down: counters.bytes_down.load(Ordering::SeqCst),
-                    streams_open: counters.streams_open.load(Ordering::SeqCst),
-                    streams_total: counters.streams_total.load(Ordering::SeqCst),
-                    rejected: counters.rejected.load(Ordering::SeqCst),
-                }),
-            );
+        if let Some((path, _, snapshot)) = &single_snapshot {
+            if Instant::now() >= next_sample {
+                next_sample = Instant::now() + SNAPSHOT_INTERVAL;
+                let _ = write_snapshot(path, &snapshot.sample(unix_now_ms()));
+            }
         }
     }
 
@@ -376,7 +375,9 @@ pub(crate) fn run_forward_client(
     stop_flag.store(true, Ordering::SeqCst);
     drop(listener);
     shutdown_all_streams(&streams);
-    remove_member_snapshot(&forward_id);
+    if group.is_none() {
+        remove_member_snapshot(&forward_id);
+    }
 
     let close_line = format!("@forward-close:{{\"forward_id\":\"{forward_id}\"}}");
     let close_writer = Arc::clone(&write);
@@ -443,7 +444,21 @@ fn open_forward_session(
     check_group_startup(group)?;
     (write)(open_line)?;
     match wait_for_ready(read, group)? {
-        ReadyOutcome::Ready(ready) => {
+        ReadyOutcome::Ready(mut ready) => {
+            if group.is_some() {
+                let Some(instance) = ready
+                    .daemon_instance_id
+                    .as_deref()
+                    .and_then(|value| uuid::Uuid::parse_str(value).ok())
+                    .filter(|id| !id.is_nil())
+                else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "missing or invalid daemon_instance_id in @forward-ready; upgrade the target daemon for --map",
+                    ));
+                };
+                ready.daemon_instance_id = Some(instance.to_string());
+            }
             let admitted_at = Instant::now();
             let offer = ForwardCreditFrame {
                 forward_id: ready.forward_id.clone(),
@@ -461,13 +476,20 @@ fn open_forward_session(
                 admitted_at,
             })
         }
-        ReadyOutcome::Rejected { code, message } => Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!(
-                "{{\"error_code\":\"{code}\",\"error\":\"{}\"}}",
-                json_escape(&message)
-            ),
-        )),
+        ReadyOutcome::Rejected { code, message } => {
+            let message = if group.is_some() && message.contains("require_daemon_instance") {
+                format!("{message}; upgrade the target daemon for --map")
+            } else {
+                message
+            };
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "{{\"error_code\":\"{code}\",\"error\":\"{}\"}}",
+                    json_escape(&message)
+                ),
+            ))
+        }
     }
 }
 
@@ -481,8 +503,13 @@ fn render_forward_open_line(request: &ForwardOpenRequest) -> String {
         .ttl_ms
         .map(|value| format!(",\"ttl_ms\":{value}"))
         .unwrap_or_default();
+    let require_instance = if request.require_daemon_instance {
+        ",\"require_daemon_instance\":true"
+    } else {
+        ""
+    };
     format!(
-        "@forward:{{\"remote\":\"{}\"{listen}{ttl},\"allow_non_loopback_dial\":{}}}",
+        "@forward:{{\"remote\":\"{}\"{listen}{ttl},\"allow_non_loopback_dial\":{}{require_instance}}}",
         json_escape(&request.remote),
         request.allow_non_loopback_dial
     )
@@ -1249,52 +1276,32 @@ fn stop_marker_path(forward_id: &str) -> PathBuf {
         .unwrap_or_else(|_| PathBuf::from(format!("{forward_id}.stop")))
 }
 
-pub(crate) fn remove_member_snapshot(forward_id: &str) {
+fn remove_member_snapshot(forward_id: &str) {
     let state_path = state_file_path(forward_id);
     let _ = fs::remove_file(&state_path);
     let _ = fs::remove_file(state_path.with_extension("json.tmp"));
     let _ = fs::remove_file(stop_marker_path(forward_id));
 }
 
-struct SnapshotInput<'a> {
-    forward_id: &'a str,
-    group_id: Option<&'a str>,
-    options: &'a ForwardClientOptions,
-    bound: SocketAddr,
-    exposed: bool,
-    /// daemon 回执里的放行依据 (`loopback_only` / `daemon_any` / `daemon_allow_hosts`),
-    /// `--list` 据此标出「这条转发的目标不在被控端 loopback 上」。
-    dial_policy: &'a str,
-    created_at: &'a str,
-    bytes_up: u64,
-    bytes_down: u64,
-    streams_open: u64,
-    streams_total: u64,
-    rejected: u64,
+#[derive(Clone)]
+struct SnapshotSource {
+    row: ForwardSnapshot,
+    counters: Arc<ForwardCounters>,
 }
 
-fn snapshot_of(input: &SnapshotInput<'_>) -> String {
-    let group = input
-        .group_id
-        .map(|id| format!(",\"group_id\":\"{id}\""))
-        .unwrap_or_default();
-    format!(
-        "{{\"id\":\"{}\"{group},\"pid\":{},\"target\":\"{}\",\"listen\":\"{}\",\"remote\":\"{}\",\"status\":\"listening\",\"exposed\":{},\"dial_policy\":\"{}\",\"bytes_up\":{},\"bytes_down\":{},\"streams_open\":{},\"streams_total\":{},\"rejected\":{},\"created_at\":\"{}\",\"sampled_at_unix_ms\":{}}}",
-        input.forward_id,
-        std::process::id(),
-        json_escape(&input.options.target_label),
-        json_escape(&input.bound.to_string()),
-        json_escape(&input.options.remote.display()),
-        input.exposed,
-        json_escape(input.dial_policy),
-        input.bytes_up,
-        input.bytes_down,
-        input.streams_open,
-        input.streams_total,
-        input.rejected,
-        input.created_at,
-        unix_now_ms()
-    )
+impl SnapshotSource {
+    fn sample(&self, now: u128) -> ForwardSnapshot {
+        let c = &self.counters;
+        ForwardSnapshot {
+            bytes_up: c.bytes_up.load(Ordering::SeqCst),
+            bytes_down: c.bytes_down.load(Ordering::SeqCst),
+            streams_open: c.streams_open.load(Ordering::SeqCst),
+            streams_total: c.streams_total.load(Ordering::SeqCst),
+            rejected: c.rejected.load(Ordering::SeqCst),
+            sampled_at_unix_ms: now,
+            ..self.row.clone()
+        }
+    }
 }
 
 fn unix_now_ms() -> u128 {
@@ -1304,20 +1311,25 @@ fn unix_now_ms() -> u128 {
         .unwrap_or_default()
 }
 
-pub(crate) fn write_snapshot(path: &Path, payload: &str) -> io::Result<()> {
+fn write_snapshot(path: &Path, payload: &impl Serialize) -> io::Result<()> {
+    fs::rename(stage_snapshot(path, payload)?, path)
+}
+
+fn stage_snapshot(path: &Path, payload: &impl Serialize) -> io::Result<PathBuf> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
     // 原子写: 读者可能正在读同一份文件, 半截 JSON 会被读成「损坏」。
     let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, payload)?;
-    fs::rename(&tmp, path)
+    fs::write(&tmp, serde_json::to_vec(payload)?)?;
+    Ok(tmp)
 }
 
 /// `rdog forward --list` 的一行。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ForwardSnapshot {
     pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub group_id: Option<String>,
     pub pid: u32,
     pub target: String,
@@ -1358,6 +1370,12 @@ pub(crate) fn read_snapshots() -> io::Result<Vec<ForwardSnapshot>> {
     for entry in fs::read_dir(&dir)? {
         let entry = entry?;
         let path = entry.path();
+        if path.extension().and_then(|value| value.to_str()) == Some("group") {
+            if let Some(rows) = group::read_group_snapshot(&path, now) {
+                snapshots.extend(rows);
+            }
+            continue;
+        }
         if path.extension().and_then(|value| value.to_str()) != Some("json") {
             continue;
         }
@@ -1371,7 +1389,9 @@ pub(crate) fn read_snapshots() -> io::Result<Vec<ForwardSnapshot>> {
             let _ = fs::remove_file(&path);
             continue;
         }
-        snapshots.push(snapshot);
+        if snapshot.group_id.is_none() {
+            snapshots.push(snapshot);
+        }
     }
     snapshots.sort_by(|left, right| left.created_at.cmp(&right.created_at));
     Ok(snapshots)
@@ -1410,12 +1430,17 @@ pub(crate) fn request_close(forward_id: &str) -> io::Result<Option<ForwardSnapsh
     else {
         return Ok(None);
     };
-    let path = stop_marker_path(&snapshot.id);
+    let owner = snapshot.group_id.as_deref().unwrap_or(&snapshot.id);
+    let path = stop_marker_path(owner);
+    let state_path = match snapshot.group_id.as_deref() {
+        Some(group_id) => group::group_snapshot_path(group_id)?,
+        None => state_file_path(&snapshot.id),
+    };
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
     fs::write(&path, b"stop")?;
-    if !state_file_path(&snapshot.id).exists() {
+    if !state_path.exists() {
         let _ = fs::remove_file(path);
     }
     Ok(Some(snapshot))

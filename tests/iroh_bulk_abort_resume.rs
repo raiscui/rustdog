@@ -16,7 +16,7 @@ use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 const TARGET: &str = "lab/bulk";
@@ -314,10 +314,19 @@ fn peers_all_groups_names_without_trusting_lan_claims() {
             .output()
             .unwrap()
     };
+    let now_ms = || {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+    };
+    let started = now_ms();
     let result = peers(&["--probe"]);
     assert!(result.status.success(), "{result:?}");
     let view: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
     assert_eq!(view["errors"], serde_json::json!({}));
+    let sampled = view["directory_list_received_at_unix_ms"].as_u64().unwrap();
+    assert!((started..=now_ms()).contains(&sampled), "{view}");
     let rows = view["peers"].as_array().unwrap();
     assert_eq!(rows.len(), 2, "{view}");
     assert_eq!(rows[0]["name"], TARGET);
@@ -367,6 +376,10 @@ fn peers_all_groups_names_without_trusting_lan_claims() {
     let _held = responder.join().unwrap();
     assert!(!partial.status.success(), "{partial:?}");
     let partial: serde_json::Value = serde_json::from_slice(&partial.stdout).unwrap();
+    assert_eq!(
+        partial.get("directory_list_received_at_unix_ms"),
+        Some(&serde_json::Value::Null)
+    );
     assert!(
         partial["errors"]["directory"]
             .as_str()

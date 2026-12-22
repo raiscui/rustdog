@@ -5577,7 +5577,7 @@ async fn lookup_peer(
     existing: Option<&RelayClientLock>,
 ) -> Result<EndpointAddr> {
     let dial = cfg.directory.dial(cfg.routable)?;
-    let lookup = query_directory(
+    let (lookup, _) = query_directory(
         cfg,
         key,
         bind,
@@ -5601,7 +5601,7 @@ async fn query_directory(
     dial: &DirectoryDial,
     request: DirectoryRequest,
     existing: Option<&RelayClientLock>,
-) -> Result<DirectoryReply> {
+) -> Result<(DirectoryReply, std::time::SystemTime)> {
     let _lock = dial
         .relay
         .as_ref()
@@ -5616,8 +5616,9 @@ async fn query_directory(
     )
     .await?;
     let reply = directory_call(&directory, dial, request, cfg.routable, DIRECTORY_CONNECT).await;
+    let received_at = std::time::SystemTime::now();
     directory.close().await;
-    reply
+    Ok((reply?, received_at))
 }
 
 /// 已经知道对端地址之后的那一段: 连接、准入握手、租约续期、跑 body、关连接。

@@ -24,6 +24,7 @@ pub(crate) fn parse_forward_payload(input: &str) -> io::Result<ForwardOpenReques
     let mut listen = None::<String>;
     let mut ttl_ms = None::<u64>;
     let mut allow_non_loopback_dial = None::<bool>;
+    let mut require_daemon_instance = false;
 
     for field in split_object_fields(inner)? {
         let (field_name, raw_value) = split_object_field(field)?;
@@ -37,6 +38,9 @@ pub(crate) fn parse_forward_payload(input: &str) -> io::Result<ForwardOpenReques
             "allow_non_loopback_dial" => {
                 allow_non_loopback_dial =
                     Some(parse_forward_bool("allow_non_loopback_dial", raw_value)?)
+            }
+            "require_daemon_instance" => {
+                require_daemon_instance = parse_forward_bool("require_daemon_instance", raw_value)?
             }
             _ => {
                 return Err(io::Error::new(
@@ -54,6 +58,7 @@ pub(crate) fn parse_forward_payload(input: &str) -> io::Result<ForwardOpenReques
         listen: listen.filter(|value| !value.is_empty()),
         ttl_ms,
         allow_non_loopback_dial: allow_non_loopback_dial.unwrap_or(false),
+        require_daemon_instance,
     })
 }
 

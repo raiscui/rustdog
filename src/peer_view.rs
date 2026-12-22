@@ -80,6 +80,7 @@ struct Row {
 struct View {
     peers: Vec<Row>,
     errors: BTreeMap<&'static str, String>,
+    directory_list_received_at_unix_ms: Option<u64>,
 }
 
 impl View {
@@ -183,7 +184,7 @@ impl PeersArgs {
                 errors.insert("lan", err.to_string());
             }
         }
-        match directory {
+        let directory_list_received_at_unix_ms = match directory {
             Ok(list) => {
                 for peer in list.peers {
                     let row = rows
@@ -197,21 +198,24 @@ impl PeersArgs {
                     row.sources.push("directory");
                     row.directory = Some(peer);
                 }
+                list.list_received_at_unix_ms
             }
             Err(err) => {
                 errors.insert("directory", err.to_string());
+                None
             }
-        }
+        };
         View {
             peers: rows.into_values().collect(),
             errors,
+            directory_list_received_at_unix_ms,
         }
     }
 }
 
 fn print_table(peers: &[Row]) {
     println!(
-        "NAME\tSOURCES\tLAN_ENTRIES\tLAN_LAST_SEEN\tCANDIDATES\tRELAY\tLEASE_MS\tDIRECTORY_PROBE"
+        "NAME\tSOURCES\tLAN_ENTRIES\tLAN_LAST_SEEN\tCANDIDATES\tRELAY\tLEASE_MS_AT_LIST\tDIRECTORY_PROBE"
     );
     for row in peers {
         let (entries, last_seen) = match &row.lan {

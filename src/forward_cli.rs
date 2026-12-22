@@ -14,8 +14,8 @@ use std::{
 use crate::{
     control_forward::{
         client::{
-            bind_listener, read_snapshots, remove_member_snapshot, request_close, ForwardClientIo,
-            ForwardClientOptions, ForwardGroup, ForwardRunEnd, GroupMember,
+            bind_listener, read_snapshots, request_close, ForwardClientIo, ForwardClientOptions,
+            ForwardGroup, ForwardRunEnd, GroupMember, SNAPSHOT_INTERVAL,
         },
         ForwardEndpoint, DEFAULT_TTL, MAX_TTL, MIN_TTL,
     },
@@ -234,9 +234,9 @@ fn run_group(
     }
 
     let deadline = Instant::now() + GROUP_STARTUP_TIMEOUT;
-    let mut members = None;
+    let mut next_sample = None;
     let result = loop {
-        if interrupt.load(Ordering::SeqCst) {
+        if interrupt.load(Ordering::SeqCst) || group.close_requested() {
             group.stop(Ok(ForwardRunEnd::Requested {
                 reason: "client_close",
             }));
@@ -247,27 +247,30 @@ fn run_group(
         if let Some(outcome) = group.outcome() {
             break outcome;
         }
-        if members.is_none() {
+        if let Some(next) = next_sample {
+            if Instant::now() >= next {
+                if let Err(err) = group.sample() {
+                    log::warn!("cannot update forward group snapshot: {err}");
+                }
+                next_sample = Some(Instant::now() + SNAPSHOT_INTERVAL);
+            }
+        } else {
             if Instant::now() >= deadline {
                 group.stop(Err("forward group startup timed out".to_owned()));
             } else if let Some(ready) = group.start_if_ready() {
                 if let Err(err) = print_group_receipt(&group.id, target, &ready, args) {
                     group.stop(Err(format!("cannot write forward group receipt: {err}")));
                 }
-                members = Some(ready);
+                next_sample = Some(Instant::now() + SNAPSHOT_INTERVAL);
             }
         }
         thread::sleep(GROUP_POLL);
     };
 
+    group.remove_snapshot();
     let deadline = Instant::now() + GROUP_SHUTDOWN_TIMEOUT;
     while workers.iter().any(|worker| !worker.is_finished()) && Instant::now() < deadline {
         thread::sleep(GROUP_POLL);
-    }
-    if let Some(members) = members {
-        for member in members {
-            remove_member_snapshot(&member.forward_id);
-        }
     }
     if workers.iter().any(|worker| !worker.is_finished()) {
         return result.and(Err("forward group shutdown timed out".to_owned()));

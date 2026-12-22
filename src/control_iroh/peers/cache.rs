@@ -85,29 +85,71 @@ impl Writer {
             remove_if_exists(path)?;
             return Err("iroh directory list is not cacheable".into());
         };
-        file.persist(path)?;
+        file.persist(&path)?;
+        match refused_since(
+            &self.dir,
+            &self.reader_directory,
+            snapshot.observed_at_unix_ms,
+        ) {
+            Ok(false) => {}
+            result => {
+                remove_if_exists(path)?;
+                result?;
+            }
+        }
         Ok(())
     }
 
     pub(super) fn invalidate(self) -> Result<()> {
-        let refused_at = unix_ms()?;
-        let file = stage(&self.dir, &refused_at)?;
-        let _lock = self.update_lock()?;
-        if !refused_since(&self.dir, &self.reader_directory, refused_at)? {
-            file.persist(refusal_path(&self.dir, &self.reader_directory))?;
-        }
-        let prefix = format!("{}-", self.reader_directory);
-        for entry in fs::read_dir(&self.dir)? {
-            let entry = entry?;
-            if entry
-                .file_name()
-                .to_str()
-                .is_some_and(|name| name.starts_with(&prefix) && name.ends_with(".json"))
-            {
-                remove_if_exists(entry.path())?;
+        let refused_at = unix_ms();
+        let lock = self.update_lock();
+        let record = (|| -> Result<()> {
+            lock.as_ref().map_err(|err| err.to_string())?;
+            let refused_at = refused_at?;
+            if !refused_since(&self.dir, &self.reader_directory, refused_at)? {
+                stage(&self.dir, &refused_at)?
+                    .persist(refusal_path(&self.dir, &self.reader_directory))?;
+            }
+            Ok(())
+        })();
+        let retry_fallback = record.is_err() && self.touch_fallback_refusal().is_err();
+        let purged = self.purge_snapshots();
+        if retry_fallback {
+            if let Err(err) = self.touch_fallback_refusal() {
+                log::warn!("cannot write fallback iroh peers refusal marker: {err}");
             }
         }
-        Ok(())
+        record.and(purged)
+    }
+
+    fn touch_fallback_refusal(&self) -> io::Result<()> {
+        OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(fallback_refusal_path(&self.dir, &self.reader_directory))?
+            .write_all(b"1")
+    }
+
+    fn purge_snapshots(&self) -> Result<()> {
+        let prefix = format!("{}-", self.reader_directory);
+        let mut result = Ok(());
+        for entry in fs::read_dir(&self.dir)? {
+            let purged = entry.and_then(|entry| {
+                if entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| name.starts_with(&prefix) && name.ends_with(".json"))
+                {
+                    remove_if_exists(entry.path())?;
+                }
+                Ok(())
+            });
+            if let Err(err) = purged {
+                result = Err(err.into());
+            }
+        }
+        result
     }
 
     fn update_lock(&self) -> Result<File> {
@@ -166,6 +208,7 @@ pub(super) fn read(
             .map(|entry| Peer { entry, probe: None })
             .collect(),
         observed_at_unix_ms: Some(snapshot.observed_at_unix_ms),
+        list_received_at_unix_ms: None,
     })
 }
 
@@ -278,7 +321,23 @@ fn refusal_path(dir: &Path, reader_directory: &str) -> PathBuf {
     dir.join(format!("{reader_directory}.refused"))
 }
 
+fn fallback_refusal_path(dir: &Path, reader_directory: &str) -> PathBuf {
+    dir.join(format!("{reader_directory}.refused-fallback"))
+}
+
 fn refused_since(dir: &Path, reader_directory: &str, observed_at: u64) -> Result<bool> {
+    match fs::metadata(fallback_refusal_path(dir, reader_directory)) {
+        Ok(meta) => {
+            if !meta.is_file() {
+                return Err("iroh_peers_cache_corrupt: invalid fallback refusal marker".into());
+            }
+            if meta.modified()?.duration_since(UNIX_EPOCH)?.as_millis() >= u128::from(observed_at) {
+                return Ok(true);
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(read_error(err).into()),
+    }
     let file = match File::open(refusal_path(dir, reader_directory)) {
         Ok(file) => file,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
@@ -360,6 +419,46 @@ mod tests {
             !path.exists(),
             "a List started before refusal repopulated the cache"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn refused_list_purges_and_blocks_late_list_when_lock_or_marker_fails() -> Result<()> {
+        for fail_lock in [true, false] {
+            let dir = tempfile::tempdir()?;
+            let directory = SecretKey::from_bytes(&[2; 32]).public();
+            let dial = DirectoryDial {
+                addr: EndpointAddr::new(directory).with_ip_addr("127.0.0.1:1234".parse()?),
+                relay: None,
+            };
+            let id = reader_directory(SecretKey::from_bytes(&[1; 32]).public(), directory);
+            let earlier = unix_ms()? - 1;
+            let store = || Writer {
+                dir: dir.path().to_owned(),
+                reader_directory: id.clone(),
+                scope: scope(&id, &dial, false),
+                observed_at_unix_ms: earlier,
+            };
+            let path = snapshot_path(dir.path(), &scope(&id, &dial, false)?);
+            store().replace(&dial, false, &[])?;
+            let obstruction = if fail_lock {
+                let lock = dir.path().join(format!("{id}.lock"));
+                fs::remove_file(&lock)?;
+                lock
+            } else {
+                refusal_path(dir.path(), &id)
+            };
+            fs::create_dir(&obstruction)?;
+
+            let _ = store().invalidate();
+            assert!(!path.exists(), "denial must purge despite {obstruction:?}");
+            fs::remove_dir(obstruction)?;
+            store().replace(&dial, false, &[])?;
+            assert!(
+                !path.exists(),
+                "late List must not resurrect a denied cache"
+            );
+        }
         Ok(())
     }
 }

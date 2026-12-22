@@ -5,7 +5,11 @@ use super::{
     RelayUrl, Result, Route, SecretKey, TransportAddr, LEASE,
 };
 use serde::Serialize;
-use std::{net::SocketAddr, path::Path, time::Duration};
+use std::{
+    net::SocketAddr,
+    path::Path,
+    time::{Duration, UNIX_EPOCH},
+};
 
 mod cache;
 
@@ -51,6 +55,7 @@ impl Peer {
 pub(crate) struct DirectoryPeers {
     pub(crate) peers: Vec<Peer>,
     pub(crate) observed_at_unix_ms: Option<u64>,
+    pub(crate) list_received_at_unix_ms: Option<u64>,
 }
 
 const CACHED_SOURCE: &str = "directory_cached";
@@ -101,6 +106,7 @@ pub(crate) fn run_peers(
     let DirectoryPeers {
         peers,
         observed_at_unix_ms,
+        ..
     } = collect_directory_peers(profile_path, url, probe, cached)?;
     match (json, observed_at_unix_ms) {
         (true, Some(observed_at_unix_ms)) => {
@@ -157,14 +163,14 @@ pub(crate) fn collect_directory_peers(
         DirectoryRequest::List,
         None,
     ));
-    let entries = match reply {
-        Ok(DirectoryReply::List { entries }) => {
+    let (entries, received_at) = match reply {
+        Ok((DirectoryReply::List { entries }, received_at)) => {
             if let Some(writer) = writer {
                 if let Err(err) = writer.replace(&dial, cfg.routable, &entries) {
                     log::warn!("iroh_peers_cache_unavailable: {err}");
                 }
             }
-            entries
+            (entries, received_at)
         }
         Err(err) => {
             if err.is::<DirectoryRejection>() {
@@ -190,9 +196,14 @@ pub(crate) fn collect_directory_peers(
         }
         peers
     });
+    let list_received_at_unix_ms = received_at
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|timestamp| timestamp.as_millis().try_into().ok());
     Ok(DirectoryPeers {
         peers,
         observed_at_unix_ms: None,
+        list_received_at_unix_ms,
     })
 }
 

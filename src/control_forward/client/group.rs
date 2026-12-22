@@ -1,5 +1,7 @@
 use std::{
+    fs, io,
     net::{SocketAddr, TcpListener},
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
@@ -8,7 +10,8 @@ use std::{
 };
 
 use super::{
-    remove_member_snapshot, state_file_path, write_snapshot, ForwardReadyFrame, ForwardRunEnd,
+    stage_snapshot, state_dir, stop_marker_path, unix_now_ms, write_snapshot, ForwardReadyFrame,
+    ForwardRunEnd, ForwardSnapshot, SnapshotSource,
 };
 
 pub(crate) struct GroupMember {
@@ -24,14 +27,14 @@ pub(crate) struct ForwardGroup {
 
 enum GroupPhase {
     Starting(Vec<Option<PendingMember>>),
-    Running,
+    Running(Vec<SnapshotSource>),
     Stopping(Result<ForwardRunEnd, String>),
 }
 
 pub(super) struct PendingMember {
     pub(super) deadline: Instant,
     pub(super) ready: ForwardReadyFrame,
-    pub(super) snapshot: String,
+    pub(super) snapshot: SnapshotSource,
     pub(super) control_lost: Arc<AtomicBool>,
     pub(super) remote_closed: Arc<Mutex<Option<String>>>,
 }
@@ -67,20 +70,73 @@ impl ForwardGroup {
             .iter()
             .map(Option::as_ref)
             .collect::<Option<Vec<_>>>()?;
-        if let Err(err) = publish_snapshots(&members) {
-            *phase = GroupPhase::Stopping(Err(err));
+        if let Err(err) = self.publish_initial(&members) {
+            *phase = GroupPhase::Stopping(Err(format!("cannot start forward group: {err}")));
             return None;
         }
-        let ready = members
-            .into_iter()
-            .map(|member| member.ready.clone())
-            .collect();
-        *phase = GroupPhase::Running;
+        let ready = members.iter().map(|member| member.ready.clone()).collect();
+        *phase = GroupPhase::Running(
+            members
+                .iter()
+                .map(|member| member.snapshot.clone())
+                .collect(),
+        );
         Some(ready)
     }
 
+    fn publish_initial(&self, members: &[&PendingMember]) -> io::Result<()> {
+        let instance = &members[0].ready.daemon_instance_id;
+        if instance.is_none()
+            || members
+                .iter()
+                .any(|member| &member.ready.daemon_instance_id != instance)
+        {
+            return Err(io::Error::other(
+                "missing or mismatched daemon_instance_id across group; pin the target to one daemon and upgrade any old target daemon",
+            ));
+        }
+        let check = || {
+            if let Some(member) = members.iter().find(|member| !member.can_start()) {
+                return Err(io::Error::other(format!(
+                    "member {} ended during startup",
+                    member.ready.listen
+                )));
+            }
+            Ok(())
+        };
+        check()?;
+        let path = group_snapshot_path(&self.id)?;
+        let rows = sample_rows(members.iter().map(|member| &member.snapshot));
+        let staged = stage_snapshot(&path, &rows)?;
+        check()?;
+        if rows[0].is_stale(unix_now_ms()) {
+            return Err(io::Error::other("initial group snapshot is stale"));
+        }
+        fs::rename(staged, path)
+    }
+
+    pub(crate) fn sample(&self) -> io::Result<()> {
+        let rows = match &*self.phase.lock().unwrap() {
+            GroupPhase::Running(sources) => sample_rows(sources.iter()),
+            _ => return Ok(()),
+        };
+        write_snapshot(&group_snapshot_path(&self.id)?, &rows)
+    }
+
+    pub(crate) fn close_requested(&self) -> bool {
+        stop_marker_path(&self.id).exists()
+    }
+
+    pub(crate) fn remove_snapshot(&self) {
+        if let Ok(path) = group_snapshot_path(&self.id) {
+            let _ = fs::remove_file(&path);
+            let _ = fs::remove_file(path.with_extension("json.tmp"));
+            let _ = fs::remove_file(stop_marker_path(&self.id));
+        }
+    }
+
     pub(super) fn is_running(&self) -> bool {
-        matches!(*self.phase.lock().unwrap(), GroupPhase::Running)
+        matches!(*self.phase.lock().unwrap(), GroupPhase::Running(_))
     }
 
     pub(super) fn is_stopping(&self) -> bool {
@@ -115,8 +171,8 @@ impl ForwardGroup {
                     end.describe()
                 )));
             }
-            GroupPhase::Running if expected => *phase = GroupPhase::Stopping(Ok(end)),
-            GroupPhase::Running => {
+            GroupPhase::Running(_) if expected => *phase = GroupPhase::Stopping(Ok(end)),
+            GroupPhase::Running(_) => {
                 *phase = GroupPhase::Stopping(Err(format!(
                     "forward group member {listen}: {}",
                     end.describe()
@@ -127,33 +183,34 @@ impl ForwardGroup {
     }
 }
 
-fn publish_snapshots(members: &[&PendingMember]) -> Result<(), String> {
-    let check = || {
-        if let Some(member) = members.iter().find(|member| !member.can_start()) {
-            return Err(format!(
-                "forward group member {} ended during startup",
-                member.ready.listen
-            ));
-        }
-        Ok(())
-    };
-    check()?;
-    let result = members
-        .iter()
-        .try_for_each(|member| {
-            let path = state_file_path(&member.ready.forward_id);
-            write_snapshot(&path, &member.snapshot).map_err(|err| {
-                format!(
-                    "cannot write forward group snapshot {}: {err}",
-                    path.display()
-                )
-            })
-        })
-        .and_then(|()| check());
-    if result.is_err() {
-        for member in members {
-            remove_member_snapshot(&member.ready.forward_id);
-        }
+fn sample_rows<'a>(sources: impl Iterator<Item = &'a SnapshotSource>) -> Vec<ForwardSnapshot> {
+    let now = unix_now_ms();
+    sources.map(|source| source.sample(now)).collect()
+}
+
+pub(super) fn group_snapshot_path(id: &str) -> io::Result<PathBuf> {
+    Ok(state_dir()?.join(format!("{id}.group")))
+}
+
+pub(super) fn read_group_snapshot(path: &Path, now: u128) -> Option<Vec<ForwardSnapshot>> {
+    let id = path.file_stem()?.to_str()?;
+    let data = fs::read(path).ok()?;
+    let rows: Vec<ForwardSnapshot> = serde_json::from_slice(&data).ok()?;
+    let first = rows.first()?;
+    if rows.iter().any(|row| {
+        row.group_id.as_deref() != Some(id)
+            || row.pid != first.pid
+            || row.sampled_at_unix_ms != first.sampled_at_unix_ms
+    }) {
+        return None;
     }
-    result
+    if first.is_stale(now) {
+        if !super::super::process_alive(first.pid) {
+            let _ = fs::remove_file(path);
+            let _ = fs::remove_file(path.with_extension("json.tmp"));
+            let _ = fs::remove_file(path.with_extension("stop"));
+        }
+        return None;
+    }
+    Some(rows)
 }
