@@ -44,7 +44,6 @@ use crate::{
 pub(crate) mod admission;
 
 pub(crate) mod peers;
-pub(crate) use peers::run_peers;
 
 mod roaming;
 
@@ -5609,8 +5608,13 @@ async fn query_directory(
         .filter(|relay| !existing.is_some_and(|lock| lock.relay == relay.url))
         .map(|relay| relay_client_lock(key, &relay.url, false))
         .transpose()?;
-    let directory =
-        directory_endpoint(key.clone(), Some(bind), dial.relay.as_ref(), cfg.routable).await?;
+    let directory = directory_endpoint(
+        key.clone(),
+        dial.relay.is_none().then_some(bind),
+        dial.relay.as_ref(),
+        cfg.routable,
+    )
+    .await?;
     let reply = directory_call(&directory, dial, request, cfg.routable, DIRECTORY_CONNECT).await;
     directory.close().await;
     reply
