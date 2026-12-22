@@ -1392,6 +1392,307 @@ fn forward_snapshots() -> Vec<serde_json::Value> {
         .to_owned()
 }
 
+fn group_command(home: &std::path::Path, args: &[&str]) -> Command {
+    use std::os::unix::process::CommandExt;
+
+    let mut command = Command::new(rdog_binary_path());
+    command
+        .arg("forward")
+        .args(args)
+        .env("HOME", home)
+        .process_group(0)
+        .stdin(Stdio::null());
+    command
+}
+
+fn group_list(home: &std::path::Path) -> Vec<serde_json::Value> {
+    let output = group_command(home, &["--list", "--json"])
+        .output()
+        .expect("list group");
+    assert!(output.status.success(), "{output:?}");
+    serde_json::from_slice::<serde_json::Value>(&output.stdout).expect("list JSON")["forwards"]
+        .as_array()
+        .expect("list forwards")
+        .to_owned()
+}
+
+fn assert_group_clean(home: &std::path::Path, ports: &[u16]) {
+    for &port in ports {
+        assert!(!is_listening(port), "local port {port} still listening");
+    }
+    let dir = home.join(".rdog/forward");
+    if dir.exists() {
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "{dir:?}");
+    }
+    assert!(group_list(home).is_empty());
+}
+
+#[test]
+fn forward_group_should_route_two_services_and_stop_together() {
+    let _slot = process_slot();
+    let daemon_port = allocate_tcp_port();
+    let mut daemon = ChildGuard::new(spawn_control_daemon(daemon_port));
+    assert_daemon_ready(daemon_port);
+    let first = HttpServer::start(b"chrome-discovery".to_vec());
+    let second = HttpServer::start(b"application-api".to_vec());
+    let target = format!("127.0.0.1:{daemon_port}");
+
+    for ending in [
+        "member-close",
+        "group-close",
+        "SIGINT",
+        "TTL",
+        "control-lost",
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let ports = [allocate_quiet_listen_port(), allocate_quiet_listen_port()];
+        let first_map = format!("{}=127.0.0.1:{}", ports[0], first.port);
+        let second_map = format!("{}={}", ports[1], second.port);
+        let mut child = group_command(
+            home.path(),
+            &[
+                &target,
+                "--map",
+                &first_map,
+                "--map",
+                &second_map,
+                "--ttl",
+                "10s",
+                "--json",
+            ],
+        )
+        .stdout(Stdio::piped())
+        .spawn()
+        .map(ChildGuard::new)
+        .unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let (line_tx, line_rx) = std::sync::mpsc::channel();
+        let reader = thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                if line_tx.send(line.unwrap()).is_err() {
+                    break;
+                }
+            }
+        });
+        let receipt = line_rx.recv_timeout(STARTUP_BUDGET).expect("group receipt");
+        let receipt: serde_json::Value = serde_json::from_str(&receipt).unwrap();
+        assert_eq!(receipt["ok"], true, "{receipt}");
+        let group_id = receipt["group_id"].as_str().expect("group id");
+        let members = receipt["forwards"].as_array().expect("group members");
+        assert_eq!(members.len(), 2, "{receipt}");
+        assert_eq!(members[0]["listen"], format!("127.0.0.1:{}", ports[0]));
+        assert_eq!(members[1]["listen"], format!("127.0.0.1:{}", ports[1]));
+        assert_eq!(read_http_body(ports[0], "/big"), "chrome-discovery");
+        assert_eq!(read_http_body(ports[1], "/big"), "application-api");
+        let snapshots = group_list(home.path());
+        assert_eq!(snapshots.len(), 2, "{snapshots:?}");
+        for member in members {
+            assert!(snapshots
+                .iter()
+                .any(|row| { row["id"] == member["forward_id"] && row["group_id"] == group_id }));
+        }
+
+        match ending {
+            "member-close" | "group-close" => {
+                let id = if ending == "member-close" {
+                    members[1]["forward_id"].as_str().unwrap()
+                } else {
+                    group_id
+                };
+                let output = group_command(home.path(), &["--close", id, "--json"])
+                    .output()
+                    .unwrap();
+                assert!(output.status.success(), "{output:?}");
+                let close: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+                assert_eq!(close["group_id"], group_id);
+                assert_eq!(close["closed"], id);
+            }
+            "SIGINT" => assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGINT) }, 0),
+            "TTL" => {}
+            "control-lost" => {
+                daemon.kill().unwrap();
+                daemon.wait().unwrap();
+            }
+            _ => unreachable!(),
+        }
+        let budget = if ending == "TTL" {
+            STARTUP_BUDGET
+        } else {
+            Duration::from_secs(5)
+        };
+        let mut status = None;
+        assert!(
+            wait_until(budget, || {
+                status = child.try_wait().unwrap();
+                status.is_some()
+            }),
+            "{ending}: group did not exit"
+        );
+        assert_eq!(
+            status.unwrap().success(),
+            ending != "control-lost",
+            "{ending}"
+        );
+        reader.join().unwrap();
+        assert!(
+            line_rx.try_recv().is_err(),
+            "{ending}: extra ready receipts"
+        );
+        assert_group_clean(home.path(), &ports);
+    }
+}
+
+#[test]
+fn forward_group_should_reject_all_if_any_mapping_fails() {
+    let _slot = process_slot();
+    let home = tempfile::tempdir().unwrap();
+    let daemon_port = allocate_tcp_port();
+    let _daemon = ChildGuard::new(spawn_control_daemon_with_env(
+        daemon_port,
+        &[("RDOG_FORWARD__MAX_SESSIONS", "2")],
+    ));
+    assert_daemon_ready(daemon_port);
+    let target = format!("127.0.0.1:{daemon_port}");
+    let first_port = allocate_quiet_listen_port();
+    let first = format!("{first_port}=9222");
+    let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
+    let conflict = format!("{}=3000", occupied.local_addr().unwrap().port());
+    let second_port = allocate_quiet_listen_port();
+    let denied = format!("{second_port}=192.0.2.1:9222");
+    let invalid = format!("{second_port}=127.0.0.1:0");
+    let exposed = format!("0.0.0.0:{second_port}=3000");
+    let excessive: Vec<String> = (1..=9).map(|port| format!("{port}=9222")).collect();
+    let assert_rejected = |mappings: &[&str], code: &str| {
+        let mut command = group_command(home.path(), &[&target, "--json"]);
+        for mapping in mappings {
+            command.args(["--map", mapping]);
+        }
+        let output = command.output().unwrap();
+        assert!(!output.status.success(), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains(code), "wanted {code}: {error}");
+        assert_group_clean(home.path(), &[first_port, second_port]);
+    };
+    assert_rejected(&[&first, &first], "duplicate local port");
+    assert_rejected(&[&first, &invalid], "invalid mapping");
+    assert_rejected(&[&first, &exposed], "invalid mapping");
+    assert_rejected(
+        &excessive.iter().map(String::as_str).collect::<Vec<_>>(),
+        "at most 8",
+    );
+    for _ in 0..3 {
+        assert_rejected(&[&first, &conflict], "local_port_in_use");
+        assert_rejected(&[&first, &denied], "forward_remote_policy_denied");
+    }
+}
+
+#[test]
+fn forward_group_should_wait_for_every_member_and_stop_on_one_control_loss() {
+    let _slot = process_slot();
+    exercise_group_startup(false);
+}
+
+#[test]
+fn forward_group_should_rollback_if_first_member_expires_during_startup() {
+    let _slot = process_slot();
+    exercise_group_startup(true);
+}
+
+fn exercise_group_startup(expire_first: bool) {
+    let home = tempfile::tempdir().unwrap();
+    let daemon = TcpListener::bind("127.0.0.1:0").unwrap();
+    daemon.set_nonblocking(true).unwrap();
+    let target = daemon.local_addr().unwrap().to_string();
+    let ports = [allocate_quiet_listen_port(), allocate_quiet_listen_port()];
+    let receipt_path = home.path().join("receipt");
+    let mut child = group_command(
+        home.path(),
+        &[
+            &target,
+            "--map",
+            &format!("{}=9222", ports[0]),
+            "--map",
+            &format!("{}=3000", ports[1]),
+            "--json",
+        ],
+    )
+    .stdout(std::fs::File::create(&receipt_path).unwrap())
+    .spawn()
+    .map(ChildGuard::new)
+    .unwrap();
+    let accept = || {
+        let mut socket = None;
+        assert!(wait_until(STARTUP_BUDGET, || {
+            socket = daemon.accept().ok().map(|(socket, _)| socket);
+            socket.is_some()
+        }));
+        let socket = socket.unwrap();
+        socket.set_nonblocking(false).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        BufReader::new(socket)
+    };
+    let mut first = accept();
+    let mut second = accept();
+    let allow = |socket: &mut BufReader<TcpStream>, id: &str, ttl_ms: u64| {
+        let mut line = String::new();
+        socket.read_line(&mut line).unwrap();
+        let request: serde_json::Value =
+            serde_json::from_str(line.strip_prefix("@forward:").unwrap()).unwrap();
+        let ready = serde_json::json!({
+            "forward_id": id, "listen": request["listen"], "remote": request["remote"],
+            "ttl_ms": ttl_ms, "dial_policy": "loopback_only", "exposed": false,
+            "expires_at": "2026-12-22T00:00:00Z",
+        });
+        writeln!(socket.get_mut(), "@forward-ready {ready}").unwrap();
+        line.clear();
+        socket.read_line(&mut line).unwrap();
+        assert!(line.starts_with("@forward-credit "), "{line}");
+        writeln!(
+            socket.get_mut(),
+            r#"@forward-credit {{"forward_id":"{id}","chunks":1}}"#
+        )
+        .unwrap();
+        line.clear();
+        socket.read_line(&mut line).unwrap();
+        assert_eq!(line.trim_end(), r#"@forward-credit {"ready":true}"#);
+    };
+
+    allow(
+        &mut first,
+        "first",
+        if expire_first { 500 } else { 1_800_000 },
+    );
+    assert!(group_list(home.path()).is_empty());
+    assert!(std::fs::read(&receipt_path).unwrap().is_empty());
+    let advancing = if expire_first {
+        &mut first
+    } else {
+        allow(&mut second, "second", 1_800_000);
+        assert!(wait_until(STARTUP_BUDGET, || {
+            std::fs::metadata(&receipt_path).unwrap().len() > 0
+        }));
+        assert_eq!(group_list(home.path()).len(), 2);
+        first.get_mut().shutdown(Shutdown::Both).unwrap();
+        &mut second
+    };
+    let mut close = String::new();
+    advancing.read_line(&mut close).unwrap();
+    assert!(close.starts_with("@forward-close:"), "{close}");
+    let mut status = None;
+    assert!(wait_until(Duration::from_secs(5), || {
+        status = child.try_wait().unwrap();
+        status.is_some()
+    }));
+    assert!(!status.unwrap().success());
+    if expire_first {
+        assert!(std::fs::read(&receipt_path).unwrap().is_empty());
+    }
+    assert_group_clean(home.path(), &ports);
+}
+
 // ---------------------------------------------------------------------------
 // Zenoh 链路 (rag 里 `rdog forward lab ...` 的主路径)
 // ---------------------------------------------------------------------------

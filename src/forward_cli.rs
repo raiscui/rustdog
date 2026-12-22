@@ -1,27 +1,35 @@
 //! `rdog forward` 的 CLI 层 (specs/rdog-port-forward-plan.md)。
-//!
-//! 只做三件事: 解析地址/TTL 参数、按既有 target 解析选传输、把三条链路接到
-//! `control_forward::client` 的多路复用核心上。协议语义不在这里。
 
 use std::{
-    io,
-    sync::{Arc, Mutex},
-    time::Duration,
+    io::{self, Write},
+    net::{Ipv4Addr, SocketAddr},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+    thread,
+    time::{Duration, Instant},
 };
 
 use crate::{
     control_forward::{
         client::{
-            read_snapshots, request_close, ForwardClientIo, ForwardClientOptions, ForwardRunEnd,
+            bind_listener, read_snapshots, remove_member_snapshot, request_close, ForwardClientIo,
+            ForwardClientOptions, ForwardGroup, ForwardRunEnd, GroupMember,
         },
         ForwardEndpoint, DEFAULT_TTL, MAX_TTL, MIN_TTL,
     },
+    control_frames::ForwardReadyFrame,
     control_invocation::ControlInvocation,
     control_transport::ControlTransport,
 };
 
 /// TCP 读侧的轮询间隔 (见 `run_over_tcp` 的说明)。
 const FORWARD_READ_POLL: Duration = Duration::from_millis(250);
+const MAX_GROUP_MAPPINGS: usize = 8;
+const GROUP_STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
+const GROUP_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+const GROUP_POLL: Duration = Duration::from_millis(20);
 
 pub(crate) struct ForwardArgs {
     pub(crate) transport: Option<crate::input::Transport>,
@@ -30,6 +38,7 @@ pub(crate) struct ForwardArgs {
     pub(crate) target_name: Option<String>,
     pub(crate) entry_point: Vec<String>,
     pub(crate) listen: Option<String>,
+    pub(crate) mappings: Vec<String>,
     pub(crate) ttl: Option<String>,
     pub(crate) allow_remote_host: bool,
     pub(crate) json: bool,
@@ -39,22 +48,36 @@ pub(crate) struct ForwardArgs {
     pub(crate) positional: Vec<String>,
 }
 
-pub(crate) fn run(args: ForwardArgs) -> Result<(), String> {
+pub(crate) fn run(mut args: ForwardArgs) -> Result<(), String> {
     if args.list {
-        if !args.positional.is_empty() || args.close.is_some() {
+        if !args.positional.is_empty() || !args.mappings.is_empty() || args.close.is_some() {
             return Err("`--list` 不接受目标或其它参数".to_owned());
         }
         return list_forwards(args.json);
     }
 
     if let Some(forward_id) = args.close.as_deref() {
-        if !args.positional.is_empty() {
+        if !args.positional.is_empty() || !args.mappings.is_empty() {
             return Err("`--close` 不接受目标或其它参数".to_owned());
         }
         return close_forward(forward_id, args.json);
     }
 
     let ttl = parse_ttl(args.ttl.as_deref())?;
+    if !args.mappings.is_empty() {
+        let [target] = args.positional.as_slice() else {
+            return Err("`--map` requires TARGET without positional LOCAL or REMOTE".to_owned());
+        };
+        if args.listen.is_some() {
+            return Err("`--listen` cannot be used with `--map`".to_owned());
+        }
+        let target = target.clone();
+        let mappings = parse_mappings(&args.mappings)?;
+        let invocation = resolve_invocation(&target, &mut args)?;
+        let end = run_group(invocation, &target, mappings, ttl, &args)?;
+        return finish(end, args.json);
+    }
+
     let (target, local, remote) = split_positional(&args.positional)?;
     let local = match args.listen.as_deref() {
         Some(listen) => ForwardEndpoint::parse(listen).map_err(|err| err.to_string())?,
@@ -67,29 +90,40 @@ pub(crate) fn run(args: ForwardArgs) -> Result<(), String> {
         ));
     }
 
-    let invocation = crate::control_invocation::resolve_control_invocation(
-        args.transport,
-        args.url,
-        args.namespace,
-        args.target_name,
-        args.entry_point,
-        split_target_for_invocation(&target),
-    )?;
-    let invocation = match args.transport {
-        Some(_) => invocation,
-        None => crate::control_invocation::promote_loopback_tcp(invocation),
-    };
-
+    let invocation = resolve_invocation(&target, &mut args)?;
     let options = ForwardClientOptions {
         target_label: target,
         listen,
-        remote: remote.clone(),
+        remote,
         ttl,
         allow_non_loopback_dial: args.allow_remote_host,
         json: args.json,
+        group: None,
     };
 
-    let result = match invocation {
+    finish(run_invocation(invocation, options)?, args.json)
+}
+
+fn resolve_invocation(target: &str, args: &mut ForwardArgs) -> Result<ControlInvocation, String> {
+    let invocation = crate::control_invocation::resolve_control_invocation(
+        args.transport,
+        args.url.take(),
+        args.namespace.take(),
+        args.target_name.take(),
+        std::mem::take(&mut args.entry_point),
+        split_target_for_invocation(target),
+    )?;
+    Ok(match args.transport {
+        Some(_) => invocation,
+        None => crate::control_invocation::promote_loopback_tcp(invocation),
+    })
+}
+
+fn run_invocation(
+    invocation: ControlInvocation,
+    options: ForwardClientOptions,
+) -> Result<ForwardRunEnd, String> {
+    match invocation {
         ControlInvocation::Tcp { host, port } => run_over_tcp(&host, &port, options),
         ControlInvocation::WebSocket { url } => run_over_websocket(&url, options),
         ControlInvocation::Zenoh {
@@ -100,15 +134,198 @@ pub(crate) fn run(args: ForwardArgs) -> Result<(), String> {
         ControlInvocation::ZenohLocal { namespace } => {
             run_over_zenoh(namespace, None, Vec::new(), options)
         }
-    }?;
+    }
+}
 
+fn finish(result: ForwardRunEnd, json: bool) -> Result<(), String> {
     if result.is_error() {
         return Err(format!("forward 结束: {}", result.describe()));
     }
-    if !args.json {
+    if !json {
         println!("forward 结束: {}", result.describe());
     }
     Ok(())
+}
+
+struct Mapping {
+    listen: SocketAddr,
+    remote: ForwardEndpoint,
+}
+
+fn parse_mappings(values: &[String]) -> Result<Vec<Mapping>, String> {
+    if values.len() > MAX_GROUP_MAPPINGS {
+        return Err(format!(
+            "`--map` accepts at most {MAX_GROUP_MAPPINGS} mappings"
+        ));
+    }
+    let mut mappings: Vec<Mapping> = Vec::with_capacity(values.len());
+    for value in values {
+        let invalid = || {
+            format!("invalid mapping {value:?}: expected LOCAL_PORT=REMOTE_HOST:PORT or LOCAL_PORT=PORT")
+        };
+        let (local, remote) = value.split_once('=').ok_or_else(invalid)?;
+        let local = local
+            .parse::<u16>()
+            .ok()
+            .filter(|port| *port != 0 && local.bytes().all(|byte| byte.is_ascii_digit()))
+            .ok_or_else(invalid)?;
+        let listen = SocketAddr::from((Ipv4Addr::LOCALHOST, local));
+        if mappings.iter().any(|mapping| mapping.listen == listen) {
+            return Err(format!("duplicate local port in `--map`: {local}"));
+        }
+        if remote.contains(['=', '/']) || remote.chars().any(char::is_whitespace) {
+            return Err(invalid());
+        }
+        let remote =
+            ForwardEndpoint::parse(remote).map_err(|err| format!("{}: {err}", invalid()))?;
+        mappings.push(Mapping { listen, remote });
+    }
+    Ok(mappings)
+}
+
+fn run_group(
+    invocation: ControlInvocation,
+    target: &str,
+    mappings: Vec<Mapping>,
+    ttl: Duration,
+    args: &ForwardArgs,
+) -> Result<ForwardRunEnd, String> {
+    let group = Arc::new(ForwardGroup::new(mappings.len()));
+    let interrupt = Arc::new(AtomicBool::new(false));
+    crate::daemon::install_shutdown_handlers(Arc::clone(&interrupt))
+        .map_err(|err| err.to_string())?;
+    let listeners = mappings
+        .iter()
+        .map(|mapping| bind_listener(mapping.listen).map_err(|err| render_client_error(&err)))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut workers = Vec::with_capacity(mappings.len());
+    for (index, (mapping, listener)) in mappings.into_iter().zip(listeners).enumerate() {
+        let worker_group = Arc::clone(&group);
+        let invocation = invocation.clone();
+        let listen = mapping.listen;
+        let options = ForwardClientOptions {
+            target_label: target.to_owned(),
+            listen,
+            remote: mapping.remote,
+            ttl,
+            allow_non_loopback_dial: args.allow_remote_host,
+            json: args.json,
+            group: Some(GroupMember {
+                listener,
+                group: Arc::clone(&group),
+                index,
+            }),
+        };
+        match thread::Builder::new()
+            .name(format!("rdog-forward-map-{index}"))
+            .spawn(move || {
+                if let Err(err) = run_invocation(invocation, options) {
+                    worker_group.stop(Err(format!("forward group member {listen}: {err}")));
+                }
+            }) {
+            Ok(worker) => workers.push(worker),
+            Err(err) => {
+                group.stop(Err(format!(
+                    "cannot start forward group member {listen}: {err}"
+                )));
+                break;
+            }
+        }
+    }
+
+    let deadline = Instant::now() + GROUP_STARTUP_TIMEOUT;
+    let mut members = None;
+    let result = loop {
+        if interrupt.load(Ordering::SeqCst) {
+            group.stop(Ok(ForwardRunEnd::Requested {
+                reason: "client_close",
+            }));
+        }
+        if workers.iter().any(thread::JoinHandle::is_finished) {
+            group.stop(Err("forward group worker exited unexpectedly".to_owned()));
+        }
+        if let Some(outcome) = group.outcome() {
+            break outcome;
+        }
+        if members.is_none() {
+            if Instant::now() >= deadline {
+                group.stop(Err("forward group startup timed out".to_owned()));
+            } else if let Some(ready) = group.start_if_ready() {
+                if let Err(err) = print_group_receipt(&group.id, target, &ready, args) {
+                    group.stop(Err(format!("cannot write forward group receipt: {err}")));
+                }
+                members = Some(ready);
+            }
+        }
+        thread::sleep(GROUP_POLL);
+    };
+
+    let deadline = Instant::now() + GROUP_SHUTDOWN_TIMEOUT;
+    while workers.iter().any(|worker| !worker.is_finished()) && Instant::now() < deadline {
+        thread::sleep(GROUP_POLL);
+    }
+    if let Some(members) = members {
+        for member in members {
+            remove_member_snapshot(&member.forward_id);
+        }
+    }
+    if workers.iter().any(|worker| !worker.is_finished()) {
+        return result.and(Err("forward group shutdown timed out".to_owned()));
+    }
+    for worker in workers {
+        let _ = worker.join();
+    }
+    result
+}
+
+fn print_group_receipt(
+    group_id: &str,
+    target: &str,
+    members: &[ForwardReadyFrame],
+    args: &ForwardArgs,
+) -> io::Result<()> {
+    let mut stdout = io::stdout().lock();
+    if args.json {
+        let forwards = members
+            .iter()
+            .map(|ready| {
+                serde_json::json!({
+                    "forward_id": ready.forward_id,
+                    "listen": ready.listen,
+                    "remote": ready.remote,
+                    "ttl_ms": ready.ttl_ms,
+                    "exposed": false,
+                    "dial_policy": ready.dial_policy,
+                    "client_declared": args.allow_remote_host,
+                })
+            })
+            .collect::<Vec<_>>();
+        return writeln!(
+            stdout,
+            "{}",
+            serde_json::json!({"ok": true, "group_id": group_id, "target": target, "forwards": forwards})
+        );
+    }
+    writeln!(
+        stdout,
+        "forward group ready via {target} (group_id={group_id}, {} mappings)",
+        members.len()
+    )?;
+    for ready in members {
+        writeln!(
+            stdout,
+            "  {} -> {} (forward_id={}, ttl={}s, dial_policy={})",
+            ready.listen,
+            ready.remote,
+            ready.forward_id,
+            ready.ttl_ms / 1000,
+            ready.dial_policy
+        )?;
+    }
+    writeln!(
+        stdout,
+        "ctrl-c 或 `rdog forward --close {group_id}` (也可用任一成员 ID) 结束整组"
+    )
 }
 
 fn run_over_tcp(
@@ -125,55 +342,36 @@ fn run_over_tcp(
     transport
         .set_read_timeout(Some(FORWARD_READ_POLL))
         .map_err(|err| err.to_string())?;
-    let writer = transport
-        .try_clone_writer()
-        .map_err(|err| err.to_string())?;
-    let writer = Arc::new(Mutex::new(writer));
-    let write_writer = Arc::clone(&writer);
-    let close_writer = Arc::clone(&writer);
-    let io = ForwardClientIo {
-        write: Arc::new(move |line: &str| {
-            write_writer
-                .lock()
-                .map_err(|_| io::Error::other("control writer lock poisoned"))?
-                .write_message(line)
-        }),
-        read: Box::new(move || transport.read_message()),
-        close: Box::new(move || {
-            close_writer
-                .lock()
-                .map_err(|_| io::Error::other("control writer lock poisoned"))?
-                .shutdown()
-        }),
-    };
-    crate::control_forward::client::run_forward_client(io, options)
-        .map_err(|err| render_client_error(&err))
+    run_with_transport(transport, options)
 }
 
 fn run_over_websocket(url: &str, options: ForwardClientOptions) -> Result<ForwardRunEnd, String> {
     // WebSocket 帧读取没有跨调用的半帧状态, 加读超时会在超时处错帧 —— 这里不设,
     // 收尾靠写侧 shutdown 打断阻塞读。
-    let mut transport = ControlTransport::connect_websocket(url).map_err(|err| err.to_string())?;
+    let transport = ControlTransport::connect_websocket(url).map_err(|err| err.to_string())?;
+    run_with_transport(transport, options)
+}
+
+fn run_with_transport(
+    mut transport: ControlTransport,
+    options: ForwardClientOptions,
+) -> Result<ForwardRunEnd, String> {
     let writer = transport
         .try_clone_writer()
         .map_err(|err| err.to_string())?;
-    let writer = Arc::new(Mutex::new(writer));
-    let write_writer = Arc::clone(&writer);
-    let close_writer = Arc::clone(&writer);
+    let writer = Mutex::new(writer);
+    let mut closer = transport
+        .try_clone_writer()
+        .map_err(|err| err.to_string())?;
     let io = ForwardClientIo {
         write: Arc::new(move |line: &str| {
-            write_writer
+            writer
                 .lock()
                 .map_err(|_| io::Error::other("control writer lock poisoned"))?
                 .write_message(line)
         }),
         read: Box::new(move || transport.read_message()),
-        close: Box::new(move || {
-            close_writer
-                .lock()
-                .map_err(|_| io::Error::other("control writer lock poisoned"))?
-                .shutdown()
-        }),
+        close: Box::new(move || closer.shutdown()),
     };
     crate::control_forward::client::run_forward_client(io, options)
         .map_err(|err| render_client_error(&err))
@@ -232,7 +430,7 @@ fn hint_for_code(code: &str) -> Option<&'static str> {
         "unsupported_by_target" => Some(
             "目标 daemon 不认识 @forward: 升级被控端的 rdog (需要 >= 本版本)",
         ),
-        "local_port_in_use" => Some("换一个本端端口: `--listen 127.0.0.1:<other-port>`"),
+        "local_port_in_use" => Some("换一个本端端口: `--listen 127.0.0.1:<other-port>` 或更改 `--map` 左侧端口"),
         "local_listen_failed" => Some(
             "检查 `--listen` 的地址是否属于本机、端口是否低于 1024 (需要特权)",
         ),
@@ -358,8 +556,13 @@ fn list_forwards(json: bool) -> Result<(), String> {
         let rendered: Vec<String> = snapshots
             .iter()
             .map(|snapshot| {
+                let group = snapshot
+                    .group_id
+                    .as_ref()
+                    .map(|id| format!(",\"group_id\":\"{id}\""))
+                    .unwrap_or_default();
                 format!(
-                    "{{\"id\":\"{}\",\"listen\":\"{}\",\"remote\":\"{}\",\"target\":\"{}\",\"status\":\"{}\",\"exposed\":{},\"dial_policy\":\"{}\",\"bytes_up\":{},\"bytes_down\":{},\"streams_open\":{},\"streams_total\":{},\"rejected\":{},\"created_at\":\"{}\",\"sampled_at_unix_ms\":{}}}",
+                    "{{\"id\":\"{}\"{group},\"listen\":\"{}\",\"remote\":\"{}\",\"target\":\"{}\",\"status\":\"{}\",\"exposed\":{},\"dial_policy\":\"{}\",\"bytes_up\":{},\"bytes_down\":{},\"streams_open\":{},\"streams_total\":{},\"rejected\":{},\"created_at\":\"{}\",\"sampled_at_unix_ms\":{}}}",
                     snapshot.id,
                     crate::control_forward::client::json_escape(&snapshot.listen),
                     crate::control_forward::client::json_escape(&snapshot.remote),
@@ -387,7 +590,7 @@ fn list_forwards(json: bool) -> Result<(), String> {
     }
 
     println!(
-        "{:<38} {:<22} {:<22} {:<9} {:>10} {:>10} {:>6} {:>5} {:<20}",
+        "{:<38} {:<22} {:<22} {:<9} {:>10} {:>10} {:>6} {:>5} {:<20} GROUP",
         "ID", "LOCAL", "REMOTE", "STATUS", "UP", "DOWN", "CONNS", "REJ", "CREATED"
     );
     for snapshot in &snapshots {
@@ -403,7 +606,7 @@ fn list_forwards(json: bool) -> Result<(), String> {
             snapshot.remote.clone()
         };
         println!(
-            "{:<38} {:<22} {:<22} {:<9} {:>10} {:>10} {:>6} {:>5} {:<20}",
+            "{:<38} {:<22} {:<22} {:<9} {:>10} {:>10} {:>6} {:>5} {:<20} {}",
             snapshot.id,
             local,
             remote,
@@ -412,7 +615,8 @@ fn list_forwards(json: bool) -> Result<(), String> {
             snapshot.bytes_down,
             snapshot.streams_open,
             snapshot.rejected,
-            snapshot.created_at
+            snapshot.created_at,
+            snapshot.group_id.as_deref().unwrap_or("-")
         );
     }
     println!(
@@ -424,7 +628,16 @@ fn list_forwards(json: bool) -> Result<(), String> {
 fn close_forward(forward_id: &str, json: bool) -> Result<(), String> {
     match request_close(forward_id).map_err(|err| err.to_string())? {
         Some(snapshot) => {
-            if json {
+            if let Some(group_id) = snapshot.group_id {
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::json!({"ok": true, "closed": forward_id, "group_id": group_id})
+                    );
+                } else {
+                    println!("已请求结束转发组 {group_id}");
+                }
+            } else if json {
                 println!(
                     "{{\"ok\":true,\"closed\":\"{}\",\"listen\":\"{}\",\"remote\":\"{}\"}}",
                     snapshot.id, snapshot.listen, snapshot.remote
@@ -461,6 +674,7 @@ mod tests {
                 target_name: None,
                 entry_point: Vec::new(),
                 listen: listen.map(str::to_owned),
+                mappings: Vec::new(),
                 ttl: None,
                 allow_remote_host: false,
                 json: false,
