@@ -20,16 +20,35 @@
 尚未注册的名称。没有记录 generation 的旧注册项返回 `null`。`List` 和 `Lookup` 共用读者白名单；
 拒绝返回 `iroh_lookup_denied`。空目录返回 `entries:[]`，不是错误。
 
-`rdog peers --directory <url> --iroh-config <profile>` 只列这一个目录的已注册主机。`<url>` 与
+`rdog peers --iroh-config <profile>` 只列这一个目录的已注册主机, 可另加 `--directory <url>` 核对入口。`<url>` 与
 profile 中的目录拨号方式一致：通过 relay 时用 `directory.relay.url`，直接拨号时用
 `iroh://IP:PORT`。目录身份和 relay 的受信任证书仍来自 profile，命令不会因为 URL 变更而替换它们。
 默认表格显示短 endpoint ID 和距最近一次注册或续租的时间，`--json` 返回数组；目录不可达时
-非零退出并指出 URL。
+非零退出并指出 URL。在线查询始终访问目录，不会自动回退到缓存。
+加 `--all` 则同时收集 LAN 观察, 见 [联合视图与部分失败](rdog-peer-connectivity.md)。
 
 `--probe` 用目录返回的地址和 profile 的路径策略逐项发一次 `@ping`。收到有效 pong 才报告
 应用层 RTT，路径来自该次 ping 的 iroh 连接观测，而不是目录拨号方式或 profile 期望值；
 拿不到路径时为 `unknown`。未收到有效 pong 时 RTT 为 `null`，该项附带错误，但不从列表移除。
 能列出名称不代表有权探测或能够连到该主机。
+
+### 显式读取已授权快照
+
+`rdog peers --iroh-config <profile> --cached` 只读本地快照，不连接目录或目标，
+不能与 `--probe` 或 `--all` 一起使用。表格首行标记 `directory_cached` 与 `observed_at_unix_ms`；
+`--json` 返回 `{"source":"directory_cached","observed_at_unix_ms":…,"peers":[…]}`。
+时间是发起成功 List 的本地 Unix 毫秒。快照不是在线或控制准入证明，不能用于 `rdog control` 等命令寻址。
+
+在线 List 获准后，以该次完整结果（包括空列表）替换用户配置目录下的私有快照；只有目录 List 缓存，
+没有 LAN 发现结果、探测数据、私钥或证书落盘。缓存按读者公钥、目录公钥、规范化目录地址及目录信任配置隔离。
+目录明确拒绝后，旧快照失效；网络故障不等于拒绝。拒绝标记记录收到拒绝的本地时间，
+阻止在此之前或同一毫秒发起的 List 重新填充。更新锁忙或主标记写入失败时尝试写备用标记；
+只在持有更新锁时清理旧快照，保留在拒绝之后发起并获准的 List。若存储既不能记录拒绝，
+也不能删除旧快照，本机无法持久化这次失效，旧记录仍按原租约到期。缓存写入失败不影响在线查询结果。
+
+读快照会从每项租约扣除距发起 List 的时间、去掉已过期项，不续租。原本为空的快照最长可保留
+[`LEASE`](../src/control_iroh.rs)；原本非空但所有项均已过期、没有匹配快照、内容损坏或时间来自未来时，
+非零退出而不是输出空数组。生效代码见 [peers/cache.rs](../src/control_iroh/peers/cache.rs)。
 
 ## 会话准入
 

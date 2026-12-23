@@ -453,6 +453,7 @@ pub struct ForwardOpenRequest {
     pub listen: Option<String>,
     pub ttl_ms: Option<u64>,
     pub allow_non_loopback_dial: bool,
+    pub require_daemon_instance: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

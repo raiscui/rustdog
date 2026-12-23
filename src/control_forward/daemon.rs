@@ -229,6 +229,8 @@ where
         forward: Arc::clone(&forward),
     };
 
+    static INSTANCE_ID: std::sync::LazyLock<uuid::Uuid> =
+        std::sync::LazyLock::new(uuid::Uuid::new_v4);
     forward.emit(&ControlFrame::ForwardReady(ForwardReadyFrame {
         forward_id: forward_id.clone(),
         listen,
@@ -237,6 +239,9 @@ where
         dial_policy: dial_policy.to_owned(),
         exposed,
         expires_at: now_rfc3339_after(ttl),
+        daemon_instance_id: request
+            .require_daemon_instance
+            .then(|| INSTANCE_ID.to_string()),
     }))?;
     log::info!(
         "forward session ready: forward_id={}, remote={}, ttl_ms={}, dial_policy={}",
@@ -905,6 +910,7 @@ mod tests {
             listen: Some("127.0.0.1:0".to_owned()),
             ttl_ms: Some(30_000),
             allow_non_loopback_dial: false,
+            require_daemon_instance: false,
         };
 
         let (frame_tx, frame_rx) = channel::<ControlFrame>();

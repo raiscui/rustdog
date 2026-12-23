@@ -170,6 +170,7 @@ pub struct ForwardReadyFrame {
     pub dial_policy: String,
     pub exposed: bool,
     pub expires_at: String,
+    pub daemon_instance_id: Option<String>,
 }
 
 /// `@forward-connected`: 某条 stream 的远端拨号成功。
@@ -1024,8 +1025,13 @@ impl PtyAttachedFrame {
 
 impl ForwardReadyFrame {
     pub fn to_wire_message(&self) -> String {
+        let instance = self
+            .daemon_instance_id
+            .as_deref()
+            .map(|id| format!(",\"daemon_instance_id\":\"{}\"", escape_json_string(id)))
+            .unwrap_or_default();
         format!(
-            "@forward-ready {{\"forward_id\":\"{}\",\"listen\":\"{}\",\"remote\":\"{}\",\"ttl_ms\":{},\"dial_policy\":\"{}\",\"exposed\":{},\"expires_at\":\"{}\"}}",
+            "@forward-ready {{\"forward_id\":\"{}\",\"listen\":\"{}\",\"remote\":\"{}\",\"ttl_ms\":{},\"dial_policy\":\"{}\",\"exposed\":{},\"expires_at\":\"{}\"{instance}}}",
             escape_json_string(&self.forward_id),
             escape_json_string(&self.listen),
             escape_json_string(&self.remote),
@@ -1044,6 +1050,7 @@ impl ForwardReadyFrame {
         let mut dial_policy = None::<String>;
         let mut exposed = None::<bool>;
         let mut expires_at = None::<String>;
+        let mut daemon_instance_id = None::<String>;
 
         for (name, raw_value) in parse_object_fields(payload)? {
             match name.as_str() {
@@ -1054,6 +1061,7 @@ impl ForwardReadyFrame {
                 "dial_policy" => dial_policy = Some(parse_json_string(raw_value)?),
                 "exposed" => exposed = Some(parse_json_bool(raw_value, "exposed")?),
                 "expires_at" => expires_at = Some(parse_json_string(raw_value)?),
+                "daemon_instance_id" => daemon_instance_id = Some(parse_json_string(raw_value)?),
                 _ => return Err(unknown_pty_field("@forward-ready", &name)),
             }
         }
@@ -1066,6 +1074,7 @@ impl ForwardReadyFrame {
             dial_policy: dial_policy.unwrap_or_else(|| "loopback_only".to_owned()),
             exposed: exposed.unwrap_or(false),
             expires_at: expires_at.unwrap_or_default(),
+            daemon_instance_id,
         })
     }
 }

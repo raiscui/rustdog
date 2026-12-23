@@ -175,6 +175,7 @@ printf 'PLAIN_OK'
 - `savefile`
 - `pty-detach`
 - `pty-attach`
+- `forward` / `forward-close` (流式会话，见 [端口转发帧](rdog-port-forward-plan.md#协议帧))
 
 ### request id 规则
 

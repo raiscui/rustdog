@@ -441,16 +441,26 @@ curl --noproxy '*' http://127.0.0.1:18080/
 
 ## 跨机 iroh 云目录
 
-已配置 iroh client profile 和目录读者密钥时，用一条命令列出该云目录中的全部有效注册：
+已配置 iroh client profile 和目录读者密钥时, 不必预先知道 daemon 名。先选需要的证据:
 
 ```bash
-rdog peers --directory https://relay.example.com:7001 --iroh-config client.json --json
+rdog peers --all --iroh-config client.json --json
+rdog peers --all --iroh-config client.json --subnet 192.168.50.0/24 --probe --json
+rdog peers --iroh-config client.json --json
 rdog peers --directory https://relay.example.com:7001 --iroh-config client.json --json --probe
+rdog peers --iroh-config client.json --cached --json
 ```
 
-URL 用 profile 的 `directory.relay.url`；直接拨号的 profile 用 `iroh://IP:PORT`。
-只列在这个目录注册且租约未过期的主机，不扫描 LAN，也不保证条目仍可连接或已授权控制。
-不探测时 `[]` 表示目录返回空列表，目录不可达则非零退出并指出 URL。需要验证连接时才加
+`--all` 读 LAN 和 profile 里的一个目录, `--json` 返回 `peers`、`errors` 和 `directory_list_received_at_unix_ms`。
+租约余额是查表时的读数。按完整 `namespace/name` 归组, `sources` 标来源; 同名不证明同一设备。
+`lan` 是未认证的观察, `directory` 是目录记录,
+`--probe` 只验证后者。部分失败仍保留另一侧记录, 同时非零退出; 先查 `errors`。
+`--cached` 单独读上次授权的目录快照, 不联网, 不和 `--all` / `--probe` 混用。缓存过期则重新实时查询,
+不要把快照当作在线、授权或拨号依据。见 [联合视图](../../../specs/rdog-peer-connectivity.md)。
+
+可选的 `--directory` 用于核对 profile 的 `directory.relay.url`；直接拨号的 profile 用 `iroh://IP:PORT`。
+单独的实时目录查询只列该目录有效租约, 不扫描 LAN, 也不保证条目可连接或已授权控制。
+`[]` 表示目录返回空列表，目录不可达则非零退出并指出 URL。需要验证连接时才加
 `--probe`：每台主机一次 `@ping`，报告观测到的 `direct` / `relay` 和 RTT；读不到路径则为
 `unknown`，没有有效 pong 就没有 RTT。字段契约见 [iroh 只读目录协议](../../../specs/rdog-crossnet-p1-readonly.md#枚举目录注册项)。
 
@@ -461,6 +471,7 @@ URL 用 profile 的 `directory.relay.url`；直接拨号的 profile 用 `iroh://
 ```bash
 rdog forward lab 9222:9222                    # 远端 127.0.0.1:9222 -> 本机 127.0.0.1:9222
 rdog forward lab 127.0.0.1:9222 127.0.0.1:9223  # 显式两端
+rdog forward lab --map 9222=9222 --map 13000=3000 --json
 rdog forward --list                           # id / 两端地址 / 上下行字节 / 活连接数
 rdog forward --close <forward_id>
 ```
@@ -468,6 +479,11 @@ rdog forward --close <forward_id>
 建立成功后本机 `curl http://127.0.0.1:<port>/...` 或 CDP 客户端直接可用。
 一条会话承载多条并发 TCP 连接 (HTTP keep-alive、多个 websocket), FIN 逐流传递。
 
+- 多服务时每项用 `--map 本机端口=远端端口` 或 `--map 本机端口=远端主机:端口`, 每项独立准入。
+  本端只监听回环, 不配 `--listen`。整组就绪不等于后端服务健康, 仍需逐项检查业务响应。
+  每个成员必须返回相同的 `daemon_instance_id`。不支持时升级目标端或使用独立的单条转发;
+  若实例不一致, 先核对目标, 不要把不同主机当作一个调试环境。
+  `--close` 给 `group_id` 或任一成员 ID 都会关闭**整组**。需要独立关闭时分别启动。
 - 本端默认只绑 `127.0.0.1`; 只有 `--listen 0.0.0.0:PORT` 才对外, 回执 `exposed:true`。
 - 远端默认只能拨 loopback。放开到哪里由**被控机配置**决定:
   `[forward].dial_policy = "loopback_only" | "any" | "allow_hosts"` (加

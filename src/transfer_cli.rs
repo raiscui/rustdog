@@ -809,7 +809,7 @@ impl TransferIdStore {
 ///
 /// 不复用 `control_forward::process_alive`: 它按设计在 Windows 上恒为 true (forward 靠快照
 /// 新鲜度判活); 这里需要真探活, Windows 用 `OpenProcess` + `GetExitCodeProcess`。
-fn owner_pid_alive(pid: u32) -> bool {
+pub(crate) fn owner_pid_alive(pid: u32) -> bool {
     #[cfg(unix)]
     {
         if pid == 0 {

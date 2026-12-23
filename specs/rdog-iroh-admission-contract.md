@@ -89,7 +89,7 @@ exit: DeletePortMapping count=0, mapping left to expire
 
 数据路径可以走 relay，目录原本不行：目录端点只能按 `id + SocketAddr` 拨，两端都没有入站地址时连"去哪儿查这个 daemon"都发不出去。拨号目标由 [`Directory::dial`](../src/control_iroh.rs) 决定，`directory` 写 `via_relay: true` 配 `relay: {url, root_cert}` 时改走 relay（两个字段都必填：见下面的信任面）：
 
-- **拨号目标只有 `TransportAddr::Relay(url)`**，不带任何 IP 候选。[`directory_call`](../src/control_iroh.rs) 对整次调用限时。活租约仍按 `renewal_budget` 限制；已过期时，[`renew_registration`](../src/control_iroh.rs) 给同一身份一次有界的重新注册尝试，只有收到 `Registered` 才更新本地到期时间，失败后仍按 `RENEW` 间隔重试。该路径关闭 QAD，不从配置值推断实际路径：**查询成功拿到回复之后**才落 `iroh_directory_path=<relay|direct>`，稳态日志仍按路径变化分级。
+- **拨号目标只有 `TransportAddr::Relay(url)`**，不带任何 IP 候选。客户端的 [`query_directory`](../src/control_iroh.rs) 在 `via_relay` 下创建不绑定 UDP 的独立查询端点, 避免查询在收到回复前切到直连。这只约束 `List` / `Lookup`, 不改变后续到目标的 `path` 或 daemon 共享端点的注册行为。[`directory_call`](../src/control_iroh.rs) 对整次调用限时。活租约仍按 `renewal_budget` 限制；已过期时，[`renew_registration`](../src/control_iroh.rs) 给同一身份一次有界的重新注册尝试，只有收到 `Registered` 才更新本地到期时间，失败后仍按 `RENEW` 间隔重试。该路径关闭 QAD，不从配置值推断实际路径：**查询成功拿到回复之后**才落 `iroh_directory_path=<relay|direct>`，稳态日志仍按路径变化分级。
 - **目录侧**（rendezvous profile 的 `directory_relay: {url, root_cert}`，同样两项都必填）把自己的目录端点挂到该 relay 上（同一个 key，id 不变），并把自身 id 加进自建 relay 的准入表，否则它自己会被自己的 ACL 拒掉；ready 行随之多出 `directory_relay=<url>`。
 - **daemon 侧不能有第二个端点**：一条对端身份在一个 relay 上只有一条连接，目录端点与服务端点同时挂同一个 relay 会互相顶掉（实测原文 `Relay server reports problem: Another endpoint connected with the same endpoint id`，随后注册超时、daemon 非零退出）。所以打开开关时 daemon 复用服务端点本身（ALPN 同时带 `CONTROL` 与 `DIRECTORY`，relay map 是 lane relay ∪ directory relay）；关掉开关时仍是"目录端点无 relay + 服务端点挂 lane relay"两个端点。服务端点上的 `DIRECTORY_ALPN` **不对内服务**：它只是为了从该端点拨出目录请求；对端若用该 ALPN 拨进来，daemon 记 `iroh directory alpn not served peer=<id>` 并按 `UNSERVED_CODE`（44）关闭，不留一个"看起来支持"的空洞。
 - **宽化只挂在显式的信任锚上**：一个 endpoint 只有一份 TLS 配置，根集合由 [`relay_roots`](../src/control_iroh.rs) 一处决定：
@@ -107,6 +107,10 @@ exit: DeletePortMapping count=0, mapping left to expire
 | 打开开关，`path:"auto"` | `@ping` 应答，`iroh_path=direct` |
 | 打开开关，`path:"relay"` | 应答，`iroh_path=relay` |
 | 打开开关，`path:"auto"` + 黑洞掉 daemon 地址 | 先 `iroh_path=direct unavailable`，再 `iroh_path=relay` 应答 |
+
+**客户端不能发 UDP 时（RAI-1795）**：[锁定的 `iroh-relay` 1.4.1](../Cargo.lock) 的 [HTTPS relay 客户端](https://docs.rs/crate/iroh-relay/1.4.1/source/src/client.rs) 使用 WebSocket over TCP/TLS；QAD 的 UDP 不承载此 relay 数据。macOS 回归可运行 `python3 tests/manual/iroh_directory_relay_no_udp.py target/debug/rdog`。测试只在自有客户端子进程禁用出站 UDP，限制出站 TCP 到回环 fixture 的 HTTPS 端口。IPv4 和 IPv6 的对照探针均先在无沙箱时收到数据报，再验证沙箱内发送被拒且收端无包。
+
+同一 fixture 中，无沙箱的显式 `direct` 成功；禁用出站 UDP 后，`via_relay` 的 [`List`](../src/control_iroh/peers.rs) 仍返回已注册 daemon，显式 `direct` 在目录查询成功后拒绝回退，允许的 `auto` `@ping` 返回 pong 且客户端与 daemon 都报告实际走 relay。只有目录查找权限、未获 daemon 准入的身份仍收到 `iroh_target_denied`，没有 pong，也未进入 ping handler。该验收只证明本机回环 fixture 在客户端无法发 UDP 时的行为，不代表公网、NAT 或双端断 UDP 的表现。
 
 `data.online()` 的语义要读准：它只表示「relay map 里**至少一条** home 连接已建立」，当 endpoint 同时挂着 lane relay 与目录 relay 时，先通的可能是后者。**注册成功证明的是「目录这一跳可达」**；lane relay 是否承载这个 daemon 要另看该 relay 自己的连接状态 —— Registry 的 `Register` 只做形状校验（id、IP 候选、恰好 1 个等于配置值的 relay），不做任何可达性探测，而注册本身走的是目录 relay。
 

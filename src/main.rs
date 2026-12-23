@@ -63,6 +63,7 @@ mod input;
 mod listener;
 mod local_daemon_registry;
 mod local_run;
+mod peer_view;
 mod pty_control;
 mod screenshot;
 mod shell;
@@ -274,31 +275,7 @@ fn run(opts: input::Opts) -> Result<(), String> {
                 &record_cli::default_artifacts_dir(),
             )?;
         }
-        Command::Peers {
-            entry_point,
-            subnet,
-            broadcast,
-            port,
-            directory,
-            iroh_config,
-            probe,
-            json,
-        } => {
-            if let (Some(directory), Some(profile)) = (directory, iroh_config) {
-                control_iroh::run_peers(&profile, &directory, json, probe)
-                    .map_err(|err| err.to_string())?;
-            } else {
-                zenoh_runtime::peers::run(
-                    entry_point,
-                    subnet.as_deref(),
-                    broadcast,
-                    port,
-                    probe,
-                    json,
-                )
-                .map_err(|err| err.to_string())?;
-            }
-        }
+        Command::Peers(args) => args.run()?,
         Command::Forward {
             url,
             transport,
@@ -306,6 +283,7 @@ fn run(opts: input::Opts) -> Result<(), String> {
             target_name,
             entry_point,
             listen,
+            mappings,
             ttl,
             allow_remote_host,
             json,
@@ -320,6 +298,7 @@ fn run(opts: input::Opts) -> Result<(), String> {
                 target_name,
                 entry_point,
                 listen,
+                mappings,
                 ttl,
                 allow_remote_host,
                 json,

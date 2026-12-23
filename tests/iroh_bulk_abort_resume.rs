@@ -16,7 +16,7 @@ use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 const TARGET: &str = "lab/bulk";
@@ -267,6 +267,136 @@ impl Drop for Harness {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.home);
     }
+}
+
+#[test]
+fn peers_all_groups_names_without_trusting_lan_claims() {
+    let harness = Harness::start("peers-view", 0);
+    let profile = read_json(Path::new(&harness.client));
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(12)))
+        .unwrap();
+    let port = socket.local_addr().unwrap().port().to_string();
+    let untrusted = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let advertised = format!("tcp/{}", untrusted.local_addr().unwrap());
+    let responder = std::thread::spawn(move || {
+        let mut packet = [0; 1024];
+        let magic = b"rdog-peers/1";
+        for _ in 0..2 {
+            let (_, source) = socket.recv_from(&mut packet).unwrap();
+            assert!(packet.starts_with(magic));
+            for namespace in ["lab", "other"] {
+                let mut reply = packet[..magic.len() + 16].to_vec();
+                serde_json::to_writer(
+                    &mut reply,
+                    &serde_json::json!({
+                        "name": "bulk", "namespace": namespace, "build": "local-claim",
+                        "zenoh_listen": [advertised], "relay": "untrusted"
+                    }),
+                )
+                .unwrap();
+                socket.send_to(&reply, source).unwrap();
+            }
+        }
+        socket
+    });
+    let peers = |extra: &[&str]| {
+        Command::new(&harness.binary)
+            .args(["peers", "--all", "--iroh-config", &harness.client, "--json"])
+            .args(["--subnet", "127.0.0.1/32", "--port", &port])
+            .args(extra)
+            .current_dir(&harness.home)
+            .env("HOME", &harness.home)
+            .env("USERPROFILE", &harness.home)
+            .env_remove("RDOG_AUTH_USER")
+            .env_remove("RDOG_AUTH_PASSWORD")
+            .output()
+            .unwrap()
+    };
+    let now_ms = || {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+    };
+    let started = now_ms();
+    let result = peers(&["--probe"]);
+    assert!(result.status.success(), "{result:?}");
+    let view: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(view["errors"], serde_json::json!({}));
+    let sampled = view["directory_list_received_at_unix_ms"].as_u64().unwrap();
+    assert!((started..=now_ms()).contains(&sampled), "{view}");
+    let rows = view["peers"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{view}");
+    assert_eq!(rows[0]["name"], TARGET);
+    assert_eq!(
+        rows[0]["sources"],
+        serde_json::json!(["subnet", "directory"])
+    );
+    assert_eq!(rows[0]["lan"]["build"], "local-claim");
+    assert!(rows[0]["lan"].get("rtt_ms").is_none());
+    assert_eq!(rows[0]["directory"]["probe"]["path"], "direct");
+    assert_eq!(
+        rows[0]["directory"]["relay"]
+            .as_str()
+            .unwrap()
+            .trim_end_matches('/'),
+        profile["relay"]["url"].as_str().unwrap()
+    );
+    assert_eq!(rows[1]["name"], "other/bulk");
+    assert_eq!(rows[1]["sources"], serde_json::json!(["subnet"]));
+    assert!(rows[1].get("directory").is_none());
+    let cached = Command::new(&harness.binary)
+        .args([
+            "peers",
+            "--iroh-config",
+            &harness.client,
+            "--cached",
+            "--json",
+        ])
+        .current_dir(&harness.home)
+        .env("HOME", &harness.home)
+        .env("USERPROFILE", &harness.home)
+        .output()
+        .unwrap();
+    assert!(cached.status.success(), "{cached:?}");
+    let cached: serde_json::Value = serde_json::from_slice(&cached.stdout).unwrap();
+    assert_eq!(cached["source"], "directory_cached");
+    let snapshot = cached["peers"].as_array().unwrap();
+    assert_eq!(snapshot.len(), 1);
+    assert_eq!(snapshot[0]["name"], TARGET);
+    assert!(snapshot[0].get("probe").is_none());
+    let mut denied = profile;
+    let denied_key = harness.home.join("denied.key");
+    std::fs::write(&denied_key, iroh::SecretKey::generate().to_bytes()).unwrap();
+    denied["key_file"] = serde_json::json!(denied_key);
+    std::fs::write(&harness.client, denied.to_string()).unwrap();
+    let partial = peers(&[]);
+    let _held = responder.join().unwrap();
+    assert!(!partial.status.success(), "{partial:?}");
+    let partial: serde_json::Value = serde_json::from_slice(&partial.stdout).unwrap();
+    assert_eq!(
+        partial.get("directory_list_received_at_unix_ms"),
+        Some(&serde_json::Value::Null)
+    );
+    assert!(
+        partial["errors"]["directory"]
+            .as_str()
+            .unwrap()
+            .contains("iroh_lookup_denied"),
+        "{partial}"
+    );
+    assert_eq!(partial["peers"].as_array().unwrap().len(), 2);
+    assert!(partial["peers"][0].get("directory").is_none());
+    untrusted.set_nonblocking(true).unwrap();
+    assert_eq!(
+        untrusted.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    let mismatch = peers(&["--directory", "iroh://127.0.0.1:0"]);
+    assert!(!mismatch.status.success());
+    assert!(String::from_utf8_lossy(&mismatch.stderr).contains("does not match"));
 }
 
 fn allow_auto_upload(harness: &Harness) {

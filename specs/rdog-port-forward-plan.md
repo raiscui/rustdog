@@ -9,8 +9,9 @@
 rdog forward lab 127.0.0.1:9222 127.0.0.1:9222   # 远端 Chrome 的 CDP
 rdog forward lab 3000:3000                        # 简写: 两端同号, 默认 127.0.0.1
 rdog forward lab 127.0.0.1:9222                   # 省略后一段 = 本地同号
+rdog forward lab --map 9222=127.0.0.1:9222 --map 3000=127.0.0.1:3000
 rdog forward --list                               # 活着的转发 + 字节数 + 连接数
-rdog forward --close <id>                         # 结束一条转发
+rdog forward --close <id>                         # 结束一条转发或整组映射
 ```
 
 价值只在真机路径上: 判据是**本机 `curl` 真的把远端 HTTP 服务的内容搬回来、CDP 的
@@ -30,7 +31,7 @@ websocket 双向帧真的通**, 不是"协议帧能解析"。
 `rdog forward` 是**本机上的一个长驻进程**。它:
 
 1. 在**本机**绑定监听地址 (默认 `127.0.0.1:PORT`);
-2. 与被控端 daemon 建立**一条**流式控制会话 (TCP / WebSocket / Zenoh session bridge);
+2. 每个映射与被控端 daemon 分别建立**一条**流式控制会话 (TCP / WebSocket / Zenoh session bridge);
 3. 把会话上的多条并发 TCP 连接按 `stream_id` 分帧复用。
 
 被控端 daemon 收到 `@forward` 后, 只在**它自己的回环**上拨 `remote`, 把每条 stream 的字节
@@ -90,6 +91,9 @@ sequenceDiagram
 - `allow_non_loopback_dial`: 客户端的**意图声明** (`--allow-remote-host`)。它不再能单独
   放行任何东西: 非 loopback 目标能不能拨, 只由 daemon 的 `[forward].dial_policy` 决定
   (见「准入策略」)。保留这个字段是为了让拒绝原因码分得开。
+- `require_daemon_instance: true`: 组客户端请求在 `@forward-ready` 中附带 `daemon_instance_id`。
+  它是 daemon 进程内生成的、不跨重启复用的 UUID，用于比较组成员是否由同一进程接纳，
+  不是主机身份、认证凭据或新的权限。普通单条转发不发送该请求字段，其回执也不包含 UUID。
 
 `listen` 缺省为 `127.0.0.1:<remote port>`; `remote` 缺省 host 为 `127.0.0.1`。
 
@@ -328,6 +332,8 @@ max_ttl_ms = 86400000
 ```
 ~/.rdog/forward/<forward_id>.json   # 属主每 500ms 重写的状态快照
 ~/.rdog/forward/<forward_id>.stop   # --close 写入的结束标记
+~/.rdog/forward/<group_id>.group    # 协调器原子发布、刷新整组快照
+~/.rdog/forward/<group_id>.stop     # 组 ID 或任一成员 ID 都写此标记
 ```
 
 快照字段: `id`、`pid`、`target`、`listen`、`remote`、`status`、`exposed`、`dial_policy`、`bytes_up`、
@@ -345,12 +351,13 @@ max_ttl_ms = 86400000
 rdog forward <TARGET> <REMOTE>            # 例: lab 127.0.0.1:9222
 rdog forward <TARGET> <LOCAL>:<REMOTE>    # 例: lab 3000:3000
 rdog forward <TARGET> <LOCAL> <REMOTE>    # 例: lab 127.0.0.1:9222 127.0.0.1:9222
+rdog forward <TARGET> --map <LOCAL_PORT>=<REMOTE_HOST>:<PORT> [--map ...]
   --listen <ADDR>           覆盖本端监听 (默认 127.0.0.1:<remote port>)
   --ttl <DURATION>          会话寿命, 如 30m / 2h / 90s (默认 30m)
   --allow-remote-host       可选: 提前声明意图 (真正放行的是 daemon 的 [forward].dial_policy)
   --json                    回执与 --list 用 JSON 输出
   --list                    列出本机活着的转发
-  --close <ID>              结束一条转发
+  --close <ID>              结束一条转发; 组 ID 或任一成员 ID 结束整组
 ```
 
 `<TARGET>` 沿用 `rdog control` 的目标解析 (`lab`、`namespace/target`、`127.0.0.1:port`、
@@ -363,6 +370,32 @@ rdog forward <TARGET> <LOCAL> <REMOTE>    # 例: lab 127.0.0.1:9222 127.0.0.1:92
 {"ok":true,"forward_id":"...","listen":"127.0.0.1:9222","remote":"127.0.0.1:9222","ttl_ms":1800000,"exposed":false,"dial_policy":"loopback_only","client_declared":false}
 {"ok":false,"error_code":"forward_remote_policy_denied","error":"...","hint":"目标不是 loopback, 而那台 daemon 的 [forward].dial_policy 是 loopback_only (默认): 在被控端配置里改成 \"any\" 或 \"allow_hosts\""}
 ```
+
+### 将多个显式服务作为一组运行
+
+- 每组最多 8 条 (`src/forward_cli.rs::MAX_GROUP_MAPPINGS`)。`LOCAL_PORT=PORT` 把远端主机
+  省为 `127.0.0.1`；本端只允许端口号，始终绑定 `127.0.0.1`。不能混用 `--listen`、
+  位置 `LOCAL` / `REMOTE`、`--list` 或 `--close`。不是端口段、代理或系统路由。
+- 同一个前台客户端进程管理整组。先验证所有映射并绑定本地端口，再为每个映射独立走
+  现有控制链路的认证、`@forward` 准入和信用窗口协商；每条照常计入 daemon 的
+  `[forward].max_sessions`。`--allow-remote-host` 仍仅是意图声明，不放宽策略。
+  所有成员的 `daemon_instance_id` 必须有效且相同；缺失或老 daemon 不认识请求字段时
+  提示升级，混合实例时不要用负载均衡地址，应指向一个 daemon。不会降级为无证明的组。
+  若握手前连接已关闭 (`forward_open_aborted`)，先检查连接；旧 daemon 也可能直接断开。
+  不能升级时仍可用原单端口命令。
+- 所有会话就绪前不转发应用连接、不发布 `--list` 快照、不输出成功回执。协调器在
+  发布时一起采样所有成员，`--list` / `--close` 只解析已原子发布的组记录。本地 socket
+  已预绑定，TCP 握手可能先成功，但不会向远端拨号。就绪表示 daemon 接受所有映射，
+  **不**保证服务已监听：仍在每条应用连接到来时才拨远端。
+- `--json` 就绪只输出一条 `{ "ok": true, "group_id": "...", "target": "...", "forwards": [...] }`。
+  `forwards` 按命令行顺序列出 `forward_id`、`listen`、`remote`、`ttl_ms`、`exposed`、
+  `dial_policy`、`client_declared`。`--list` 仍按成员显示，组成员多一个 `group_id`
+  (文本的 `GROUP` 列)，保留每个映射自己的流量和连接统计。
+- 重复、无效映射、本地 bind 失败或任一成员被拒使整组非零退出，错误写 stderr，不报就绪。
+  运行后 Ctrl-C (Unix)、任一成员 TTL 到期、或用组 ID / 任一成员 ID 执行 `--close`
+  都正常结束整组；任一控制会话丢失或异常结束使整组非零退出。任一关闭请求直接通知
+  协调器，不依赖个别会话线程。关闭会收回所有本地监听、组快照及结束标记，不影响
+  其它命令启动的转发。Windows 未验证优雅 Ctrl-C。
 
 ## 能力协商
 
@@ -408,6 +441,7 @@ e2e 走真实二进制 + 真实 socket。既有用例在 `tests/control_forward.
 | 9 | 本地端口占用 | 客户端在拨号前报 `local_port_in_use`, 不建立会话 |
 | 10 | `--list` / `--close` | 不等长的请求和响应在列表中分别对上字节数; close 后进程退出、监听关闭、文件清理 |
 | 10a | Zenoh HTTP 往返后分别测 `--close`、TTL、daemon 断开 | 客户端自行退出、监听关闭；关闭或到期不影响同 daemon 上的另一条转发 |
+| 11 | `--map` 组: 两个独立 HTTP 服务、等待所有成员就绪、启动失败回滚、运行时关闭 | 两条不同正文、单条聚合回执，部分就绪不可见，延迟就绪后一并采样；实例证明缺失或不同、策略拒绝或端口占用均不报就绪；任一成员断链时整组退出 |
 
 ## 未覆盖面 (写进 PR 描述)
 

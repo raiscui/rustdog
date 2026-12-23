@@ -255,42 +255,9 @@ pub enum Command {
     },
 
     /// List reachable Rustdog daemons.
-    #[clap(group(clap::ArgGroup::new("peers_probe_target").args(["entry_point", "directory"])))]
-    Peers {
-        /// Query this Zenoh router directly (repeatable).
-        #[clap(long = "entry-point")]
-        entry_point: Vec<String>,
+    Peers(crate::peer_view::PeersArgs),
 
-        /// Probe an IPv4 LAN CIDR (/22 or narrower) instead of using multicast.
-        #[clap(long, conflicts_with = "broadcast")]
-        subnet: Option<String>,
-
-        /// Discover daemons using an IPv4 LAN broadcast instead of multicast.
-        #[clap(long)]
-        broadcast: bool,
-
-        /// UDP identity port for multicast discovery, --broadcast, or --subnet.
-        #[clap(long, value_parser = clap::value_parser!(u16).range(1..))]
-        port: Option<u16>,
-
-        /// Directory URL from the iroh profile (HTTPS relay or iroh://IP:PORT).
-        #[clap(long, requires = "iroh_config", conflicts_with_all = ["subnet", "broadcast", "port"])]
-        directory: Option<String>,
-
-        /// iroh client profile with the directory identity and reader key.
-        #[clap(long, requires = "directory")]
-        iroh_config: Option<PathBuf>,
-
-        /// Ping peers from --directory or explicit --entry-point routes and report RTT.
-        #[clap(long, requires = "peers_probe_target")]
-        probe: bool,
-
-        /// Print a JSON array instead of a text list.
-        #[clap(long)]
-        json: bool,
-    },
-
-    /// Map a remote loopback service onto this machine (`rdog forward`).
+    /// Map a remote service or a group of explicit services onto this machine (`rdog forward`).
     ///
     /// specs/rdog-port-forward-plan.md: 监听在本机进程, 每条并发连接按 stream_id
     /// 复用到同一条控制会话, 由被控端 daemon 拨远端 loopback 目标。
@@ -319,6 +286,10 @@ pub enum Command {
         #[clap(long)]
         listen: Option<String>,
 
+        /// 将显式服务作为一组映射到 127.0.0.1 (可重复, 最多 8 条); `LOCAL_PORT=PORT` 省略远端主机。
+        #[clap(long = "map", value_name = "LOCAL_PORT=REMOTE_HOST:PORT", conflicts_with_all = ["listen", "list", "close"])]
+        mappings: Vec<String>,
+
         /// 会话寿命, 例如 `30m` / `2h` / `90s` (默认 30m)。
         #[clap(long)]
         ttl: Option<String>,
@@ -335,7 +306,7 @@ pub enum Command {
         #[clap(long, conflicts_with = "close")]
         list: bool,
 
-        /// 结束一条转发 (id 来自 `--list` 或建立时的回执)。
+        /// 结束一条转发或一组映射 (组 ID 或任一成员 ID 均结束整组)。
         #[clap(long, value_name = "ID")]
         close: Option<String>,
 
