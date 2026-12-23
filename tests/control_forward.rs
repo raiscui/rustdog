@@ -1537,7 +1537,13 @@ fn forward_group_should_route_two_services_and_stop_together() {
         assert_eq!(members[1]["listen"], format!("127.0.0.1:{}", ports[1]));
         assert_eq!(read_http_body(ports[0], "/big"), "chrome-discovery");
         assert_eq!(read_http_body(ports[1], "/big"), "application-api");
-        let connections = ports.map(|port| TcpStream::connect(("127.0.0.1", port)).unwrap());
+        let connections = ports.map(|port| {
+            let connection = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            connection
+                .set_read_timeout(Some(Duration::from_secs(1)))
+                .unwrap();
+            connection
+        });
         let snapshots = group_list(home.path());
         assert_eq!(snapshots.len(), 2, "{snapshots:?}");
         for member in members {
@@ -1593,9 +1599,6 @@ fn forward_group_should_route_two_services_and_stop_together() {
             "{ending}: extra ready receipts"
         );
         for mut connection in connections {
-            connection
-                .set_read_timeout(Some(Duration::from_secs(1)))
-                .unwrap();
             match connection.read(&mut [0]) {
                 Ok(0) => {}
                 Err(err) if err.kind() == std::io::ErrorKind::ConnectionReset => {}
